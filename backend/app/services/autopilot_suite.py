@@ -14,6 +14,7 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event, Lock
 from typing import Any, Callable, Dict
 
 from app.config import Settings
@@ -275,6 +276,16 @@ class AutopilotSuiteService:
         device_farm_session = None
         results: list[AutopilotSuiteTestResult]
         transport = None
+        stop_runtime = Event()
+        progress_lock = Lock()
+        completed_runtime: dict[str, AutopilotSuiteTestResult] = {}
+        scheduled_runtime = {test.test_id: test for test in runtime_candidates}
+
+        def record_case(result: AutopilotSuiteTestResult) -> None:
+            with progress_lock:
+                if not stop_runtime.is_set():
+                    completed_runtime[result.test_id] = result
+
         try:
             if not apk_path.is_file() and not request.appium_app:
                 raise RuntimeError("Uploaded APK artifact is unavailable for autonomous suite execution")
@@ -320,6 +331,7 @@ class AutopilotSuiteService:
                 prompt_limit = 64
                 while pending_tests and len(executed_ids) < prompt_limit:
                     wave = pending_tests[: prompt_limit - len(executed_ids)]
+                    scheduled_runtime.update({test.test_id: test for test in wave})
                     unrun = pending_tests[len(wave):]
                     wave_results = await asyncio.wait_for(
                         asyncio.to_thread(
@@ -340,6 +352,8 @@ class AutopilotSuiteService:
                             manifest_activity_hint=analysis.main_activity,
                             device_farm_service=device_farm_service,
                             device_farm_session=device_farm_session,
+                            on_case_complete=record_case,
+                            stop_requested=stop_runtime,
                         ),
                         timeout=self.settings.AUTOPILOT_SUITE_TIMEOUT_SECONDS,
                     )
@@ -436,17 +450,36 @@ class AutopilotSuiteService:
                         manifest_activity_hint=analysis.main_activity,
                         device_farm_service=device_farm_service,
                         device_farm_session=device_farm_session,
+                        on_case_complete=record_case,
+                        stop_requested=stop_runtime,
                     ),
                     timeout=self.settings.AUTOPILOT_SUITE_TIMEOUT_SECONDS,
                 )
         except Exception as exc:
+            stop_runtime.set()
+            with progress_lock:
+                completed_on_device = completed_runtime.copy()
+            completed_results = static_results + list(completed_on_device.values())
             finished = datetime.now(timezone.utc)
             # A session that is connected to the provider but showing system
             # UI is a lifecycle/target failure, not a test assertion failure.
             # Keep it blocked and expose the actionable provider diagnostic to
             # the report instead of counting any platform check as a pass.
-            blocked = isinstance(exc, (ProviderLifecycleUnavailable, LocalDeviceUnavailable)) or self.prototype._looks_like_connector_problem(exc)
-            connector_error = f"{type(exc).__name__}: {exc}"[:1200]
+            timed_out = isinstance(exc, TimeoutError)
+            blocked = (
+                timed_out or isinstance(exc, (ProviderLifecycleUnavailable, LocalDeviceUnavailable))
+                or self.prototype._looks_like_connector_problem(exc)
+            )
+            connector_error = (
+                "The device suite reached its time limit. Unfinished cases are marked blocked."
+                if timed_out else f"{type(exc).__name__}: {exc}"[:1200]
+            )
+            selection_ids = {test.test_id for test in selected}
+            selected = selected + [test for key, test in scheduled_runtime.items() if key not in selection_ids]
+            if request.prompt_only and discovery is not None and completed_on_device:
+                updated, changed = self._merge_prompt_branch_observations(discovery, list(completed_on_device.values()))
+                if changed:
+                    discovery_update = updated
             failure_results = [
                 AutopilotSuiteTestResult(
                     test_id=test.test_id,
@@ -460,9 +493,10 @@ class AutopilotSuiteService:
                     page_label=test.page_label,
                     page_url=test.page_url,
                 )
-                for test in runtime_candidates
+                for test in scheduled_runtime.values()
+                if test.test_id not in completed_on_device
             ]
-            failure_map = {item.test_id: item for item in [*static_results, *failure_results]}
+            failure_map = {item.test_id: item for item in [*completed_results, *failure_results]}
             deferred_map = {item.test_id: item for item in deferred_results}
             ordered_failure_results = [
                 item
@@ -471,7 +505,7 @@ class AutopilotSuiteService:
             ]
             return AutopilotSuiteResult(
                 job_id=job_id,
-                status="partial" if static_results else ("blocked" if blocked else "failed"),
+                status="partial" if completed_results else ("blocked" if blocked else "failed"),
                 target_kind=target_kind,
                 target_url=job.get("target_url"),
                 provider=request.provider,
@@ -480,16 +514,19 @@ class AutopilotSuiteService:
                 duration_seconds=round(time.perf_counter() - start_perf, 2),
                 device_name=request.device_name,
                 selected_count=len(selected),
-                executed_count=len(static_results),
+                executed_count=len(completed_results),
                 deferred_count=len(deferred),
-                passed_count=sum(item.status == "passed" for item in static_results),
-                failed_count=sum(item.status == "failed" for item in static_results),
-                skipped_count=len(deferred_results) + len(failure_results),
+                passed_count=sum(item.status == "passed" for item in completed_results),
+                failed_count=sum(item.status == "failed" for item in completed_results),
+                skipped_count=sum(item.status in {"blocked", "skipped"} for item in ordered_failure_results),
                 bucket_counts=self._bucket_counts(selected),
                 error=connector_error,
                 tests=ordered_failure_results,
+                discovery_update=discovery_update,
+                remaining_count=max(remaining_count, len(failure_results)) if timed_out else remaining_count,
             )
         finally:
+            stop_runtime.set()
             if transport is not None:
                 await transport.close()
             await self.prototype._stop_device_farm_session(device_farm_service, device_farm_session)
@@ -1191,6 +1228,8 @@ class AutopilotSuiteService:
         manifest_activity_hint: str | None = None,
         device_farm_service: Any = None,
         device_farm_session: Any = None,
+        on_case_complete: Callable[[AutopilotSuiteTestResult], None] | None = None,
+        stop_requested: Event | None = None,
     ) -> list[AutopilotSuiteTestResult]:
         from appium import webdriver
         from appium.webdriver.client_config import AppiumClientConfig
@@ -1375,8 +1414,17 @@ class AutopilotSuiteService:
                 raise ProviderLifecycleUnavailable(target_reason)
 
             execution_tests = list(tests)
+            startup_prompt_test = None
             if initial_prompt_test_index is not None:
                 startup_prompt_test = execution_tests.pop(initial_prompt_test_index)
+            if is_local_android and reset_for_prompts and not request.prompt_only:
+                # Native prompt variants can clear or restart the test app.
+                # Use the live startup route for ordinary cases before those resets.
+                execution_tests.sort(key=lambda candidate: any(
+                    step.action == "prompt_choice" and step.target != "app_confirmation"
+                    for step in candidate.steps
+                ))
+            if startup_prompt_test is not None:
                 execution_tests.insert(0, startup_prompt_test)
                 _LOGGER.info(
                     "autopilot_stage=startup_prompt_case outcome=routed "
@@ -1417,6 +1465,8 @@ class AutopilotSuiteService:
             target_foreground_failure: str | None = None
 
             for test_index, test in enumerate(execution_tests):
+                if stop_requested is not None and stop_requested.is_set():
+                    break
                 test_started = time.perf_counter()
                 evidence_dir = evidence_root / self._safe_name(test.test_id)
                 evidence_dir.mkdir(parents=True, exist_ok=True)
@@ -1807,6 +1857,8 @@ class AutopilotSuiteService:
                     page_url=test.page_url,
                 )
                 results.append(result)
+                if on_case_complete is not None:
+                    on_case_complete(result)
                 _LOGGER.info(
                     "autopilot_case_result test_id=%s status=%s duration_ms=%s",
                     test.test_id,
