@@ -2247,6 +2247,7 @@ class AutopilotDiscoveryService:
         runtime_prompts = [prompt.model_copy(deep=True) for prompt in previous_discovery.runtime_prompts] if previous_discovery else []
         entry_prompt_path = list(previous_discovery.entry_prompt_path) if previous_discovery else []
         last_capture_prompt_path: list[RuntimePromptBranchRef] = []
+        last_capture_auth_feedback: Optional[str] = None
         pending_prompt_outcomes: list[tuple[RuntimePromptObservation, str]] = []
         pending_prompt_links: list[tuple[RuntimePromptObservation, str]] = []
         visited_edges = set()
@@ -2358,9 +2359,11 @@ class AutopilotDiscoveryService:
             source_screen: Optional[DiscoveredScreen] = None,
             trigger_control: Optional[DiscoveredControl] = None,
             trigger_control_id: Optional[str] = None,
+            check_auth_feedback: bool = False,
         ) -> tuple[DiscoveredScreen, bool]:
-            nonlocal actions_attempted, last_capture_prompt_path, next_screen_number
+            nonlocal actions_attempted, last_capture_prompt_path, last_capture_auth_feedback, next_screen_number
             last_capture_prompt_path = []
+            last_capture_auth_feedback = None
             first_prompt_in_capture = True
             prompt_source_screen_id = source_screen.screen_id if source_screen else None
             prompt_trigger_control_id = (
@@ -2585,6 +2588,8 @@ class AutopilotDiscoveryService:
                                 warnings.append("Autopilot restored the uploaded app after a Google Play Services interruption.")
                 if not target_ok:
                     raise _UnexpectedTargetSurface(reason)
+            if check_auth_feedback:
+                last_capture_auth_feedback = self._auth_feedback_code(page_source)
             identity = safe_app_identity(
                 driver,
                 page_source=page_source,
@@ -3092,73 +3097,70 @@ class AutopilotDiscoveryService:
                         submit_element.click()
                         actions_attempted += 1
                         transition_prompt_path: list[RuntimePromptBranchRef] = []
-                        # A changed fingerprint may be a transient Flutter
-                        # skeleton, not the authenticated landing. Observe a
-                        # bounded series of credential-safe frames and wait
-                        # for a usable surface before treating login as done.
-                        next_screen, duplicate = screen, True
                         transient_loading_screen_ids: set[str] = set()
-                        password_stage = any(
-                            self._credential_hint(control) == "password"
-                            for control in credential_controls
-                        )
-                        # Give a submitted password more time for the UAT
-                        # backend to respond before considering a second tap.
-                        for observation in range(18 if password_stage else 8):
-                            time.sleep(1.0 if observation else 1.5)
-                            next_screen, duplicate = capture(
-                                persist_evidence=False,
-                                require_target=True,
-                                source_screen=screen,
-                                trigger_control=submit,
-                            )
-                            if last_capture_prompt_path:
-                                transition_prompt_path = list(last_capture_prompt_path)
-                            if self._looks_like_loading_screen(next_screen):
-                                transient_loading_screen_ids.add(next_screen.screen_id)
-                                continue
-                            if next_screen.screen_id != screen.screen_id:
-                                break
+                        prior_hints = {self._credential_hint(item) for item in credential_controls}
+                        password_stage = "password" in prior_hints
+                        same_stage_screen_changed = False
+
+                        def observed_auth_feedback(code: Optional[str]) -> bool:
+                            return bool(code and (
+                                code != pre_submit_feedback
+                                or code in {"credential_rejected", "account_locked", "service_unavailable"}
+                            ))
+
+                        def observe_sign_in_response() -> tuple[DiscoveredScreen, bool]:
+                            nonlocal same_stage_screen_changed, transition_prompt_path
+                            candidate, duplicate_candidate = screen, True
+                            for observation in range(18 if password_stage else 8):
+                                time.sleep(1.0 if observation else 1.5)
+                                candidate, duplicate_candidate = capture(
+                                    persist_evidence=False,
+                                    require_target=True,
+                                    source_screen=screen,
+                                    trigger_control=submit,
+                                    check_auth_feedback=True,
+                                )
+                                if last_capture_prompt_path:
+                                    transition_prompt_path = list(last_capture_prompt_path)
+                                if observed_auth_feedback(last_capture_auth_feedback):
+                                    break
+                                if self._looks_like_loading_screen(candidate):
+                                    transient_loading_screen_ids.add(candidate.screen_id)
+                                elif candidate.screen_id != screen.screen_id:
+                                    next_hints = {
+                                        self._credential_hint(item) for item in self._credential_controls(candidate)
+                                    }
+                                    if next_hints != prior_hints:
+                                        break
+                                    # The form can redraw while the request is pending.
+                                    # Wait for an outcome without submitting again.
+                                    same_stage_screen_changed = True
+                            return candidate, duplicate_candidate
+
+                        next_screen, duplicate = observe_sign_in_response()
                         # A validation message is often static text and does
                         # not change the actionable-control fingerprint. Never
                         # turn an explicit rejection into a second login tap.
                         post_native_source = safe_page_source(driver)
-                        feedback_code = self._auth_feedback_code(post_native_source)
-                        if feedback_code and (
-                            feedback_code != pre_submit_feedback
-                            or feedback_code in {"credential_rejected", "account_locked", "service_unavailable"}
-                        ):
+                        feedback_code = (
+                            last_capture_auth_feedback if observed_auth_feedback(last_capture_auth_feedback)
+                            else self._auth_feedback_code(post_native_source)
+                        )
+                        if feedback_code and observed_auth_feedback(feedback_code):
                             warnings.append(f"Sign-in feedback category: {feedback_code}. No credential values were recorded.")
                             return screen, True, self._auth_feedback_reason(feedback_code)
                         same_form = next_screen.screen_id == screen.screen_id
-                        if not same_form and self._credential_controls(next_screen):
-                            prior_hints = {self._credential_hint(item) for item in credential_controls}
-                            next_hints = {
-                                self._credential_hint(item)
-                                for item in self._credential_controls(next_screen)
-                            }
-                            if prior_hints == next_hints:
-                                warnings.append(
-                                    "Sign-in UI changed but still requested the same credential stage; "
-                                    "no credential values or page text were recorded."
-                                )
-                                return screen, True, (
-                                    "The app changed its sign-in display but still requests the same credentials. "
-                                    "Review the app's visible validation or service response before retrying."
-                                )
                         # Flutter/Android can ignore WebDriver's native click
                         # even when the semantic button advertises clickable.
                         # Retry once if the same actionable form remains after
                         # the bounded wait. Unrelated hierarchy changes such as
                         # rotating promotional copy do not identify a new form.
-                        username_stage = any(
-                            self._credential_hint(control) == "username"
-                            for control in credential_controls
-                        )
+                        username_stage = "username" in prior_hints
                         gesture_attempted = False
                         current_submit = self._auth_submit_control(next_screen.controls) if same_form else None
                         if (
-                            same_form and not otp_keys and (username_stage or password_stage)
+                            same_form and not same_stage_screen_changed
+                            and not otp_keys and (username_stage or password_stage)
                             and not feedback_code
                             and not self._runtime_prompt_kind(driver, post_native_source, request.target_kind)
                             and submit.enabled and not is_ios
@@ -3174,21 +3176,13 @@ class AutopilotDiscoveryService:
                                 gesture_attempted = True
                                 driver.execute_script("mobile: clickGesture", {"elementId": refreshed_element.id})
                                 actions_attempted += 1
-                                for observation in range(18 if password_stage else 8):
-                                    time.sleep(1.0 if observation else 1.5)
-                                    next_screen, duplicate = capture(
-                                        persist_evidence=False,
-                                        require_target=True,
-                                        source_screen=screen,
-                                        trigger_control=submit,
+                                next_screen, duplicate = observe_sign_in_response()
+                                feedback_code = last_capture_auth_feedback
+                                if feedback_code and observed_auth_feedback(feedback_code):
+                                    warnings.append(
+                                        f"Sign-in feedback category: {feedback_code}. No credential values were recorded."
                                     )
-                                    if last_capture_prompt_path:
-                                        transition_prompt_path = list(last_capture_prompt_path)
-                                    if self._looks_like_loading_screen(next_screen):
-                                        transient_loading_screen_ids.add(next_screen.screen_id)
-                                        continue
-                                    if next_screen.screen_id != screen.screen_id:
-                                        break
+                                    return screen, True, self._auth_feedback_reason(feedback_code)
                             except Exception as gesture_error:
                                 warnings.append(
                                     "Observed sign-in gesture was unavailable: "
@@ -3217,10 +3211,7 @@ class AutopilotDiscoveryService:
                                 break
                             post_native_source = safe_page_source(driver)
                             feedback_code = self._auth_feedback_code(post_native_source)
-                            if feedback_code and (
-                                feedback_code != pre_submit_feedback
-                                or feedback_code in {"credential_rejected", "account_locked", "service_unavailable"}
-                            ):
+                            if feedback_code and observed_auth_feedback(feedback_code):
                                 warnings.append(
                                     f"Sign-in feedback category: {feedback_code}. No credential values were recorded."
                                 )
@@ -3250,6 +3241,17 @@ class AutopilotDiscoveryService:
                                 True,
                                 "Sign-in did not reach a usable post-login screen after bounded settling; "
                                 "the authenticated journey remains incomplete.",
+                            )
+                        if same_stage_screen_changed and prior_hints == {
+                            self._credential_hint(item) for item in self._credential_controls(next_screen)
+                        }:
+                            warnings.append(
+                                "Sign-in UI changed but still requested the same credential stage; "
+                                "no credential values or page text were recorded."
+                            )
+                            return screen, True, (
+                                "The app changed its sign-in display but still requests the same credentials. "
+                                "Review the app's visible validation or service response before retrying."
                             )
                         next_has_sensitive_inputs = bool(self._credential_controls(next_screen))
                         evidence_interruption = None
@@ -3301,10 +3303,7 @@ class AutopilotDiscoveryService:
                         if same_form:
                             final_source = safe_page_source(driver)
                             feedback_code = self._auth_feedback_code(final_source)
-                            if feedback_code and (
-                                feedback_code != pre_submit_feedback
-                                or feedback_code in {"credential_rejected", "account_locked", "service_unavailable"}
-                            ):
+                            if feedback_code and observed_auth_feedback(feedback_code):
                                 warnings.append(f"Sign-in feedback category: {feedback_code}. No credential values were recorded.")
                                 return screen, True, self._auth_feedback_reason(feedback_code)
                             warnings.append(

@@ -34,6 +34,7 @@ class StagedLoginDriver:
         self.native_username_click_ignored = False
         self.native_password_click_ignored = False
         self.transition_delay_reads = 0
+        self.password_transition_label = ""
         self.pending_state = None
         self.delay_remaining = 0
         self.gesture_calls = 0
@@ -132,6 +133,8 @@ class StagedLoginDriver:
                 driver.submitted.append(driver.state)
                 next_state = "password" if driver.state == "username" else "home"
                 if driver.transition_delay_reads:
+                    if driver.state == "password" and driver.password_transition_label:
+                        driver.feedback = driver.password_transition_label
                     driver.pending_state = next_state
                     driver.delay_remaining = driver.transition_delay_reads
                 else:
@@ -415,6 +418,19 @@ def test_clickable_password_login_uses_gesture_only_after_unchanged_source(mobil
     assert driver.gesture_calls == 1
     assert driver.submitted == ["username", "password"]
     assert result["authentication_blocked"] is False
+
+
+def test_changed_password_screen_can_settle_to_dashboard_without_another_tap(mobile_discovery):
+    driver, run, _ = mobile_discovery
+    driver.transition_delay_reads = 4
+    driver.password_transition_label = "Welcome back"
+
+    result = run()
+
+    assert result["authentication_blocked"] is False
+    assert driver.submitted == ["username", "password"]
+    assert driver.gesture_calls == 0
+    assert any(control.semantic_label == "Dashboard" for screen in result["screens"] for control in screen.controls)
 
 
 def test_unclassified_changed_login_feedback_prevents_second_tap(mobile_discovery):

@@ -2543,13 +2543,16 @@ def test_observed_external_prompt_surface_updates_choice_outcome():
     assert choice.resulting_surface_label == "Android Location settings"
 
 
-def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, monkeypatch):
-    import appium
-    from app.schemas.autopilot import AutopilotSuiteRequest
+@pytest.mark.parametrize("provider", ["devicefarm", "local_runner"])
+def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, monkeypatch, provider):
+    from appium import webdriver
 
     class StartupPromptDriver(_Driver):
         def __init__(self):
             super().__init__()
+            self.show_prompt()
+
+        def show_prompt(self):
             self.prompt_active = True
             self.current_activity = (
                 "com.android.permissioncontroller.permission.ui.GrantPermissionsActivity"
@@ -2562,7 +2565,7 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, mo
             )
 
     driver = StartupPromptDriver()
-    monkeypatch.setattr(appium.webdriver, "Remote", lambda *_args, **_kwargs: driver)
+    monkeypatch.setattr(webdriver, "Remote", lambda *_args, **_kwargs: driver)
     monkeypatch.setattr("app.services.autopilot_suite.time.sleep", lambda _seconds: None)
 
     class Prototype:
@@ -2576,12 +2579,17 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, mo
         "ready",
         {"package": package},
     )
-    service._reset_to_application = lambda *_args, **_kwargs: None
+    def reset(_driver, _package, _activity, *, preserve_known_system_prompt, **_kwargs):
+        if provider == "local_runner":
+            assert preserve_known_system_prompt
+            driver.show_prompt()
+
+    service._reset_to_application = reset
     execution_order = []
 
     def execute(_driver, test, *_args, **_kwargs):
         execution_order.append(test.test_id)
-        if test.test_id == "startup-prompt":
+        if test.steps[0].action == "prompt_choice":
             driver.prompt_active = False
             driver.current_activity = ".MainActivity"
             driver.page_source = (
@@ -2606,13 +2614,32 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, mo
         ),
     ]).model_copy(update={"test_id": "startup-prompt"})
 
+    discovery = None
+    if provider == "local_runner":
+        prompt_id = AutopilotDiscoveryService._runtime_prompt_fingerprint(driver, driver.page_source)
+        discovery = AutopilotDiscoveryResult(
+            job_id="job-startup-prompt", status="completed", provider=provider,
+            started_at="2026-11-07T00:00:00+00:00", finished_at="2026-11-07T00:00:01+00:00",
+            duration_seconds=1, device_name="USB phone", target_ready=True,
+            runtime_prompts=[
+                RuntimePromptObservation(
+                    prompt_id=prompt_id, kind="runtime_permission",
+                    choices=[RuntimePromptChoice(
+                        key="allow", label="Allow while using the app", decision="allow",
+                        locators=[DiscoveryLocator(strategy="id", value="permission_allow", confidence=0.99)],
+                    )],
+                ),
+            ],
+            entry_prompt_path=[RuntimePromptBranchRef(prompt_id=prompt_id, choice_key="allow")],
+        )
+
     results = service._run_sync(
         "job-startup-prompt",
         "https://devicefarm.invalid/appium",
         "arn:uploaded-app",
         AutopilotSuiteRequest(
             target_kind="android",
-            provider="devicefarm",
+            provider=provider,
             device_name="Google Pixel 8",
             max_tests=2,
         ),
@@ -2622,11 +2649,37 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, mo
         1000,
         1000,
         1000,
+        discovery=discovery,
     )
 
-    assert execution_order == ["startup-prompt", "cold-launch"]
+    expected = ["startup-prompt"]
+    if provider == "local_runner":
+        expected.append("QT-SETUP-ENTRY-PROMPT-1")
+        assert results[0].evidence["setup_prompt_choices"][0]["choice"] == "allow"
+    assert execution_order == [*expected, "cold-launch"]
     assert [result.test_id for result in results] == ["cold-launch", "startup-prompt"]
     assert all(result.status == "passed" for result in results)
+
+
+def test_local_prompt_reset_can_verify_launch_when_bulk_revoke_fails():
+    package = "com.qtx.demo"
+    commands = []
+
+    def execute_script(command, _arguments):
+        commands.append(command)
+        if command == "mobile: changePermissions":
+            raise RuntimeError("The device rejected bulk permission revocation")
+
+    driver = SimpleNamespace(
+        terminate_app=lambda name: commands.append(name),
+        execute_script=execute_script,
+    )
+
+    AutopilotSuiteService._reset_prompt_case_state(
+        driver, package, "android", allow_launch_after_revoke_failure=True,
+    )
+
+    assert commands == [package, "mobile: clearApp", "mobile: changePermissions"]
 
 
 def test_suite_device_farm_reinstalls_app_to_rearm_prompt_cases(tmp_path, monkeypatch):
