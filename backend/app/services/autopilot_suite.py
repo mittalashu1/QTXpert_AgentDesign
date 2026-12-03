@@ -1202,6 +1202,11 @@ class AutopilotSuiteService:
         is_ios = request.target_kind == "ios"
         is_device_farm = request.provider == "devicefarm"
         is_browserstack = request.provider == "browserstack"
+        is_local_android = request.provider == "local_runner" and not is_ios
+        local_entry_prompt_ids = (
+            {ref.prompt_id for ref in (discovery.entry_prompt_path or [])}
+            if is_local_android and discovery is not None else set()
+        )
         has_prompt_cases = request.prompt_only or any(
             any(step.action == "prompt_choice" for step in test.steps)
             for test in tests
@@ -1350,7 +1355,8 @@ class AutopilotSuiteService:
                     # native entry prompt. Preserve that known prompt so its
                     # observed entry path can be replayed before the app case.
                     preserve_known_system_prompt=(
-                        initial_prompt_test_index is not None or has_app_confirmation_cases
+                        initial_prompt_test_index is not None
+                        or has_app_confirmation_cases or bool(local_entry_prompt_ids)
                     ),
                 )
             except Exception as exc:
@@ -1598,7 +1604,10 @@ class AutopilotSuiteService:
                                 max(0, round((time.monotonic() - reset_started) * 1000)),
                             )
                         else:
-                            self._reset_prompt_case_state(driver, package, request.target_kind)
+                            self._reset_prompt_case_state(
+                                driver, package, request.target_kind,
+                                allow_launch_after_revoke_failure=is_local_android,
+                            )
                             self._activate_application(
                                 driver,
                                 package,
@@ -1614,18 +1623,30 @@ class AutopilotSuiteService:
                             driver,
                             package,
                             activity_hint,
-                            preserve_known_system_prompt=has_prompt_step,
+                            preserve_known_system_prompt=has_prompt_step or bool(local_entry_prompt_ids),
                             use_provider_reset=not is_device_farm and not (has_prompt_step and preserves_app_confirmation_data),
                         )
                     if has_prompt_step:
                         prompt_case_count += 1
+                    case_source = safe_page_source(driver)
+                    if local_entry_prompt_ids and not has_prompt_step:
+                        entry_prompt_id = AutopilotDiscoveryService._runtime_prompt_fingerprint(
+                            driver, case_source, request.target_kind,
+                        )
+                        if entry_prompt_id in local_entry_prompt_ids:
+                            setup_prompt_choices.extend(self._replay_observed_entry_prompt_path(
+                                driver, test, discovery, package, request.target_kind, evidence_dir,
+                                input_values=input_values,
+                                sensitive_input_keys=sensitive_input_keys,
+                                launch_activity=activity_hint,
+                            ))
+                            case_source = safe_page_source(driver)
                     if video_requested and reused_sign_in:
                         video_status = "suppressed_sensitive_input"
                     elif video_requested:
                         # Prompt state reset finishes before recording starts, so this case's
                         # video begins on the reinstalled app.
                         video_started, video_status = self._start_video_recording(driver)
-                    case_source = safe_page_source(driver)
                     if expected_prompt_kind and AutopilotDiscoveryService._runtime_prompt_kind(
                         driver, case_source, request.target_kind
                     ) == expected_prompt_kind:
@@ -1930,7 +1951,9 @@ class AutopilotSuiteService:
         )
 
     @staticmethod
-    def _reset_prompt_case_state(driver, package: str | None, target_kind: str) -> None:
+    def _reset_prompt_case_state(
+        driver, package: str | None, target_kind: str, *, allow_launch_after_revoke_failure: bool = False,
+    ) -> None:
         """Re-arm native prompt state before replaying another prompt branch.
 
         Permission dialogs are stateful: dismissing/granting one branch usually
@@ -1987,9 +2010,15 @@ class AutopilotSuiteService:
             raise ProviderLifecycleUnavailable(
                 f"The provider could not clear app data to replay this Android prompt ({type(exc).__name__})."
             ) from exc
-        AutopilotSuiteService._revoke_android_prompt_permissions(
-            driver, package, app_stopped=True
-        )
+        try:
+            AutopilotSuiteService._revoke_android_prompt_permissions(driver, package, app_stopped=True)
+        except ProviderLifecycleUnavailable as exc:
+            if not allow_launch_after_revoke_failure or isinstance(exc.__cause__, LocalDeviceUnavailable):
+                raise
+            # Some Android builds refuse bulk revocation even after clearApp.
+            # Relaunch and require the observed prompt to be present before
+            # running its choice. A successful clear alone proves no outcome.
+            _LOGGER.info("Autopilot will verify the permission prompt after clearing local app data.")
 
     @staticmethod
     def _revoke_android_prompt_permissions(
