@@ -553,6 +553,60 @@ def test_observed_prompt_branch_is_linked_and_added_for_the_next_wave():
     assert {choice.decision for choice in followup.choices} == {"allow", "deny"}
 
 
+@pytest.mark.asyncio
+async def test_timed_out_suite_keeps_completed_cases(tmp_path, monkeypatch):
+    apk = tmp_path / "demo.apk"
+    apk.write_bytes(b"synthetic test APK")
+    first = _test_ir([QTXIRStep(action="inspect_ui", description="Inspect the first screen")])
+    second = first.model_copy(update={"test_id": "unreached-case"})
+
+    async def load_job(_job_id):
+        return {"apk_path": str(apk), "target_kind": "android"}
+
+    async def load_analysis(_job_id):
+        return SimpleNamespace(package_name="com.qtx.demo", main_activity=".MainActivity")
+
+    async def stop_remote_session(*_args):
+        return None
+
+    prototype = SimpleNamespace(
+        load_job=load_job,
+        load_analysis=load_analysis,
+        resolve_appium_url=lambda _request: "http://127.0.0.1:4723",
+        _stop_device_farm_session=stop_remote_session,
+    )
+    service = AutopilotSuiteService(Settings(), prototype)
+    monkeypatch.setattr(
+        "app.services.autopilot_suite.AutopilotIRCompiler.compile_bundle",
+        lambda *_args, **_kwargs: SimpleNamespace(tests=[first, second]),
+    )
+    events = []
+
+    def run_partial(*_args, on_case_complete, stop_requested, **_kwargs):
+        events.append(stop_requested)
+        on_case_complete(AutopilotSuiteTestResult(
+            test_id=first.test_id, title=first.title, status="passed", evidence={"observed": True},
+        ))
+
+    async def simulate_timeout(worker, *, timeout):
+        await worker
+        raise TimeoutError()
+
+    monkeypatch.setattr(service, "_run_sync", run_partial)
+    monkeypatch.setattr("app.services.autopilot_suite.asyncio.wait_for", simulate_timeout)
+
+    result = await service.run("timed-suite", AutopilotSuiteRequest(provider="appium"), None)
+
+    assert result.status == "partial"
+    assert result.executed_count == result.passed_count == result.remaining_count == 1
+    assert [(item.test_id, item.status) for item in result.tests] == [
+        (first.test_id, "passed"), (second.test_id, "blocked"),
+    ]
+    assert result.tests[0].evidence == {"observed": True}
+    assert "time limit" in result.tests[1].error
+    assert events[0].is_set()
+
+
 def test_suite_runner_supports_only_explicit_ir_allowlist():
     service = AutopilotSuiteService(Settings(), prototype=object())
     safe = _test_ir([
@@ -2585,6 +2639,9 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, mo
             driver.show_prompt()
 
     service._reset_to_application = reset
+    if provider == "local_runner":
+        service._reset_prompt_case_state = lambda *_args, **_kwargs: driver.show_prompt()
+        service._activate_application = lambda *_args, **_kwargs: None
     execution_order = []
 
     def execute(_driver, test, *_args, **_kwargs):
@@ -2614,8 +2671,11 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, mo
         ),
     ]).model_copy(update={"test_id": "startup-prompt"})
 
+    scheduled_tests = [smoke_test, prompt_test]
     discovery = None
     if provider == "local_runner":
+        sibling_prompt = prompt_test.model_copy(update={"test_id": "sibling-prompt"})
+        scheduled_tests = [prompt_test, sibling_prompt, smoke_test]
         prompt_id = AutopilotDiscoveryService._runtime_prompt_fingerprint(driver, driver.page_source)
         discovery = AutopilotDiscoveryResult(
             job_id="job-startup-prompt", status="completed", provider=provider,
@@ -2643,7 +2703,7 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, mo
             device_name="Google Pixel 8",
             max_tests=2,
         ),
-        [smoke_test, prompt_test],
+        scheduled_tests,
         "com.qtx.demo",
         None,
         1000,
@@ -2655,9 +2715,12 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, mo
     expected = ["startup-prompt"]
     if provider == "local_runner":
         expected.append("QT-SETUP-ENTRY-PROMPT-1")
-        assert results[0].evidence["setup_prompt_choices"][0]["choice"] == "allow"
-    assert execution_order == [*expected, "cold-launch"]
-    assert [result.test_id for result in results] == ["cold-launch", "startup-prompt"]
+        assert results[-1].evidence["setup_prompt_choices"][0]["choice"] == "allow"
+    expected.append("cold-launch")
+    if provider == "local_runner":
+        expected.append("sibling-prompt")
+    assert execution_order == expected
+    assert [result.test_id for result in results] == [test.test_id for test in scheduled_tests]
     assert all(result.status == "passed" for result in results)
 
 
