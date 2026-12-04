@@ -186,11 +186,13 @@ def _ensure_runtime_operation_available(
     job: dict[str, Any],
     record: Optional[AutopilotJob],
     operation: str,
+    *,
+    owning_run_id: Optional[str] = None,
 ) -> None:
     """Prevent two device-owning Autopilot operations from overlapping."""
     phase = _resolved_autopilot_phase(job, record)
     suite_run = _suite_run_state(record)
-    if suite_run and suite_run.status in {"queued", "running"}:
+    if suite_run and suite_run.run_id != owning_run_id and suite_run.status in {"queued", "running"}:
         phase = "running"
     if phase in {"running", "exploring"}:
         activity = "suite execution" if phase == "running" else "Runtime Discovery"
@@ -5552,6 +5554,18 @@ async def run_autopilot_discovery(
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
+    return await _discover_autopilot_target(job_id, payload, user, settings, db)
+
+
+async def _discover_autopilot_target(
+    job_id: str,
+    payload: AutopilotDiscoveryRequest,
+    user: User,
+    settings: Settings,
+    db: AsyncSession,
+    *,
+    run_id: Optional[str] = None,
+) -> AutopilotDiscoveryResult:
     """Perform bounded safe navigation and persist the discovered app map."""
     service = _service(settings)
     # Materialising a large repository asset can roll back the request
@@ -5562,7 +5576,7 @@ async def run_autopilot_discovery(
     record = await _safe_job_record(db, job_id, owner_id)
     stored_setup = getattr(record, "setup_profile", None) or job.get("setup_profile") or {}
     payload = payload.model_copy(update={"scope_modules": list(stored_setup.get("scope_modules") or [])})
-    _ensure_runtime_operation_available(job, record, "start Runtime Discovery")
+    _ensure_runtime_operation_available(job, record, "start Runtime Discovery", owning_run_id=run_id)
     target_kind = str(job.get("target_kind") or "android")
     continuation = None
     if payload.continuation_token:
@@ -6548,6 +6562,62 @@ async def _save_suite_run_progress(
         logger.warning("Autopilot batch progress could not be saved job_id=%s", job_id, exc_info=True)
 
 
+async def _discover_for_queued_suite(
+    job_id: str, owner_id: UUID, run_id: str, request: AutopilotSuiteRequest,
+    settings: Settings, db: AsyncSession,
+) -> AutopilotSuiteRequest:
+    """Keep the crawl and execution in the same server operation."""
+    discovery_request = AutopilotDiscoveryRequest.model_validate(request.model_dump()).model_copy(update={
+        "max_screens": 120,
+        "max_actions": 300,
+        "include_transaction_journeys": request.target_kind != "web" and request.run_all_eligible,
+    })
+    cursors: set[str] = set()
+    previous = None
+    while True:
+        actor = await db.get(User, owner_id)
+        if actor is None:
+            raise HTTPException(status_code=404, detail="The saved run no longer has an owner.")
+        result = await _discover_autopilot_target(
+            job_id, discovery_request, actor, settings, db, run_id=run_id,
+        )
+        advanced = previous is None or (
+            result.screen_count > previous.screen_count
+            or result.control_count > previous.control_count
+            or len(result.transitions) > len(previous.transitions)
+        )
+        cursor = result.exploration_cursor
+        logger.info(
+            "autopilot_pipeline_discovery job_id=%s status=%s screens=%s authenticated=%s resumable=%s",
+            job_id, result.status, result.screen_count, result.authenticated_surface_observed,
+            bool(advanced and result.can_continue and cursor),
+        )
+        if not advanced or not result.can_continue or not cursor or cursor in cursors:
+            break
+        cursors.add(cursor)
+        previous = result
+        discovery_request = discovery_request.model_copy(update={"continuation_token": cursor})
+
+    if not _discovery_is_ready_for_cases(result):
+        if _discovery_supports_prompt_only_execution(result):
+            return request.model_copy(update={"prompt_only": True, "run_all_eligible": False})
+        raise HTTPException(
+            status_code=409,
+            detail=result.checkpoint_message or result.last_attempt_reason or result.error or result.stop_reason,
+        )
+
+    job = await _service(settings).load_job(job_id)
+    record = await _safe_job_record(db, job_id, owner_id)
+    if _resolved_autopilot_phase(job, record) == "cases_pending_review":
+        actor = await db.get(User, owner_id)
+        if actor is None:
+            raise HTTPException(status_code=404, detail="The saved run no longer has an owner.")
+        await approve_autopilot_cases(
+            job_id, AutopilotCaseApprovalRequest(approve_all=True), actor, settings, db,
+        )
+    return request
+
+
 async def _execute_queued_suite(
     job_id: str, owner_id: UUID, run_id: str, request: AutopilotSuiteRequest, settings: Settings,
 ) -> None:
@@ -6563,6 +6633,16 @@ async def _execute_queued_suite(
                 "status": "running", "updated_at": datetime.now(timezone.utc).isoformat(),
             }).model_dump(mode="json")
             await db.commit()
+            if request.discover_first:
+                request = await _discover_for_queued_suite(job_id, owner_id, run_id, request, settings, db)
+                record = await _safe_job_record(db, job_id, owner_id)
+                current = _suite_run_state(record)
+                if record is None or current is None or current.run_id != run_id:
+                    return
+                record.suite_run = current.model_copy(update={
+                    "activity": "execution", "updated_at": datetime.now(timezone.utc).isoformat(),
+                }).model_dump(mode="json")
+                await db.commit()
             user = await db.get(User, owner_id)
             if user is None:
                 return
@@ -6617,6 +6697,7 @@ async def start_autopilot_suite(
     _ensure_runtime_operation_available(job, record, "start case execution")
     run = AutopilotSuiteRunStatus(
         run_id=str(uuid4()), status="queued", updated_at=datetime.now(timezone.utc).isoformat(),
+        activity="discovery" if payload.discover_first else "execution",
     )
     record.suite_run = run.model_dump(mode="json")
     await db.commit()

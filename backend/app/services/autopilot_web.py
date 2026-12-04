@@ -671,8 +671,8 @@ class AutopilotWebService:
                         stop_override = stop_override or auth_reason
                         if not _same_origin(target_url, page.url):
                             continue
-                        if actions >= request.max_actions:
-                            break
+                        # Links already added to the queue counted against
+                        # this batch's action budget. Finish visiting them.
                         await queue_links(current)
                         auth_submit = self._auth_submit_control(current.controls, include_disabled=True) if auth_reason else None
 

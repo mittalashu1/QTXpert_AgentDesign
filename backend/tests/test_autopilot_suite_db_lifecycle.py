@@ -7,7 +7,7 @@ import pytest
 
 from app.api.routes import autopilot
 from app.api.routes.autopilot import _run_suite_without_db_connection, _run_without_db_connection
-from app.schemas.autopilot import AutopilotSuiteRequest
+from app.schemas.autopilot import AutopilotDiscoveryResult, AutopilotSuiteRequest, DiscoveredScreen
 
 
 @pytest.mark.asyncio
@@ -31,6 +31,35 @@ async def test_start_suite_queues_once_and_returns_before_device_execution(monke
         db.commit.assert_awaited_once()
     finally:
         autopilot._ACTIVE_SUITE_RUNS.discard(first.run_id)
+
+
+@pytest.mark.asyncio
+async def test_queued_crawl_follows_the_cursor_and_approves_the_observed_cases(monkeypatch):
+    user = SimpleNamespace(id=uuid4())
+    db = SimpleNamespace(get=AsyncMock(return_value=user))
+    first = AutopilotDiscoveryResult(
+        job_id="job", status="partial", provider="appium", target_kind="android", device_name="test",
+        started_at="2026-12-04T12:00:00Z", finished_at="2026-12-04T12:00:01Z", duration_seconds=1,
+        screen_count=2, target_ready=True, interactive_surface_ready=True, can_continue=True,
+        exploration_cursor="next-route",
+        screens=[DiscoveredScreen(screen_id="screen-001", fingerprint="fixture", title="Fixture")],
+    )
+    final = first.model_copy(update={"status": "completed", "screen_count": 3, "can_continue": False})
+    discover = AsyncMock(side_effect=[first, final])
+    approve = AsyncMock()
+    service = SimpleNamespace(load_job=AsyncMock(return_value={"phase": "cases_pending_review"}))
+    monkeypatch.setattr(autopilot, "_service", lambda _: service)
+    monkeypatch.setattr(autopilot, "_safe_job_record", AsyncMock(return_value=None))
+    monkeypatch.setattr(autopilot, "_discover_autopilot_target", discover)
+    monkeypatch.setattr(autopilot, "approve_autopilot_cases", approve)
+
+    request = AutopilotSuiteRequest(run_all_eligible=True, discover_first=True, provider="appium")
+    execution = await autopilot._discover_for_queued_suite("job", user.id, "run-id", request, None, db)
+
+    assert [call.args[1].continuation_token for call in discover.await_args_list] == [None, "next-route"]
+    assert all(call.kwargs["run_id"] == "run-id" for call in discover.await_args_list)
+    assert execution.run_all_eligible
+    assert approve.await_args.args[1].approve_all
 
 
 class _SessionStub:
