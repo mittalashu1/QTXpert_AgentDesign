@@ -11,16 +11,17 @@ from __future__ import annotations
 import re
 import hashlib
 from datetime import datetime, timezone
-from app.services.autopilot_instructions import scope_allows_case
+from app.services.autopilot_instructions import field_identity, scope_allows_case
 from app.services.autopilot_progress import apply_business_answer
 from textwrap import dedent
-from typing import Mapping, Optional
+from typing import Iterable, Mapping, Optional
 
 from app.schemas.autopilot import (
     AutopilotAnalysis,
     AutopilotAutomationBundle,
     AutopilotDiscoveryResult,
     AutopilotInputRequest,
+    AutopilotSavedInput,
     AutopilotSetupProfile,
     AutopilotTest,
     DiscoveredControl,
@@ -197,6 +198,44 @@ def is_credential_bundle_label(label: object) -> bool:
     return has_sign_in and has_identity and "password" in normalized
 
 
+def bound_input_metadata(setup: AutopilotSetupProfile) -> dict[str, AutopilotSavedInput]:
+    """Select current values and eligible history from already scoped metadata."""
+    current = {}
+    reusable = {}
+    for item in getattr(setup, "saved_inputs", None) or []:
+        if getattr(item, "job_id", None) == getattr(setup, "job_id", None):
+            current[item.key] = item
+        elif (
+            getattr(setup, "reuse_existing_test_data", False)
+            and item.job_id
+            and item.has_value
+            and item.save_for_reuse
+            and item.category == "credential"
+            and (
+                (item.key == "credential_reference" and is_credential_bundle_label(item.label))
+                or (item.source in {"runtime", "user"} and item.key.startswith(("initial_auth_", "runtime_")))
+            )
+        ):
+            reusable.setdefault(item.key, item)
+    return {**reusable, **current}
+
+
+def starting_field_for_request(
+    saved_inputs: Iterable[AutopilotSavedInput], request: AutopilotInputRequest,
+) -> Optional[AutopilotSavedInput]:
+    """Match a supplied starting value to a single observed field."""
+    if _runtime_input_hint(request) == "otp":
+        return None
+    identities = {field_identity(getattr(request, "field_label", None) or ""), field_identity(request.label)}
+    matches = [
+        item for item in saved_inputs
+        if item.key.startswith(("initial_data_", "initial_auth_"))
+        and item.has_value and item.category == request.category
+        and field_identity(item.label) in identities
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def credential_value_available(setup: Optional[AutopilotSetupProfile]) -> bool:
     """Return whether an authenticated journey has usable sign-in setup.
 
@@ -211,21 +250,11 @@ def credential_value_available(setup: Optional[AutopilotSetupProfile]) -> bool:
     if setup is None:
         return False
     decisions = getattr(setup, "input_decisions", {}) or {}
-    saved_inputs = list(getattr(setup, "saved_inputs", []) or [])
-
-    # A current plan-level credential bundle is already validated as containing
-    # both username and password by ``apply_submissions``. It can therefore map
-    # to the field-level runtime requests without exposing the bundle here.
-    generic_bundle = next(
-        (
-            item
-            for item in saved_inputs
-            if item.key == "credential_reference"
-            and item.has_value
-            and item.job_id == setup.job_id
-            and is_credential_bundle_label(item.label)
-        ),
-        None,
+    bindings = bound_input_metadata(setup)
+    bundle = bindings.get("credential_reference")
+    has_bundle = bool(
+        bundle and bundle.has_value and is_credential_bundle_label(bundle.label)
+        and decisions.get("credential_reference") != "skip"
     )
 
     runtime_requests = [
@@ -234,31 +263,20 @@ def credential_value_available(setup: Optional[AutopilotSetupProfile]) -> bool:
         if item.category == "credential"
     ]
     if runtime_requests:
-        # A username/password bundle cannot satisfy a later OTP/MFA screen.
-        # Keep that field visible as a fresh, supervised checkpoint even when
-        # the user chose to reuse the saved credential bundle.
-        if generic_bundle is not None and not any(
-            _runtime_input_hint(item) == "otp" for item in runtime_requests
-        ):
-            return True
-
-        # Runtime discovery creates separate, stable username/password keys.
-        # Every non-OTP credential field must have an encrypted value with an
-        # accepted decision; a stale decision alone must never unblock a login.
         for request in runtime_requests:
             hint = _runtime_input_hint(request)
-            if hint == "otp":
-                return False
             decision = decisions.get(request.key)
-            metadata = next(
-                (
-                    item
-                    for item in saved_inputs
-                    if item.key == request.key and item.job_id == setup.job_id
-                ),
-                None,
-            )
-            if decision not in {"provide", "reuse"} or metadata is None or not metadata.has_value:
+            if hint == "otp" or decision == "skip":
+                return False
+            if has_bundle and (
+                not setup.progressive_intake
+                or field_identity(request.field_label or request.label) in {"username", "password"}
+            ):
+                continue
+            metadata = bindings.get(request.key)
+            if metadata and metadata.has_value and decision in {"provide", "reuse"}:
+                continue
+            if starting_field_for_request(bindings.values(), request) is None:
                 return False
         return True
 
@@ -268,7 +286,7 @@ def credential_value_available(setup: Optional[AutopilotSetupProfile]) -> bool:
     if str(getattr(setup, "credential_reference", "") or "").strip():
         return True
     decision = decisions.get("credential_reference")
-    return decision in {"provide", "reuse"} and generic_bundle is not None
+    return decision in {"provide", "reuse"} and has_bundle
 
 
 def build_input_requests(

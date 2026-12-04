@@ -160,6 +160,7 @@ async def test_reusing_saved_test_data_preserves_earlier_run_bindings():
     )
     assert [row.job_id for row in rows] == [first.job_id, second.job_id]
     assert rows[0].encrypted_value == rows[1].encrypted_value
+    assert rows[0].updated_at == rows[1].updated_at
     assert rows[0].decision == "provide"
     assert [(item.job_id, item.decision) for item in metadata] == [(second.job_id, "reuse")]
     first_metadata = await list_metadata(db, owner_id, project_id, scope, job_id=first.job_id)

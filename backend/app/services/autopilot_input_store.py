@@ -446,8 +446,12 @@ async def apply_submissions(
             )
             db.add(row)
         now = _now()
-        if decision != "reuse" or row.encrypted_value != encrypted:
+        if decision != "reuse":
             row.updated_at = now
+        elif row.encrypted_value != encrypted:
+            # Copy the value's revision, so reusing it cannot look like a
+            # correction after the app has rejected the same sign-in.
+            row.updated_at = source.updated_at or now
         row.input_key = item.key
         row.label = request.label[:240]
         row.category = request.category
