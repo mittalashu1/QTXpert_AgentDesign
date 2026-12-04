@@ -69,6 +69,7 @@ from app.schemas.autopilot import (
     AutopilotTestAuditReport,
     AutopilotSuiteRequest,
     AutopilotSuiteResult,
+    AutopilotSuiteRunStatus,
 )
 from app.schemas.execution import AutopilotDefectCreate, DefectJiraDraftOut, DefectOut
 from app.schemas.upload_repository import ReuseUploadedAssetRequest
@@ -154,6 +155,22 @@ def _log_checkpoint_submission_rejection(
     )
 
 _REPOSITORY_MATERIALIZATION_TASKS: set[str] = set()
+_ACTIVE_SUITE_RUNS: set[str] = set()
+
+
+def _suite_run_state(record: Optional[AutopilotJob]) -> Optional[AutopilotSuiteRunStatus]:
+    raw = getattr(record, "suite_run", None)
+    if not raw:
+        return None
+    run = AutopilotSuiteRunStatus.model_validate(raw)
+    if run.status in {"queued", "running"} and run.run_id not in _ACTIVE_SUITE_RUNS:
+        updated = datetime.fromisoformat(run.updated_at)
+        if (datetime.now(timezone.utc) - updated).total_seconds() > 1800:
+            return run.model_copy(update={
+                "status": "failed",
+                "error": "The execution worker stopped responding. Completed results were kept.",
+            })
+    return run
 
 
 def _service(settings: Settings) -> AutopilotPrototypeService:
@@ -172,6 +189,9 @@ def _ensure_runtime_operation_available(
 ) -> None:
     """Prevent two device-owning Autopilot operations from overlapping."""
     phase = _resolved_autopilot_phase(job, record)
+    suite_run = _suite_run_state(record)
+    if suite_run and suite_run.status in {"queued", "running"}:
+        phase = "running"
     if phase in {"running", "exploring"}:
         activity = "suite execution" if phase == "running" else "Runtime Discovery"
         raise HTTPException(
@@ -5547,11 +5567,11 @@ async def run_autopilot_discovery(
     continuation = None
     if payload.continuation_token:
         continuation = _record_discovery(record, job)
-        if target_kind != "android" or payload.observe_only:
-            raise HTTPException(status_code=409, detail="Saved crawl continuation requires Android navigation discovery.")
+        if payload.observe_only:
+            raise HTTPException(status_code=409, detail="Saved crawl continuation requires navigation discovery.")
         if (
             continuation is None or not continuation.can_continue or not continuation.screens
-            or continuation.job_id != job_id or continuation.target_kind != "android"
+            or continuation.job_id != job_id or continuation.target_kind != target_kind
             or continuation.target_ready is not True or continuation.observe_only
             or continuation.exploration_cursor != payload.continuation_token
         ):
@@ -5627,6 +5647,7 @@ async def run_autopilot_discovery(
             job_id,
             web_request,
             input_values=discovery_input_values,
+            **({"previous_discovery": continuation} if continuation is not None else {}),
         )
     else:
         artifact_path = await _ensure_local_artifact(db, service, job_id, user, owner_id=owner_id)
@@ -6169,6 +6190,18 @@ async def execute_autopilot_suite(
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
+    return await _execute_autopilot_suite(job_id, payload, user, settings, db)
+
+
+async def _execute_autopilot_suite(
+    job_id: str,
+    payload: AutopilotSuiteRequest,
+    user: User,
+    settings: Settings,
+    db: AsyncSession,
+    *,
+    run_id: Optional[str] = None,
+):
     """Execute eligible QTX IR cases and record cases awaiting setup or review."""
     service = _service(settings)
     # Capture the immutable owner id before any repository operation can roll
@@ -6196,6 +6229,8 @@ async def execute_autopilot_suite(
             detail="Prompt-only execution is available for Android and iOS.",
         )
     record = await _safe_job_record(db, job_id, owner_id)
+    if run_id is None:
+        _ensure_runtime_operation_available(job, record, "start case execution")
     phase = _resolved_autopilot_phase(job, record)
     latest_discovery = _record_discovery(record, job)
     prior_suite = getattr(record, "suite_execution", None) or job.get("suite_execution")
@@ -6359,6 +6394,11 @@ async def execute_autopilot_suite(
             )
         else:
             input_values, sensitive_input_keys = await _resolve_suite_input_values(db, settings, record, setup)
+        batch_progress = None
+        if run_id:
+            async def batch_progress(partial: AutopilotSuiteResult) -> None:
+                await _save_suite_run_progress(job_id, owner_id, run_id, partial)
+
         result = await _run_suite_without_db_connection(
             db,
             AutopilotSuiteService(settings, service).run,
@@ -6368,6 +6408,7 @@ async def execute_autopilot_suite(
             setup,
             input_values=input_values,
             sensitive_input_keys=sensitive_input_keys,
+            **({"on_batch_complete": batch_progress} if batch_progress else {}),
             **_local_autopilot_options(record, payload, analysis_for_setup),
         )
     result = result.model_copy(update={"execution_mode": payload.execution_mode})
@@ -6485,6 +6526,115 @@ async def execute_autopilot_suite(
     except ValueError:
         logger.info("Autopilot suite terminal phase update skipped for legacy job_id=%s", job_id)
     return result
+
+
+async def _save_suite_run_progress(
+    job_id: str, owner_id: UUID, run_id: str, result: AutopilotSuiteResult,
+) -> None:
+    try:
+        async with AsyncSessionLocal() as db:
+            record = await _safe_job_record(db, job_id, owner_id)
+            current = _suite_run_state(record)
+            if record is None or current is None or current.run_id != run_id:
+                return
+            record.suite_execution = _strip_suite_evidence_paths(result).model_dump(mode="json")
+            record.suite_run = current.model_copy(update={
+                "completed_cases": result.executed_count,
+                "remaining_cases": result.remaining_count,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }).model_dump(mode="json")
+            await db.commit()
+    except Exception:
+        logger.warning("Autopilot batch progress could not be saved job_id=%s", job_id, exc_info=True)
+
+
+async def _execute_queued_suite(
+    job_id: str, owner_id: UUID, run_id: str, request: AutopilotSuiteRequest, settings: Settings,
+) -> None:
+    result = None
+    error = None
+    try:
+        async with AsyncSessionLocal() as db:
+            record = await _safe_job_record(db, job_id, owner_id)
+            current = _suite_run_state(record)
+            if record is None or current is None or current.run_id != run_id or current.status != "queued":
+                return
+            record.suite_run = current.model_copy(update={
+                "status": "running", "updated_at": datetime.now(timezone.utc).isoformat(),
+            }).model_dump(mode="json")
+            await db.commit()
+            user = await db.get(User, owner_id)
+            if user is None:
+                return
+            result = await _execute_autopilot_suite(job_id, request, user, settings, db, run_id=run_id)
+    except HTTPException as exc:
+        error = str(exc.detail)
+    except Exception:
+        error = "Execution was interrupted. Completed results are available in the report."
+        logger.exception("Autopilot background suite interrupted job_id=%s", job_id)
+    finally:
+        _ACTIVE_SUITE_RUNS.discard(run_id)
+
+    async with AsyncSessionLocal() as db:
+        record = await _safe_job_record(db, job_id, owner_id)
+        current = _suite_run_state(record)
+        if record is None or current is None or current.run_id != run_id:
+            return
+        if result is not None:
+            record.suite_execution = result.model_dump(mode="json")
+        record.suite_run = current.model_copy(update={
+            "status": "failed" if error else "completed",
+            "error": error,
+            "completed_cases": result.executed_count if result else current.completed_cases,
+            "remaining_cases": result.remaining_count if result else current.remaining_cases,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }).model_dump(mode="json")
+        await db.commit()
+
+
+@router.post("/{job_id}/suite/start", response_model=AutopilotSuiteRunStatus, status_code=202)
+async def start_autopilot_suite(
+    job_id: str,
+    payload: AutopilotSuiteRequest,
+    background_tasks: BackgroundTasks,
+    user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+):
+    """Schedule a single report's suite without a long HTTP connection."""
+    owner_id = user.id
+    job = await _require_owned_job(_service(settings), job_id, user, owner_id=owner_id)
+    record = await db.scalar(
+        select(AutopilotJob).where(
+            AutopilotJob.job_id == job_id, AutopilotJob.owner_id == owner_id,
+        ).with_for_update()
+    )
+    if record is None:
+        raise HTTPException(status_code=503, detail="The saved Autopilot run is unavailable. Try again when storage is online.")
+    current = _suite_run_state(record)
+    if current and current.status in {"queued", "running"}:
+        return current
+    _ensure_runtime_operation_available(job, record, "start case execution")
+    run = AutopilotSuiteRunStatus(
+        run_id=str(uuid4()), status="queued", updated_at=datetime.now(timezone.utc).isoformat(),
+    )
+    record.suite_run = run.model_dump(mode="json")
+    await db.commit()
+    _ACTIVE_SUITE_RUNS.add(run.run_id)
+    background_tasks.add_task(_execute_queued_suite, job_id, owner_id, run.run_id, payload, settings)
+    return run
+
+
+@router.get("/{job_id}/suite/run", response_model=AutopilotSuiteRunStatus | None)
+async def get_autopilot_suite_run(
+    job_id: str,
+    user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+):
+    owner_id = user.id
+    await _require_owned_job(_service(settings), job_id, user, owner_id=owner_id)
+    return _suite_run_state(await _safe_job_record(db, job_id, owner_id))
 
 
 @router.get("/{job_id}/suite", response_model=AutopilotSuiteResult | None)

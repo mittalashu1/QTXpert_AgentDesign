@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Lock
-from typing import Any, Callable, Dict
+from typing import Any, Awaitable, Callable, Dict
 
 from app.config import Settings
 from app.schemas.autopilot import (
@@ -138,6 +138,71 @@ class AutopilotSuiteService:
         )
 
     async def run(
+        self,
+        job_id: str,
+        request: AutopilotSuiteRequest,
+        discovery: AutopilotDiscoveryResult | None,
+        setup: AutopilotSetupProfile | None = None,
+        input_values: Dict[str, str] | None = None,
+        sensitive_input_keys: set[str] | None = None,
+        *,
+        local_target: LocalAndroidTarget | None = None,
+        on_batch_complete: Callable[[AutopilotSuiteResult], Awaitable[None]] | None = None,
+    ) -> AutopilotSuiteResult:
+        """Finish the selected regression in bounded device sessions."""
+        started = time.perf_counter()
+        batch_request = request
+        combined = None
+        previous_pending: set[str] | None = None
+        while True:
+            result = await self._run_batch(
+                job_id, batch_request, discovery, setup, input_values, sensitive_input_keys,
+                local_target=local_target,
+            )
+            result = result.model_copy(update={"execution_mode": request.execution_mode})
+            combined = result if combined is None else self._merge_batches(combined, result)
+            pending = set(result.unstarted_test_ids)
+            if not pending or (previous_pending is not None and not pending < previous_pending):
+                return combined.model_copy(update={
+                    "duration_seconds": round(time.perf_counter() - started, 2),
+                })
+            if on_batch_complete is not None:
+                await on_batch_complete(combined)
+            previous_pending = pending
+            batch_request = request.model_copy(update={"test_ids": result.unstarted_test_ids})
+
+    @staticmethod
+    def _merge_batches(
+        first: AutopilotSuiteResult, latest: AutopilotSuiteResult,
+    ) -> AutopilotSuiteResult:
+        by_id = {item.test_id: item for item in first.tests}
+        by_id.update((item.test_id, item) for item in latest.tests)
+        tests = list(by_id.values())
+        passed = sum(item.status == "passed" for item in tests)
+        failed = sum(item.status == "failed" for item in tests)
+        blocked = sum(item.status in {"blocked", "skipped"} for item in tests)
+        unfinished = bool(blocked or latest.remaining_count)
+        if passed and (failed or unfinished):
+            overall = "partial"
+        elif unfinished:
+            overall = "blocked"
+        else:
+            overall = "failed" if failed else "passed"
+        return first.model_copy(update={
+            "status": overall,
+            "finished_at": latest.finished_at,
+            "executed_count": first.executed_count + latest.executed_count,
+            "passed_count": passed,
+            "failed_count": failed,
+            "skipped_count": blocked,
+            "remaining_count": latest.remaining_count,
+            "unstarted_test_ids": latest.unstarted_test_ids,
+            "error": latest.error,
+            "discovery_update": latest.discovery_update or first.discovery_update,
+            "tests": tests,
+        })
+
+    async def _run_batch(
         self,
         job_id: str,
         request: AutopilotSuiteRequest,
@@ -280,6 +345,7 @@ class AutopilotSuiteService:
         progress_lock = Lock()
         completed_runtime: dict[str, AutopilotSuiteTestResult] = {}
         scheduled_runtime = {test.test_id: test for test in runtime_candidates}
+        paused_between_cases = Event()
 
         def record_case(result: AutopilotSuiteTestResult) -> None:
             with progress_lock:
@@ -431,6 +497,15 @@ class AutopilotSuiteService:
                     remaining_count = max(remaining_count, len(pending_tests))
                 remaining_count = max(remaining_count, selection_remaining_count)
             else:
+                window = self.settings.AUTOPILOT_SUITE_TIMEOUT_SECONDS
+                # Leave room for the active case to finish and for Appium to
+                # release the device before starting another session.
+                batch_options = {}
+                if request.run_all_eligible:
+                    batch_options = {
+                        "case_start_deadline": time.perf_counter() + window - min(120, window / 3),
+                        "paused_between_cases": paused_between_cases,
+                    }
                 results = await asyncio.wait_for(
                     asyncio.to_thread(
                         self._run_sync,
@@ -452,8 +527,9 @@ class AutopilotSuiteService:
                         device_farm_session=device_farm_session,
                         on_case_complete=record_case,
                         stop_requested=stop_runtime,
+                        **batch_options,
                     ),
-                    timeout=self.settings.AUTOPILOT_SUITE_TIMEOUT_SECONDS,
+                    timeout=window,
                 )
         except Exception as exc:
             stop_runtime.set()
@@ -533,6 +609,10 @@ class AutopilotSuiteService:
 
         results = static_results + results
         result_map = {item.test_id: item for item in results}
+        unstarted = []
+        if paused_between_cases.is_set():
+            unstarted = [test.test_id for test in runtime_candidates if test.test_id not in result_map]
+            remaining_count = len(unstarted)
         deferred_map = {item.test_id: item for item in deferred_results}
         ordered_results: list[AutopilotSuiteTestResult] = []
         for test in selected:
@@ -543,7 +623,9 @@ class AutopilotSuiteService:
         failed = sum(item.status == "failed" for item in ordered_results)
         blocked_count = sum(item.status == "blocked" for item in ordered_results)
         skipped = sum(item.status == "skipped" for item in ordered_results)
-        if failed == 0 and blocked_count == 0 and skipped == 0 and passed == len(results):
+        if unstarted:
+            overall = "partial"
+        elif failed == 0 and blocked_count == 0 and skipped == 0 and passed == len(results):
             overall = "passed"
         elif passed > 0:
             overall = "partial"
@@ -573,6 +655,7 @@ class AutopilotSuiteService:
             tests=ordered_results,
             discovery_update=discovery_update,
             remaining_count=remaining_count,
+            unstarted_test_ids=unstarted,
         )
 
     def _replay_observed_entry_prompt_path(
@@ -1230,6 +1313,8 @@ class AutopilotSuiteService:
         device_farm_session: Any = None,
         on_case_complete: Callable[[AutopilotSuiteTestResult], None] | None = None,
         stop_requested: Event | None = None,
+        case_start_deadline: float | None = None,
+        paused_between_cases: Event | None = None,
     ) -> list[AutopilotSuiteTestResult]:
         from appium import webdriver
         from appium.webdriver.client_config import AppiumClientConfig
@@ -1444,7 +1529,11 @@ class AutopilotSuiteService:
             package = str(package_hint or target_identity.get("package") or identity["package"] or "").strip() or None
             full_uat_run = self._verified_uat_enabled(request, discovery, package)
             share_sign_in = bool(
-                full_uat_run and package and not is_ios
+                (
+                    full_uat_run or request.execution_mode == "functional" and request.run_all_eligible
+                    and discovery and discovery.authenticated_surface_observed
+                )
+                and package and not is_ios
                 and request.provider in {"appium", "local_runner"} and not request.prompt_only
             )
             preserve_paired_state = (
@@ -1467,6 +1556,10 @@ class AutopilotSuiteService:
             for test_index, test in enumerate(execution_tests):
                 if stop_requested is not None and stop_requested.is_set():
                     break
+                if paused_between_cases is not None and case_start_deadline is not None:
+                    if results and time.perf_counter() >= case_start_deadline:
+                        paused_between_cases.set()
+                        break
                 test_started = time.perf_counter()
                 evidence_dir = evidence_root / self._safe_name(test.test_id)
                 evidence_dir.mkdir(parents=True, exist_ok=True)

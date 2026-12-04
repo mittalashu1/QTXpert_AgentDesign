@@ -11,6 +11,7 @@ from app.schemas.autopilot import (
     AutopilotAnalysis,
     AutopilotDiscoveryResult,
     AutopilotSuiteRequest,
+    AutopilotSuiteResult,
     AutopilotSuiteTestResult,
     DiscoveredControl,
     DiscoveredScreen,
@@ -23,6 +24,48 @@ from app.schemas.autopilot import (
     RuntimePromptObservation,
 )
 from app.services.autopilot_suite import AutopilotSuiteService
+
+
+@pytest.mark.asyncio
+async def test_full_suite_continues_unstarted_cases_and_keeps_results(monkeypatch):
+    service = AutopilotSuiteService(Settings(), prototype=object())
+    calls = []
+    progress = []
+
+    async def run_batch(job_id, request, *args, **kwargs):
+        calls.append(request.test_ids)
+        first_batch = len(calls) == 1
+        completed = AutopilotSuiteTestResult(
+            test_id="case-a" if first_batch else "case-b",
+            title="Observed case",
+            status="passed" if first_batch else "failed",
+        )
+        return AutopilotSuiteResult(
+            job_id=job_id, status="partial" if first_batch else "failed",
+            provider="appium", device_name="test device",
+            started_at="2026-12-04T12:00:00Z", finished_at="2026-12-04T12:01:00Z",
+            duration_seconds=60, selected_count=2 if first_batch else 1, executed_count=1,
+            tests=[completed], remaining_count=int(first_batch),
+            unstarted_test_ids=["case-b"] if first_batch else [],
+        )
+
+    async def save_progress(result):
+        progress.append(result.executed_count)
+
+    monkeypatch.setattr(service, "_run_batch", run_batch)
+    completed = await service.run(
+        "run-1", AutopilotSuiteRequest(provider="appium", run_all_eligible=True), None,
+        on_batch_complete=save_progress,
+    )
+
+    assert calls == [[], ["case-b"]]
+    assert progress == [1]
+    assert completed.selected_count == completed.executed_count == 2
+    assert completed.passed_count == completed.failed_count == 1
+    assert completed.remaining_count == 0
+    assert [(case.test_id, case.status) for case in completed.tests] == [
+        ("case-a", "passed"), ("case-b", "failed"),
+    ]
 
 
 class _Element:

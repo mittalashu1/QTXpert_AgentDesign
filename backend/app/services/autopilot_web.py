@@ -413,6 +413,8 @@ class AutopilotWebService:
         job_id: str,
         request: AutopilotDiscoveryRequest,
         input_values: Optional[Mapping[str, str]] = None,
+        *,
+        previous_discovery: Optional[AutopilotDiscoveryResult] = None,
     ) -> AutopilotDiscoveryResult:
         job = await self.prototype.load_job(job_id)
         target_url = request.target_url or job.get("target_url")
@@ -425,13 +427,19 @@ class AutopilotWebService:
         started = time.perf_counter()
         evidence_root = self.prototype._job_dir(job_id) / "evidence" / "web-discovery"
         evidence_root.mkdir(parents=True, exist_ok=True)
-        screens: list[DiscoveredScreen] = []
-        transitions = []
-        warnings: list[str] = []
+        screens = [screen.model_copy(deep=True) for screen in previous_discovery.screens] if previous_discovery else []
+        previous_screen_count = len(screens)
+        screen_limit = previous_screen_count + min(request.max_screens, self.settings.AUTOPILOT_WEB_MAX_PAGES)
+        transitions = list(previous_discovery.transitions) if previous_discovery else []
+        previous_transition_count = len(transitions)
+        warnings = list(previous_discovery.warnings) if previous_discovery else []
         visited: set[str] = set()
-        queue: list[str] = [target_url]
-        module_urls: set[str] = set()
-        probed_controls: set[str] = set()
+        queue = list(dict.fromkeys([
+            urldefrag(target_url)[0],
+            *(urldefrag(screen.url)[0] for screen in screens if screen.url and _same_origin(target_url, screen.url)),
+        ]))
+        module_urls = {urldefrag(screen.url)[0] for screen in screens if screen.url and screen.in_requested_scope}
+        probed_controls = {f"{edge.from_screen_id}:{edge.control_id}" for edge in transitions if edge.action == "tap"}
         actions = 0
         authenticated = False
         stop_override: Optional[str] = None
@@ -634,8 +642,10 @@ class AutopilotWebService:
                     queue.append(urldefrag(href)[0])
                     actions += 1
 
+            window = self.settings.AUTOPILOT_DISCOVERY_TIMEOUT_SECONDS
+            crawl_deadline = started + window - min(30, window / 4)
             try:
-                while queue and len(screens) < min(request.max_screens, self.settings.AUTOPILOT_WEB_MAX_PAGES):
+                while queue and len(screens) < screen_limit and time.perf_counter() < crawl_deadline:
                     current_url = queue.pop(0)
                     current_url = urldefrag(urljoin(target_url, current_url))[0]
                     if current_url in visited or not _same_origin(target_url, current_url):
@@ -671,7 +681,7 @@ class AutopilotWebService:
                         # until the request's safe action/page budget is met,
                         # then return to the original URL after each probe.
                         for control in current.controls:
-                            if actions >= request.max_actions or len(screens) >= request.max_screens:
+                            if actions >= request.max_actions or len(screens) >= screen_limit or time.perf_counter() >= crawl_deadline:
                                 break
                             if not self._safe_probe_control(control):
                                 continue
@@ -734,13 +744,16 @@ class AutopilotWebService:
                                 )
                     except Exception as exc:
                         warnings.append(f"Could not inspect {current_url}: {type(exc).__name__}: {str(exc)[:180]}")
+                reached_budget = len(screens) >= screen_limit or actions >= request.max_actions or time.perf_counter() >= crawl_deadline
                 stop_reason = stop_override or (
                     "Observe-only discovery captured the initial page"
                     if request.observe_only
                     else f"Reached max_screens={request.max_screens}"
-                    if len(screens) >= request.max_screens
+                    if len(screens) >= screen_limit
                     else f"Reached max_actions={request.max_actions}"
                     if actions >= request.max_actions
+                    else "Reached the discovery time budget"
+                    if time.perf_counter() >= crawl_deadline
                     else "No additional safe same-origin pages or controls were available"
                 )
                 if stop_override and stop_override not in warnings:
@@ -750,9 +763,9 @@ class AutopilotWebService:
             finally:
                 await context.close()
         finished_at = datetime.now(timezone.utc)
-        status_value = "completed" if screens and not warnings else "partial" if screens else "failed"
-        bounded = stop_reason.lower()
-        can_continue = any(token in bounded for token in ("max_screens", "max_actions"))
+        made_progress = len(screens) > previous_screen_count or len(transitions) > previous_transition_count
+        can_continue = reached_budget and made_progress and not request.observe_only
+        status_value = "completed" if screens and not warnings and not can_continue else "partial" if screens else "failed"
         cursor = (
             hashlib.sha256(
                 f"{job_id}|{request.continuation_token or ''}|{len(screens)}|{actions}".encode()

@@ -1221,6 +1221,15 @@ class AutopilotSuiteRequest(AutopilotExecutionRequest):
     confirm_isolated_uat: bool = False
 
 
+class AutopilotSuiteRunStatus(BaseModel):
+    run_id: str
+    status: Literal["queued", "running", "completed", "failed"]
+    updated_at: str
+    completed_cases: int = 0
+    remaining_cases: int = 0
+    error: Optional[str] = None
+
+
 class AutopilotSuiteTestResult(BaseModel):
     test_id: str
     title: str
@@ -1265,6 +1274,7 @@ class AutopilotSuiteResult(BaseModel):
     discovery_update: Optional[AutopilotDiscoveryResult] = Field(default=None, exclude=True)
     continuation_token: Optional[str] = None
     remaining_count: int = Field(default=0, ge=0)
+    unstarted_test_ids: List[str] = Field(default_factory=list, exclude=True)
 
 
 # ``AutopilotApplicationMap`` is declared before the discovery models so it

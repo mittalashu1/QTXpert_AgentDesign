@@ -72,6 +72,7 @@ class AutopilotJob(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     analysis: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     discovery: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     suite_execution: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    suite_run: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     setup_profile: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     plan: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     application_map: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)

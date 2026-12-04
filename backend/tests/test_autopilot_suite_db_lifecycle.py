@@ -1,6 +1,36 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+from fastapi import BackgroundTasks
 import pytest
 
+from app.api.routes import autopilot
 from app.api.routes.autopilot import _run_suite_without_db_connection, _run_without_db_connection
+from app.schemas.autopilot import AutopilotSuiteRequest
+
+
+@pytest.mark.asyncio
+async def test_start_suite_queues_once_and_returns_before_device_execution(monkeypatch):
+    record = SimpleNamespace(suite_run=None, suite_execution=None)
+    db = SimpleNamespace(scalar=AsyncMock(return_value=record), commit=AsyncMock())
+    background = BackgroundTasks()
+    user = SimpleNamespace(id=uuid4())
+    request = AutopilotSuiteRequest(run_all_eligible=True)
+
+    monkeypatch.setattr(autopilot, "_service", lambda settings: object())
+    monkeypatch.setattr(autopilot, "_require_owned_job", AsyncMock(return_value={"phase": "cases_approved"}))
+
+    first = await autopilot.start_autopilot_suite("job", request, background, user, None, db)
+    try:
+        second = await autopilot.start_autopilot_suite("job", request, background, user, None, db)
+        assert first.status == "queued"
+        assert second.run_id == first.run_id
+        assert record.suite_run["run_id"] == first.run_id
+        assert len(background.tasks) == 1
+        db.commit.assert_awaited_once()
+    finally:
+        autopilot._ACTIVE_SUITE_RUNS.discard(first.run_id)
 
 
 class _SessionStub:
