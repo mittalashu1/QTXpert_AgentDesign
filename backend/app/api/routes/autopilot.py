@@ -87,10 +87,11 @@ from app.services.autopilot_web import AutopilotWebService
 from app.services.autopilot_context import default_context, get_profile, list_profiles
 from app.services.autopilot_ir import (
     AutopilotIRCompiler,
+    bound_input_metadata,
     build_input_requests,
-    credential_value_available,
     is_credential_bundle_label,
     is_blocking_input_request,
+    starting_field_for_request,
 )
 from app.services.autopilot_report import build_test_audit_report
 from app.services.autopilot_suite import AutopilotSuiteService
@@ -1372,20 +1373,6 @@ def _starting_instructions(
     return instructions, list(combined.values()), reuse if brief.reuse is None else brief.reuse, brief.modules
 
 
-def _starting_field_for_request(saved_inputs, request):
-    """Match one encrypted starting value to the observed field in this run."""
-    if request.input_hint == "otp":
-        return None
-    identities = {field_identity(getattr(request, "field_label", None) or ""), field_identity(request.label)}
-    matches = [
-        item for item in saved_inputs
-        if item.has_value and item.category == request.category
-        and item.key.startswith(("initial_data_", "initial_auth_"))
-        and field_identity(item.label) in identities
-    ]
-    return matches[0] if len(matches) == 1 else None
-
-
 async def _save_initial_autopilot_inputs(
     *,
     db: AsyncSession,
@@ -1470,6 +1457,11 @@ async def _save_initial_autopilot_inputs(
                 or item.category == "approval"
                 or item.key in requests
                 or (item.category, field_identity(item.label)) in direct_identities
+                or (
+                    "credential_reference" in requests
+                    and item.category == "credential"
+                    and field_identity(item.label) in {"username", "password"}
+                )
             ):
                 continue
             requests[item.key] = AutopilotInputRequest(
@@ -1935,11 +1927,7 @@ def _setup_profile(
                 if item.key not in {"credential_reference", "safe_authentication_approved"}
             ]
         decisions = normalized_setup.input_decisions or {}
-        saved_by_key = {
-            item.key: item
-            for item in (normalized_setup.saved_inputs or [])
-            if item.job_id == job_id
-        }
+        saved_by_key = bound_input_metadata(normalized_setup)
         saved_bundle = saved_by_key.get("credential_reference")
         current_bundle_available = bool(saved_bundle and saved_bundle.has_value and is_credential_bundle_label(saved_bundle.label))
         saved_by_identity = {
@@ -2001,7 +1989,7 @@ def _setup_profile(
                         if any(term in item_label for term in ("user id", "username", "email"))
                         else "text"
                     )
-                starting_value = _starting_field_for_request(saved_by_key.values(), item)
+                starting_value = starting_field_for_request(saved_by_key.values(), item)
                 saved_runtime_value = saved_by_key.get(item.key) or saved_by_identity.get(
                     (item.category, _initial_input_identity(item.label))
                 )
@@ -2070,7 +2058,7 @@ def _setup_profile(
             runtime_requests = []
             for item in normalized_setup.runtime_input_requests:
                 decision = decisions.get(item.key)
-                starting_value = _starting_field_for_request(saved_by_key.values(), item)
+                starting_value = starting_field_for_request(saved_by_key.values(), item)
                 saved_runtime_value = saved_by_key.get(item.key) or saved_by_identity.get(
                     (item.category, _initial_input_identity(item.label))
                 )
@@ -2173,7 +2161,9 @@ def _setup_profile(
             # can still return a field-level credential (especially after an
             # older job is resumed), so carry that durable decision onto the
             # compact user-facing bundle instead of recreating it as pending.
-            credential_bundle_available = current_bundle_available
+            credential_bundle_available = current_bundle_available or all(
+                item.status == "provided" for item in runtime_signin_credentials
+            )
             # Keep the single user-facing credential bundle, but carry the
             # location of the *observed* sign-in form onto it.  The compiler
             # intentionally creates ``credential_reference`` at plan level;
@@ -2397,18 +2387,17 @@ async def _setup_with_input_metadata(
     # ``reuse`` decision that falsely marks a required field as complete.
     for key in request_keys:
         decisions.pop(key, None)
-    for item in active_metadata:
-        # Old encrypted rows may be offered in the reuse picker, but their
-        # prior decision cannot satisfy this job until the user explicitly
-        # rebinds that value to the current job.
-        if item.job_id == job_id:
-            decisions[item.key] = item.decision
+    bindings = bound_input_metadata(profile.model_copy(update={"saved_inputs": active_metadata}))
+    for item in bindings.values():
+        decisions[item.key] = item.decision if item.job_id == job_id else "reuse"
     raw["input_decisions"] = decisions
     approval_decision = decisions.get("safe_authentication_approved")
     if approval_decision in {"provide", "reuse"}:
         raw["safe_authentication_approved"] = True
     elif approval_decision == "skip":
         raw["safe_authentication_approved"] = False
+    elif any(item.job_id != job_id for item in bindings.values()):
+        raw["safe_authentication_approved"] = True
     return _setup_profile(job_id, raw, analysis, discovery)
 
 
@@ -2417,6 +2406,8 @@ async def _resolve_suite_input_values(
     settings: Settings,
     record: Optional[AutopilotJob],
     setup: Optional[AutopilotSetupProfile],
+    *,
+    include_authentication: bool = True,
 ) -> tuple[dict[str, str], set[str]]:
     """Resolve encrypted checkpoint values for one in-memory safe-suite run.
 
@@ -2433,13 +2424,20 @@ async def _resolve_suite_input_values(
     surface_key = (record.surface_key or record.job_id or "autopilot")[:128]
     requests = [*(setup.input_requests or []), *(setup.runtime_input_requests or [])]
     by_key = {item.key: item for item in requests if item.key}
-    starting_values = [item for item in (getattr(setup, "saved_inputs", None) or [])
-                       if getattr(item, "job_id", None) == record.job_id]
+    bindings = bound_input_metadata(setup)
+    decisions = getattr(setup, "input_decisions", None) or {}
+    used_bindings = {}
     values: dict[str, str] = {}
     sensitive_keys: set[str] = set()
 
+    def is_explicit(metadata) -> bool:
+        return (
+            getattr(metadata, "job_id", None) == record.job_id
+            and getattr(metadata, "decision", None) == "provide"
+        )
+
     def saved_at(key: str) -> Optional[datetime]:
-        metadata = next((item for item in (getattr(setup, "saved_inputs", None) or []) if item.key == key), None)
+        metadata = used_bindings.get(key)
         raw_time = getattr(metadata, "updated_at", None) if metadata is not None else None
         try:
             stamp = datetime.fromisoformat(str(raw_time).replace("Z", "+00:00"))
@@ -2448,25 +2446,31 @@ async def _resolve_suite_input_values(
             return None
 
     async def read(key: str) -> Optional[str]:
+        if decisions.get(key) == "skip":
+            return None
+        request = by_key.get(key)
+        binding = bindings.get(key)
+        starting = starting_field_for_request(bindings.values(), request) if request is not None else None
+        sources = (binding,) if starting is None else (binding, starting)
+        if (
+            starting is not None
+            and is_explicit(starting)
+            and binding is not None
+            and not is_explicit(binding)
+        ):
+            sources = (starting, binding)
         try:
-            value = await resolve_value(
-                db,
-                settings,
-                record.owner_id,
-                record.project_id,
-                surface_key,
-                key,
-                job_id=record.job_id,
-            )
-            request = by_key.get(key)
-            starting_value = _starting_field_for_request(starting_values, request) if request is not None else None
-            if value is None and starting_value is not None:
+            for source in sources:
                 value = await resolve_value(
                     db, settings, record.owner_id, record.project_id, surface_key,
-                    starting_value.key, job_id=record.job_id,
+                    source.key if source is not None else key,
+                    job_id=getattr(source, "job_id", None) or record.job_id,
                 )
-            if value is None and request is not None and request.category == "test_data":
-                value = await resolve_value_by_label(
+                if value is not None:
+                    used_bindings[key] = source
+                    return value
+            if request is not None and request.category == "test_data":
+                return await resolve_value_by_label(
                     db,
                     settings,
                     record.owner_id,
@@ -2476,7 +2480,7 @@ async def _resolve_suite_input_values(
                     request.label,
                     request.category,
                 )
-            return value
+            return None
         except Exception:
             # Missing/rotated encryption configuration should leave the case
             # blocked by the compiler rather than fail the whole suite or
@@ -2487,7 +2491,7 @@ async def _resolve_suite_input_values(
     # Direct field submissions (including generated random values) are keyed
     # by the stable runtime_* identifier produced by Runtime Discovery.
     for request in setup.runtime_input_requests or []:
-        if request.input_hint == "otp":
+        if request.input_hint == "otp" or (request.category == "credential" and not include_authentication):
             continue
         value = await read(request.key)
         if value is None or not value.strip():
@@ -2499,7 +2503,7 @@ async def _resolve_suite_input_values(
     # The checkpoint stores the User ID and password as one encrypted JSON
     # credential bundle. Split it only in memory and map each half to the
     # discovered field key; the bundle itself is never passed to the runner.
-    credential_bundle = await read("credential_reference")
+    credential_bundle = await read("credential_reference") if include_authentication else None
     if credential_bundle and credential_bundle.lstrip().startswith("{"):
         try:
             parsed = json.loads(credential_bundle)
@@ -2507,6 +2511,8 @@ async def _resolve_suite_input_values(
             parsed = None
         if isinstance(parsed, dict):
             for request in setup.runtime_input_requests or []:
+                if decisions.get(request.key) == "skip":
+                    continue
                 hint = str(request.input_hint or "").strip().lower()
                 identity = field_identity(getattr(request, "field_label", None) or request.label)
                 if identity not in {"username", "password"}:
@@ -2517,11 +2523,16 @@ async def _resolve_suite_input_values(
                 value = parsed.get(hint) if hint else None
                 if value is None or not str(value).strip():
                     continue
-                # An explicitly saved field is newer/more specific than the
-                # reusable bundle. Never silently replace the user's corrected
-                # username/password with an older bundled value.
+                # Prefer a value entered for this run over saved Test Data.
+                # If both are from the same source, use the latest revision.
+                bundle_explicit = is_explicit(used_bindings.get("credential_reference"))
+                field_explicit = is_explicit(used_bindings.get(request.key))
                 bundle_time, field_time = saved_at("credential_reference"), saved_at(request.key)
-                if bundle_time is not None and field_time is not None and bundle_time > field_time:
+                if (
+                    bundle_explicit and not field_explicit
+                    or bundle_explicit == field_explicit
+                    and bundle_time is not None and field_time is not None and bundle_time > field_time
+                ):
                     values[request.key] = str(value)
                 else:
                     values.setdefault(request.key, str(value))
@@ -2536,28 +2547,22 @@ async def _resolve_suite_input_values(
 
 
 
+def _discovery_observed_credential_rejection(discovery: AutopilotDiscoveryResult) -> bool:
+    diagnostics = " ".join(
+        str(value or "")
+        for field in ("checkpoint_message", "stop_reason", "last_attempt_reason", "error")
+        if (value := getattr(discovery, field, None))
+    ).casefold()
+    warnings = " ".join(getattr(discovery, "warnings", None) or []).casefold()
+    return "rejected the saved uat sign-in details" in f"{diagnostics} {warnings}"
+
+
 def _saved_authentication_was_rejected(
     discovery: Optional[AutopilotDiscoveryResult],
     setup: Optional[AutopilotSetupProfile],
 ) -> bool:
-    """Avoid replaying the same saved sign-in values after an observed rejection.
-
-    A newly saved complete credential bundle or newly updated values for every
-    observed credential field are an explicit correction and may be tried.
-    """
-    if discovery is None or setup is None:
-        return False
-    diagnostics = " ".join(
-        str(value or "")
-        for value in (
-            discovery.checkpoint_message,
-            discovery.stop_reason,
-            discovery.last_attempt_reason,
-            discovery.error,
-            *(discovery.warnings or []),
-        )
-    ).casefold()
-    if "rejected the saved uat sign-in details" not in diagnostics:
+    """Wait for a corrected sign-in value after an observed credential rejection."""
+    if discovery is None or setup is None or not _discovery_observed_credential_rejection(discovery):
         return False
 
     try:
@@ -2584,16 +2589,21 @@ def _saved_authentication_was_rejected(
 
     if saved_times.get("credential_reference", datetime.min.replace(tzinfo=timezone.utc)) > rejected_at:
         return False
-    credential_keys = [
-        item.key
+    credential_requests = [
+        item
         for item in setup.runtime_input_requests or []
         if item.category == "credential" and str(item.input_hint or "").casefold() != "otp"
     ]
-    if credential_keys and all(
-        saved_times.get(key, datetime.min.replace(tzinfo=timezone.utc)) > rejected_at
-        for key in credential_keys
-    ):
-        return False
+    if credential_requests:
+        current = [item for item in setup.saved_inputs or [] if item.job_id == setup.job_id]
+        bindings = [
+            request.key if request.key in saved_times else getattr(
+                starting_field_for_request(current, request), "key", None
+            )
+            for request in credential_requests
+        ]
+        if all(key in saved_times for key in bindings) and any(saved_times[key] > rejected_at for key in bindings):
+            return False
     return True
 
 
@@ -2614,31 +2624,21 @@ async def _resolve_discovery_input_values(
     manifest, prompt or log line. Authentication values are withheld until the
     explicit safe-authentication approval is present.
     """
-    values, sensitive_keys = await _resolve_suite_input_values(db, settings, record, setup)
-    if _saved_authentication_was_rejected(discovery, setup):
-        credential_keys = {
-            item.key
-            for item in setup.runtime_input_requests or []
-            if item.category == "credential"
-        }
-        values = {
-            key: value
-            for key, value in values.items()
-            if key not in credential_keys and key not in {"__username", "__password", "__otp", "__auth_approved"}
-        }
-        sensitive_keys.difference_update(credential_keys)
-        setup = setup.model_copy(update={"safe_authentication_approved": False})
-    if record is None or setup is None or not setup.safe_authentication_approved:
+    auth_rejected = _saved_authentication_was_rejected(discovery, setup)
+    values, sensitive_keys = await _resolve_suite_input_values(
+        db, settings, record, setup, include_authentication=not auth_rejected,
+    )
+    if record is None or setup is None or auth_rejected or not setup.safe_authentication_approved:
         return values, sensitive_keys
 
-    for item in getattr(setup, "saved_inputs", None) or []:
-        if (getattr(item, "job_id", None) != record.job_id or not item.has_value
-                or item.category != "credential" or not item.key.startswith("initial_auth_")):
+    bindings = bound_input_metadata(setup)
+    for item in bindings.values():
+        if not item.key.startswith("initial_auth_") or not item.has_value or item.category != "credential":
             continue
         try:
             supplied = await resolve_value(
                 db, settings, record.owner_id, record.project_id,
-                (record.surface_key or record.job_id)[:128], item.key, job_id=record.job_id,
+                (record.surface_key or record.job_id)[:128], item.key, job_id=item.job_id,
             )
         except AutopilotInputStoreError:
             continue
@@ -2696,6 +2696,7 @@ async def _resolve_discovery_input_values(
     # generated, and remains encrypted at rest.
     try:
         surface_key = (record.surface_key or record.job_id or "autopilot")[:128]
+        bundle = bindings.get("credential_reference")
         credential_bundle = await resolve_value(
             db,
             settings,
@@ -2703,7 +2704,7 @@ async def _resolve_discovery_input_values(
             record.project_id,
             surface_key,
             "credential_reference",
-            job_id=record.job_id,
+            job_id=getattr(bundle, "job_id", None) or record.job_id,
         )
         if credential_bundle and credential_bundle.lstrip().startswith("{"):
             parsed = json.loads(credential_bundle)
@@ -2756,6 +2757,8 @@ def _auth_discovery_needs_retry(
         return False
     if str(discovery.status or "").casefold() == "completed":
         return False
+    if _discovery_observed_credential_rejection(discovery):
+        return not _saved_authentication_was_rejected(discovery, setup) and not _pending_runtime_auth_requests(setup)
     reason = str(discovery.stop_reason or "").casefold()
     return any(
         marker in reason

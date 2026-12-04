@@ -304,7 +304,7 @@ type AutopilotInputRequest = {
 };
 type InputDecision = "provide" | "skip" | "reuse" | "random";
 type RandomSpec = { kind: "number" | "digits" | "text" | "email" | "phone" | "date" | "amount"; length: number; minimum?: number; maximum?: number; seed?: string };
-type InputDraft = { decision: InputDecision; value: string; username: string; password: string; save_for_reuse: boolean; random_spec: RandomSpec };
+type InputDraft = { decision: InputDecision | "keep"; value: string; username: string; password: string; save_for_reuse: boolean; random_spec: RandomSpec };
 type SavedInput = { key: string; job_id?: string | null; label: string; category: AutopilotInputRequest["category"]; decision: InputDecision; save_for_reuse: boolean; has_value: boolean; generator_kind?: RandomSpec["kind"] | null; source?: "plan" | "runtime" | "user"; created_at?: string | null; updated_at?: string | null; expires_at?: string | null };
 type SetupProfile = {
   job_id: string; credential_reference: string; account_role: string; environment_name: string;
@@ -341,19 +341,16 @@ function buildInputDrafts(profile: SetupProfile | null | undefined): Record<stri
   return Object.fromEntries(requests.map((request) => {
     const prior = decisions[request.key];
     const savedRecord = saved.get(request.key);
-    const decision: InputDecision = prior === "skip"
-      ? "skip"
-      : prior === "random"
-        ? "random"
-        : request.status === "random"
-          ? "random"
-        : (prior === "reuse" ? "reuse" : "provide");
+    let decision: InputDraft["decision"] = "provide";
+    if (prior === "skip") decision = "skip";
+    else if (prior === "random" || request.status === "random") decision = "random";
+    else if (request.status === "provided" && request.category !== "approval") decision = "keep";
     return [request.key, {
       decision,
       value: "",
       username: "",
       password: "",
-      save_for_reuse: Boolean(savedRecord?.save_for_reuse),
+      save_for_reuse: savedRecord?.save_for_reuse ?? (request.category === "credential" && request.input_hint !== "otp"),
       random_spec: { ...DEFAULT_RANDOM_SPEC, kind: savedRecord?.generator_kind || "text" },
     } satisfies InputDraft];
   }));
@@ -1742,9 +1739,11 @@ export default function AutopilotPage() {
     const checkpointRequestMap = new Map(
       [...(setupDraft.input_requests || []), ...(setupDraft.runtime_input_requests || [])].map((item) => [item.key, item]),
     );
+    const visibleSubmissionKeys = new Set(checkpointRequests.map((request) => request.key));
     const missingCredential = Object.entries(inputDrafts).find(([key, draft]) => {
       const request = checkpointRequestMap.get(key);
-      return request?.credential_bundle && draft.decision === "provide" && (!draft.username.trim() || !draft.password);
+      return visibleSubmissionKeys.has(key) && request?.credential_bundle
+        && draft.decision === "provide" && (!draft.username.trim() || !draft.password);
     });
     if (missingCredential) {
       const request = checkpointRequestMap.get(missingCredential[0]);
@@ -1775,10 +1774,6 @@ export default function AutopilotPage() {
     setSetupBusy(true); setError("");
     const stopKeepalive = startAutopilotKeepalive();
     try {
-      // Submit only inputs the checkpoint currently exposes. Hidden saved
-      // inputs can carry stale "reuse" drafts and otherwise make a valid
-      // approval save fail before the live journey resumes.
-      const visibleSubmissionKeys = new Set(checkpointRequests.map((request) => request.key));
       const payload = {
         credential_reference: setupDraft.credential_reference,
         account_role: setupDraft.account_role,
@@ -1795,7 +1790,7 @@ export default function AutopilotPage() {
         approved_test_ids: setupDraft.approved_test_ids,
         runtime_input_references: setupDraft.runtime_input_references || {},
         input_submissions: Object.entries(inputDrafts).filter(([key, draft]) => {
-          if (!visibleSubmissionKeys.has(key)) return false;
+          if (!visibleSubmissionKeys.has(key) || draft.decision === "keep") return false;
           const request = checkpointRequestMap.get(key);
           // Approval is a boolean checkpoint.  It deliberately has no value
           // field, so keep its decision in the encrypted-input boundary only
@@ -1825,9 +1820,12 @@ export default function AutopilotPage() {
       // below are asynchronous, but this flag tells the resume request that a
       // prior discovery stopped on sign-in and must be replayed with the newly
       // saved credentials.
-      const priorAuthCheckpoint = Boolean(
-        (discovery?.input_requests || []).some((item) => item.category === "credential" && item.status === "pending")
-        || (setupDraft.runtime_input_requests || []).some((item) => item.category === "credential" && item.status === "pending"),
+      const priorAuthCheckpoint = [...checkpointRequestMap.values()].some(
+        (item) => item.category === "credential" && isBlockingCheckpoint(item),
+      );
+      const submittedCredential = payload.input_submissions.some(
+        (item) => checkpointRequestMap.get(item.key)?.category === "credential"
+          && (item.decision === "provide" || item.decision === "reuse"),
       );
       setSetup(response.data);
       const allPending = [...(response.data.input_requests || []), ...(response.data.runtime_input_requests || [])]
@@ -1854,7 +1852,7 @@ export default function AutopilotPage() {
         );
         for (const [key, draft] of Object.entries(inputDrafts)) {
           const request = responseRequests.get(key);
-          if (!request?.credential_bundle || draft.decision !== "provide") continue;
+          if (!request?.credential_bundle || request.status !== "pending" || draft.decision !== "provide") continue;
           if (!draft.username.trim() && !draft.password) continue;
           nextInputDrafts[key] = {
             ...(nextInputDrafts[key] || { ...draft, random_spec: { ...draft.random_spec } }),
@@ -1896,8 +1894,9 @@ export default function AutopilotPage() {
           return;
         }
         const pendingAuthCheckpoint = priorAuthCheckpoint || responsePendingAuth;
-        const runRuntimeDiscovery = !discovery || pendingAuthCheckpoint || authenticationApprovalSubmitted || (
+        const runRuntimeDiscovery = !discovery || pendingAuthCheckpoint || submittedCredential || authenticationApprovalSubmitted || (
           discovery.status === "partial" && /auth|sign-in|credentials/i.test(discovery.stop_reason)
+            && !/rejected the saved UAT sign-in details/i.test(discovery.stop_reason)
         );
         if (runRuntimeDiscovery) setDiscoveryBusy(true);
         const previousDiscoveryStartedAt = discovery?.started_at;
@@ -3523,7 +3522,6 @@ export default function AutopilotPage() {
               <Typography variant="caption" fontWeight={800} color="text.secondary">What will be checked</Typography>
               {checkpointProbeGuidance(activeCheckpointRequest).map((probe) => <Typography key={probe.kind} variant="caption" display="block" sx={{ mt: .35 }}><b>{probe.label}:</b> {probe.guidance}</Typography>)}
             </Box>}
-            {activeCheckpointSaved?.save_for_reuse && <Alert severity="success" sx={{ mt: 1.25 }}>A saved encrypted value exists for this field. Choose “Reuse saved” to use it without revealing it.</Alert>}
             {activeCheckpointRequest.category === "approval" ? <Alert severity="info" sx={{ mt: 1.5 }}>
               <Typography variant="body2" fontWeight={700}>Authentication permission</Typography>
               {(setupDraft.saved_inputs || []).some((item) => item.key === "credential_reference" && item.has_value) && <Typography variant="body2" sx={{ mt: .25 }}>Your User ID and password are already saved encrypted for this run. You do not need to enter them again.</Typography>}
@@ -3539,10 +3537,11 @@ export default function AutopilotPage() {
             </Alert> : <>
               <FormControl size="small" fullWidth sx={{ mt: 1.5 }}>
                 <InputLabel>What should Autopilot do?</InputLabel>
-                <Select label="What should Autopilot do?" value={activeCheckpointDraft.decision} onChange={(event) => updateInputDraft(activeCheckpointRequest.key, { decision: event.target.value as InputDecision, value: event.target.value === "provide" ? activeCheckpointDraft.value : "", username: event.target.value === "provide" ? activeCheckpointDraft.username : "", password: event.target.value === "provide" ? activeCheckpointDraft.password : "" })}>
+                <Select label="What should Autopilot do?" value={activeCheckpointDraft.decision} onChange={(event) => updateInputDraft(activeCheckpointRequest.key, { decision: event.target.value as InputDraft["decision"], value: event.target.value === "provide" ? activeCheckpointDraft.value : "", username: event.target.value === "provide" ? activeCheckpointDraft.username : "", password: event.target.value === "provide" ? activeCheckpointDraft.password : "" })}>
+                  {activeCheckpointRequest.status === "provided" && <MenuItem value="keep">Use the provided value</MenuItem>}
                   <MenuItem value="provide">Enter this value</MenuItem>
                   <MenuItem value="skip">Skip this case input</MenuItem>
-                  <MenuItem value="reuse" disabled={!activeCheckpointSaved?.save_for_reuse}>Reuse saved encrypted value</MenuItem>
+                  {activeCheckpointRequest.status !== "provided" && activeCheckpointSaved?.has_value && activeCheckpointSaved.save_for_reuse && activeCheckpointRequest.input_hint !== "otp" && <MenuItem value="reuse">Reuse saved encrypted value</MenuItem>}
                   {activeCheckpointRequest.category === "test_data" && !activeCheckpointRequest.sensitive && <MenuItem value="random">Generate safe random data</MenuItem>}
                 </Select>
               </FormControl>
@@ -3557,7 +3556,7 @@ export default function AutopilotPage() {
             </>}
             {activeCheckpointDraft.decision === "random" && <Grid container spacing={1} sx={{ mt: .25 }}><Grid item xs={12} sm={4}><FormControl fullWidth size="small"><InputLabel>Generator</InputLabel><Select label="Generator" value={activeCheckpointDraft.random_spec.kind} onChange={(event) => updateInputDraft(activeCheckpointRequest.key, { random_spec: { ...activeCheckpointDraft.random_spec, kind: event.target.value as RandomSpec["kind"] } })}>{["text", "digits", "number", "amount", "email", "phone", "date"].map((kind) => <MenuItem key={kind} value={kind}>{kind}</MenuItem>)}</Select></FormControl></Grid><Grid item xs={6} sm={2}><TextField fullWidth size="small" type="number" label="Length" value={activeCheckpointDraft.random_spec.length} onChange={(event) => updateInputDraft(activeCheckpointRequest.key, { random_spec: { ...activeCheckpointDraft.random_spec, length: Math.max(1, Number(event.target.value) || 1) } })} /></Grid><Grid item xs={6} sm={3}><TextField fullWidth size="small" type="number" label="Minimum" value={activeCheckpointDraft.random_spec.minimum ?? ""} onChange={(event) => updateInputDraft(activeCheckpointRequest.key, { random_spec: { ...activeCheckpointDraft.random_spec, minimum: event.target.value === "" ? undefined : Number(event.target.value) } })} /></Grid><Grid item xs={6} sm={3}><TextField fullWidth size="small" type="number" label="Maximum" value={activeCheckpointDraft.random_spec.maximum ?? ""} onChange={(event) => updateInputDraft(activeCheckpointRequest.key, { random_spec: { ...activeCheckpointDraft.random_spec, maximum: event.target.value === "" ? undefined : Number(event.target.value) } })} /></Grid><Grid item xs={12}><FormControlLabel control={<Switch size="small" checked={activeCheckpointDraft.save_for_reuse} onChange={(event) => updateInputDraft(activeCheckpointRequest.key, { save_for_reuse: event.target.checked })} />} label="Save generated value encrypted" /><Typography variant="caption" color="text.secondary" sx={{ ml: 1 }}>Generated data is bounded synthetic input; it never uses production data.</Typography></Grid></Grid>}
             {activeCheckpointRequest.category !== "approval" && activeCheckpointDraft.decision !== "skip" && activeCheckpointDraft.decision !== "reuse" && <Button size="small" sx={{ mt: .75 }} onClick={() => updateInputDraft(activeCheckpointRequest.key, { decision: "skip", value: "", username: "", password: "", save_for_reuse: false })}>Skip this input</Button>}
-            {activeCheckpointRequest.category !== "approval" && activeCheckpointDraft.decision === "skip" && <Button size="small" sx={{ mt: .75 }} onClick={() => updateInputDraft(activeCheckpointRequest.key, { decision: activeCheckpointSaved?.save_for_reuse ? "reuse" : "provide" })}>Undo skip</Button>}
+            {activeCheckpointRequest.category !== "approval" && activeCheckpointDraft.decision === "skip" && <Button size="small" sx={{ mt: .75 }} onClick={() => updateInputDraft(activeCheckpointRequest.key, { decision: activeCheckpointRequest.status === "provided" ? "keep" : "provide" })}>Undo skip</Button>}
           </Box>
           <Stack direction="row" spacing={1} alignItems="center" sx={{ mt: 1.25 }}>
             <Button size="small" variant="outlined" disabled={activeCheckpointIndex === 0} onClick={() => setCheckpointStep((current) => Math.max(0, current - 1))}>Previous input</Button>
