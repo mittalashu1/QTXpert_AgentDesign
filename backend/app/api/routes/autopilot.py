@@ -6215,6 +6215,7 @@ async def _execute_autopilot_suite(
     db: AsyncSession,
     *,
     run_id: Optional[str] = None,
+    discovery_for_replay: Optional[AutopilotDiscoveryResult] = None,
 ):
     """Execute eligible QTX IR cases and record cases awaiting setup or review."""
     service = _service(settings)
@@ -6246,7 +6247,7 @@ async def _execute_autopilot_suite(
     if run_id is None:
         _ensure_runtime_operation_available(job, record, "start case execution")
     phase = _resolved_autopilot_phase(job, record)
-    latest_discovery = _record_discovery(record, job)
+    latest_discovery = discovery_for_replay or _record_discovery(record, job)
     prior_suite = getattr(record, "suite_execution", None) or job.get("suite_execution")
     retrying_local_suite = (
         phase == "blocked"
@@ -6258,7 +6259,7 @@ async def _execute_autopilot_suite(
         and prior_suite.get("executed_count") == 0
         and _discovery_is_ready_for_cases(latest_discovery)
     )
-    if phase not in SUITE_RUNNABLE_PHASES and not retrying_local_suite:
+    if phase not in SUITE_RUNNABLE_PHASES and not retrying_local_suite and discovery_for_replay is None:
         raise HTTPException(
             status_code=409,
             detail=f"Case execution cannot start while Autopilot is in the {phase} phase.",
@@ -6314,7 +6315,7 @@ async def _execute_autopilot_suite(
     )
     if str(job.get("target_kind") or "android") == "web":
         analysis = await service.load_analysis(job_id)
-        discovery = _record_discovery(record, job)
+        discovery = discovery_for_replay or _record_discovery(record, job)
         setup = await _setup_with_input_metadata(db, record, job_id, analysis, discovery)
         if setup.progressive_intake:
             input_values, sensitive_input_keys = await _resolve_discovery_input_values(
@@ -6400,7 +6401,7 @@ async def _execute_autopilot_suite(
             analysis_for_setup,
             artifact_path,
         )
-        discovery = _record_discovery(record, job)
+        discovery = discovery_for_replay or _record_discovery(record, job)
         setup = await _setup_with_input_metadata(db, record, job_id, analysis_for_setup, discovery)
         if payload.provider == "local_runner":
             input_values, sensitive_input_keys = await _resolve_discovery_input_values(
@@ -6565,7 +6566,7 @@ async def _save_suite_run_progress(
 async def _discover_for_queued_suite(
     job_id: str, owner_id: UUID, run_id: str, request: AutopilotSuiteRequest,
     settings: Settings, db: AsyncSession,
-) -> AutopilotSuiteRequest:
+) -> tuple[AutopilotSuiteRequest, Optional[AutopilotDiscoveryResult]]:
     """Keep the crawl and execution in the same server operation."""
     discovery_request = AutopilotDiscoveryRequest.model_validate(request.model_dump()).model_copy(update={
         "max_screens": 120,
@@ -6598,16 +6599,37 @@ async def _discover_for_queued_suite(
         previous = result
         discovery_request = discovery_request.model_copy(update={"continuation_token": cursor})
 
-    if not _discovery_is_ready_for_cases(result):
-        if _discovery_supports_prompt_only_execution(result):
-            return request.model_copy(update={"prompt_only": True, "run_all_eligible": False})
-        raise HTTPException(
-            status_code=409,
-            detail=result.checkpoint_message or result.last_attempt_reason or result.error or result.stop_reason,
-        )
-
+    discovery_for_replay = None
     job = await _service(settings).load_job(job_id)
     record = await _safe_job_record(db, job_id, owner_id)
+    if not _discovery_is_ready_for_cases(result):
+        saved = _record_discovery(record, job)
+        diagnostics = " ".join(filter(None, [result.last_attempt_reason, result.error, result.stop_reason])).casefold()
+        if (
+            request.execution_mode == "functional"
+            and ("timeout" in diagnostics or "timed out" in diagnostics)
+            and saved
+            and saved.job_id == job_id
+            and saved.provider == request.provider
+            and saved.target_kind == request.target_kind
+            and saved.device_name == request.device_name
+            and saved.local_runner_id == request.local_runner_id
+        ):
+            candidate = saved.model_copy(update={"last_attempt_status": None})
+            if _discovery_is_ready_for_cases(candidate):
+                # Keep the failed attempt in the report. The executor still
+                # has to verify the app in its new session before replay.
+                discovery_for_replay = candidate
+                logger.info("autopilot_pipeline_saved_map_replay job_id=%s", job_id)
+
+        if _discovery_supports_prompt_only_execution(result):
+            return request.model_copy(update={"prompt_only": True, "run_all_eligible": False}), None
+        if discovery_for_replay is None:
+            raise HTTPException(
+                status_code=409,
+                detail=result.checkpoint_message or result.last_attempt_reason or result.error or result.stop_reason,
+            )
+
     if _resolved_autopilot_phase(job, record) == "cases_pending_review":
         actor = await db.get(User, owner_id)
         if actor is None:
@@ -6615,7 +6637,7 @@ async def _discover_for_queued_suite(
         await approve_autopilot_cases(
             job_id, AutopilotCaseApprovalRequest(approve_all=True), actor, settings, db,
         )
-    return request
+    return request, discovery_for_replay
 
 
 async def _execute_queued_suite(
@@ -6623,6 +6645,7 @@ async def _execute_queued_suite(
 ) -> None:
     result = None
     error = None
+    discovery_for_replay = None
     try:
         async with AsyncSessionLocal() as db:
             record = await _safe_job_record(db, job_id, owner_id)
@@ -6634,7 +6657,9 @@ async def _execute_queued_suite(
             }).model_dump(mode="json")
             await db.commit()
             if request.discover_first:
-                request = await _discover_for_queued_suite(job_id, owner_id, run_id, request, settings, db)
+                request, discovery_for_replay = await _discover_for_queued_suite(
+                    job_id, owner_id, run_id, request, settings, db,
+                )
                 record = await _safe_job_record(db, job_id, owner_id)
                 current = _suite_run_state(record)
                 if record is None or current is None or current.run_id != run_id:
@@ -6646,7 +6671,9 @@ async def _execute_queued_suite(
             user = await db.get(User, owner_id)
             if user is None:
                 return
-            result = await _execute_autopilot_suite(job_id, request, user, settings, db, run_id=run_id)
+            result = await _execute_autopilot_suite(
+                job_id, request, user, settings, db, run_id=run_id, discovery_for_replay=discovery_for_replay,
+            )
     except HTTPException as exc:
         error = str(exc.detail)
     except Exception:

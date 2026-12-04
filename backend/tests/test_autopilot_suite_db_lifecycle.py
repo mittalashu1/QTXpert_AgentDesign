@@ -54,12 +54,41 @@ async def test_queued_crawl_follows_the_cursor_and_approves_the_observed_cases(m
     monkeypatch.setattr(autopilot, "approve_autopilot_cases", approve)
 
     request = AutopilotSuiteRequest(run_all_eligible=True, discover_first=True, provider="appium")
-    execution = await autopilot._discover_for_queued_suite("job", user.id, "run-id", request, None, db)
+    execution, replay = await autopilot._discover_for_queued_suite("job", user.id, "run-id", request, None, db)
 
     assert [call.args[1].continuation_token for call in discover.await_args_list] == [None, "next-route"]
     assert all(call.kwargs["run_id"] == "run-id" for call in discover.await_args_list)
     assert execution.run_all_eligible
+    assert replay is None
     assert approve.await_args.args[1].approve_all
+
+
+@pytest.mark.asyncio
+async def test_queued_crawl_keeps_a_verified_map_for_replay_after_a_timeout(monkeypatch):
+    user = SimpleNamespace(id=uuid4())
+    db = SimpleNamespace(get=AsyncMock(return_value=user))
+    failed = AutopilotDiscoveryResult(
+        job_id="job", status="failed", provider="appium", device_name="test",
+        started_at="2026-12-04T12:10:00Z", finished_at="2026-12-04T12:20:00Z", duration_seconds=600,
+        error="TimeoutError:",
+    )
+    saved = failed.model_copy(update={
+        "status": "partial", "target_ready": True, "interactive_surface_ready": True,
+        "screens": [DiscoveredScreen(screen_id="screen-001", fingerprint="fixture", title="Fixture")],
+        "last_attempt_status": "failed", "error": None,
+    })
+    service = SimpleNamespace(load_job=AsyncMock(return_value={"phase": "partial"}))
+    monkeypatch.setattr(autopilot, "_service", lambda _: service)
+    monkeypatch.setattr(autopilot, "_safe_job_record", AsyncMock(return_value=None))
+    monkeypatch.setattr(autopilot, "_record_discovery", lambda *_: saved)
+    monkeypatch.setattr(autopilot, "_discover_autopilot_target", AsyncMock(return_value=failed))
+
+    request = AutopilotSuiteRequest(run_all_eligible=True, discover_first=True, provider="appium", device_name="test")
+    _, replay = await autopilot._discover_for_queued_suite("job", user.id, "run-id", request, None, db)
+
+    assert replay is not None and replay.screens == saved.screens
+    assert replay.last_attempt_status is None
+    assert saved.last_attempt_status == "failed"
 
 
 class _SessionStub:
