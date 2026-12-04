@@ -235,6 +235,10 @@ type SuiteTestResult = {
   evidence?: Record<string, unknown>;
   journey?: string | null; page_label?: string | null; page_url?: string | null;
 };
+type SuiteRunStatus = {
+  run_id: string; status: "queued" | "running" | "completed" | "failed";
+  updated_at: string; completed_cases: number; remaining_cases: number; error?: string | null;
+};
 type SuiteResult = {
   job_id: string; status: "passed" | "failed" | "partial" | "blocked";
   execution_mode?: SuiteMode;
@@ -934,7 +938,10 @@ export default function AutopilotPage() {
   const [artifactAvailable, setArtifactAvailable] = useState(true);
   const [smokeBusy, setSmokeBusy] = useState(false);
   const [discoveryBusy, setDiscoveryBusy] = useState(false);
-  const [suiteBusy, setSuiteBusy] = useState(false);
+  const [suiteSubmitting, setSuiteBusy] = useState(false);
+  const [suiteRequest, setSuiteRequest] = useState<{ jobId: string; runId: string } | null>(null);
+  const [suiteProgress, setSuiteProgress] = useState<(SuiteRunStatus & { jobId: string }) | null>(null);
+  const suiteBusy = suiteSubmitting || Boolean(suiteProgress && suiteProgress.jobId === analysis?.job_id);
   const [runSafeSmokeOnly, setRunSafeSmokeOnly] = useState(false);
   const runMode: RunMode = runSafeSmokeOnly ? "safe_smoke" : "functional";
   const [error, setError] = useState("");
@@ -1365,7 +1372,6 @@ export default function AutopilotPage() {
       if (pending.length > 0) {
         const firstPending = [...(resolvedWithFallback.input_requests || []), ...(resolvedWithFallback.runtime_input_requests || [])].findIndex(isBlockingCheckpoint);
         setCheckpointStep(firstPending >= 0 ? firstPending : 0);
-        setSetupOpen(true);
       }
       setReport(reportResult.status === "fulfilled" ? reportResult.value.data : null);
       void refreshSuiteDefects(analysis.job_id);
@@ -1385,21 +1391,47 @@ export default function AutopilotPage() {
   }, [analysis?.job_id, refreshWorkflow]);
 
   useEffect(() => {
-    if (!analysis?.job_id) return;
-    const candidate = setup?.job_id === analysis.job_id
-      ? setup
-      : setupDraft.job_id === analysis.job_id
-        ? setupDraft
-        : null;
-    if (!candidate) return;
-    const requests = [...(candidate.input_requests || []), ...(candidate.runtime_input_requests || [])];
-    const pending = requests.filter(isBlockingCheckpoint);
-    if (pending.length > 0) {
-      const firstPending = requests.findIndex(isBlockingCheckpoint);
-      setCheckpointStep(firstPending >= 0 ? firstPending : 0);
-      setSetupOpen(true);
-    }
-  }, [analysis?.job_id, setup, setupDraft]);
+    const jobId = analysis?.job_id;
+    if (!jobId) return;
+    let watching = true;
+    let timer: number | undefined;
+    let observedActive = suiteRequest?.jobId === jobId;
+    let lastCompleted = 0;
+    let connectionFailures = 0;
+    const check = async () => {
+      try {
+        const { data: run } = await apiClient.get<SuiteRunStatus | null>(`/autopilot/${jobId}/suite/run`, { timeout: 15000 });
+        if (!watching) return;
+        connectionFailures = 0;
+        if (run?.status === "queued" || run?.status === "running") {
+          observedActive = true;
+          setSuiteProgress({ ...run, jobId });
+          if (run.completed_cases > lastCompleted) {
+            const { data } = await apiClient.get<SuiteResult | null>(`/autopilot/${jobId}/suite`, { timeout: 15000 });
+            if (!watching) return;
+            setSuite(data);
+            lastCompleted = run.completed_cases;
+          }
+          timer = window.setTimeout(check, 8000);
+        } else if (observedActive) {
+          const { data } = await apiClient.get<SuiteResult | null>(`/autopilot/${jobId}/suite`, { timeout: 15000 });
+          if (!watching) return;
+          setSuiteProgress(null);
+          setSuiteRequest((current) => current?.jobId === jobId ? null : current);
+          setSuite(data);
+          if (run?.error) setError(run.error);
+          await Promise.all([refreshSuiteDefects(jobId), refreshReport(jobId), refreshWorkflow(jobId)]);
+        }
+      } catch {
+        if (watching && observedActive) {
+          connectionFailures += 1;
+          timer = window.setTimeout(check, Math.min(30000, 5000 * connectionFailures));
+        }
+      }
+    };
+    void check();
+    return () => { watching = false; window.clearTimeout(timer); };
+  }, [analysis?.job_id, suiteRequest, refreshSuiteDefects, refreshReport, refreshWorkflow]);
 
   const stats = useMemo(() => analysis ? {
     tests: analysis.tests.length,
@@ -2022,14 +2054,30 @@ export default function AutopilotPage() {
     setDiscoveryBusy(true); setError("");
     const stopKeepalive = startAutopilotKeepalive();
     try {
-      const response = await apiClient.post<Discovery>(`/autopilot/${jobId}/discover`, {
-        ...selectedTarget,
-        ...(continuationToken ? { continuation_token: continuationToken } : {}),
-        include_transaction_journeys: selectedTarget.target_kind !== "web" && !runSafeSmokeOnly,
-        max_screens: 120,
-        max_actions: 300,
-      }, { timeout: 660000 });
-      setDiscovery(response.data);
+      let cursor = continuationToken;
+      let discovered: Discovery;
+      let previousPass: Discovery | undefined;
+      const visitedCursors = new Set<string>();
+      do {
+        if (cursor) visitedCursors.add(cursor);
+        const response = await apiClient.post<Discovery>(`/autopilot/${jobId}/discover`, {
+          ...selectedTarget,
+          ...(cursor ? { continuation_token: cursor } : {}),
+          include_transaction_journeys: selectedTarget.target_kind !== "web" && !runSafeSmokeOnly,
+          max_screens: 120,
+          max_actions: 300,
+        }, { timeout: 660000 });
+        discovered = response.data;
+        setDiscovery(discovered);
+        const mappedMore = !previousPass
+          || discovered.screen_count > previousPass.screen_count
+          || discovered.control_count > previousPass.control_count
+          || (discovered.transitions?.length || 0) > (previousPass.transitions?.length || 0);
+        previousPass = discovered;
+        cursor = mappedMore && discovered.can_continue && !runSafeSmokeOnly
+          ? discovered.exploration_cursor || undefined : undefined;
+        if (cursor) setContextNotice(`Mapped ${discovered.screen_count} screens. Continuing the crawl from saved coverage.`);
+      } while (cursor && !visitedCursors.has(cursor));
       let latestJob: AnalysisJob;
       try {
         latestJob = (await apiClient.get<AnalysisJob>(`/autopilot/jobs/${jobId}`, { timeout: 15000 })).data;
@@ -2039,24 +2087,14 @@ export default function AutopilotPage() {
         return;
       }
       let checkpointPending = Boolean(
-        (response.data.input_requests || []).some(isBlockingCheckpoint),
+        (discovered.input_requests || []).some(isBlockingCheckpoint),
       );
-      let runtimeAuthPending = false;
       try {
         const nextSetup = (await apiClient.get<SetupProfile>(`/autopilot/${jobId}/setup`, { timeout: 15000 })).data;
         setSetup(nextSetup);
         setSetupDraft(nextSetup);
         setInputDrafts(buildInputDrafts(nextSetup));
         const nextRequests = [...(nextSetup.input_requests || []), ...(nextSetup.runtime_input_requests || [])];
-        // A discovered login is represented as a compact plan-level
-        // credential bundle in the setup profile. Include both plan and
-        // field-level requests here so the first checkpoint always pauses
-        // before executing the cases that depend on it.
-        runtimeAuthPending = nextRequests.some(
-          (item) => item.status === "pending"
-            && item.category === "credential"
-            && (item.key === "credential_reference" || item.source === "runtime"),
-        );
         const firstPending = nextRequests.findIndex(isBlockingCheckpoint);
         if (firstPending >= 0) setCheckpointStep(firstPending);
         // Discovery describes the observed fields before saved-value
@@ -2067,36 +2105,31 @@ export default function AutopilotPage() {
       await refreshAutomation(jobId);
       await refreshReport(jobId);
       await refreshWorkflow(jobId);
-      const verifiedDiscovery = discoveryVerifiedForExecution(response.data);
-      const promptReplayAvailable = discoverySupportsPromptReplay(response.data, latestJob.analysis?.tests);
+      const verifiedDiscovery = discoveryVerifiedForExecution(discovered);
+      const promptReplayAvailable = discoverySupportsPromptReplay(discovered, latestJob.analysis?.tests);
       const latestPhase = latestJob.phase || latestJob.analysis?.phase;
       if ((!verifiedDiscovery && !promptReplayAvailable) || latestPhase === "blocked" || latestJob.status === "failed") {
-        const reason = response.data.checkpoint_message
-          || response.data.last_attempt_reason
-          || response.data.target_identity_reason
-          || response.data.error
+        const reason = discovered.checkpoint_message
+          || discovered.last_attempt_reason
+          || discovered.target_identity_reason
+          || discovered.error
           || latestJob.checkpoint_message
           || "The uploaded app was not verified in the foreground.";
         setContextNotice(
-          response.data.target_ready === true && response.data.interactive_surface_ready === false
+          discovered.target_ready === true && discovered.interactive_surface_ready === false
             ? `Operator checkpoint: Runtime Discovery attached to the app but did not reach an interactive screen. Resolve the app startup/device state, then retry. No functional test batch was launched. ${reason}`
             : `Runtime Discovery did not verify the selected app, so no test batch was launched. ${reason}`,
         );
         return;
       }
       if (checkpointPending) {
-        setSetupOpen(true);
         setContextNotice(
-          "Runtime checkpoint found. Review the exact field or setup item observed on the target; enter, reuse, randomize or skip it before dependent cases continue.",
+          "Autopilot will run the available cases. Review required inputs for the remaining journeys.",
         );
-        if (runtimeAuthPending && !latestJob.analysis?.tests.some((test) => !test.requires_auth)) return;
       }
       if (latestJob.analysis?.scope_modules?.length && !latestJob.analysis.tests.length) {
         setContextNotice("No executable journey was observed for the requested modules. Review the findings for this run.");
         return;
-      }
-      if (response.data.target_kind === "android" && response.data.can_continue && response.data.exploration_cursor) {
-        setContextNotice("Autopilot saved the crawl. The first pass reports the routes it can verify now.");
       }
       if (runSafeSmokeOnly) {
         if (verifiedDiscovery) await runSmoke(jobId, selectedTarget, Boolean(latestJob.analysis?.scope_modules?.length));
@@ -2239,7 +2272,7 @@ export default function AutopilotPage() {
       }
       // Approval failures stop here; they never fall through to suite submission.
 
-      const response = await apiClient.post<SuiteResult>(`/autopilot/${jobId}/suite`, {
+      const response = await apiClient.post<SuiteRunStatus>(`/autopilot/${jobId}/suite/start`, {
         ...selectedTarget,
         ...(options.scopedSmoke ? { max_tests: 1 } : {}),
         buckets: options.bucket && !promptOnly ? [options.bucket] : [],
@@ -2247,11 +2280,9 @@ export default function AutopilotPage() {
         prompt_only: promptOnly,
         execution_mode: executionMode,
         run_all_eligible: !options.scopedSmoke && !promptOnly,
-      }, { timeout: 960000 });
-      setSuite(response.data);
-      await refreshSuiteDefects(jobId);
-      await refreshReport(jobId);
-      await refreshWorkflow(jobId);
+      }, { timeout: 20000 });
+      setSuiteProgress({ ...response.data, jobId });
+      setSuiteRequest({ jobId, runId: response.data.run_id });
     } catch (err) { setError(readableError(err, "Autopilot suite execution failed")); }
     finally { stopKeepalive(); setSuiteBusy(false); }
   };
@@ -3356,18 +3387,24 @@ export default function AutopilotPage() {
           onClick={() => runSafeSmokeOnly ? void runSmoke() : void runSuite()}>
           {deviceWorkBusy ? "Running…" : runSafeSmokeOnly ? "Run smoke check" : "Run all eligible cases"}
         </Button>
+        {suiteProgress?.jobId === analysis.job_id && <Alert severity="info" sx={{ mt: 1 }}>
+          Execution is running. {suiteProgress.completed_cases} cases completed
+          {suiteProgress.remaining_cases > 0 ? ` · ${suiteProgress.remaining_cases} still queued` : ""}.
+        </Alert>}
         <Box sx={{ mt: 2, p: 1.5, border: "1px solid", borderColor: "divider", borderRadius: 2 }}>
           <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }} justifyContent="space-between">
-            <Box><Typography variant="subtitle2" fontWeight={800}>Autopilot checkpoint</Typography><Typography variant="caption" color="text.secondary">One guided input at a time: sign-in fields, test data and references are explained in plain language. Saved values use the encrypted Autopilot checkpoint store and are never shown again.</Typography></Box>
+            <Typography variant="subtitle2" fontWeight={800}>Run inputs</Typography>
             <Button size="small" variant="outlined" onClick={() => openSetup()} disabled={resumeBusy}>{pendingCheckpointRequests.length ? "Review required inputs" : activeSetup.provided_fields.length ? "Review inputs" : "Open checkpoint"}</Button>
           </Stack>
           {activeSetup.checkpoint_message && <Alert severity={pendingCheckpointRequests.length ? "warning" : "info"} sx={{ mt: 1.25 }}>{activeSetup.checkpoint_message}</Alert>}
           <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" sx={{ mt: 1 }}>
             <Chip size="small" label={(activeSetup.provided_fields.length || 0) + " setup items provided"} color={activeSetup.provided_fields.length ? "success" : "default"} variant="outlined" />
             {pendingCheckpointRequests.length > 0 && <Chip size="small" label={`${pendingCheckpointRequests.length} input${pendingCheckpointRequests.length === 1 ? "" : "s"} still required`} color="warning" variant="outlined" />}
-            {(automation?.setup_missing_fields || []).slice(0, 6).map((field) => <Chip key={field} size="small" label={"Pending: " + field} color="warning" variant="outlined" />)}
           </Stack>
-          {pendingCheckpointRequests.slice(0, 6).map((request) => <Box key={request.key} sx={{ mt: 1, p: 1, borderRadius: 1.5, bgcolor: "warning.lighter", border: "1px solid", borderColor: "warning.light" }}><Stack direction="row" spacing={.75} alignItems="center"><Chip size="small" label={inputCategoryLabel(request.category)} variant="outlined" /><Typography variant="body2" fontWeight={700}>{request.label}</Typography></Stack><Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .35 }}>{request.question || request.reason}</Typography><Typography variant="caption" color="text.secondary">Needed for: {requestDependentTitles(request, analysis.tests).join(" · ") || "this checkpoint"}</Typography></Box>)}
+          {!deviceWorkBusy && pendingCheckpointRequests.map((request) => <Box key={request.key} sx={{ mt: 1 }}>
+            <Typography variant="body2" fontWeight={700}>{request.field_label || request.label}</Typography>
+            <Typography variant="caption" color="text.secondary">{request.question || request.reason}</Typography>
+          </Box>)}
           {runtimeInputRequests.length > 0 && <Box sx={{ mt: 1.25, p: 1.25, borderRadius: 1.5, bgcolor: runtimePendingCount > 0 ? "warning.lighter" : "info.lighter", border: "1px solid", borderColor: runtimePendingCount > 0 ? "warning.light" : "info.light" }}><Stack direction={{ xs: "column", sm: "row" }} spacing={1} justifyContent="space-between" alignItems={{ sm: "center" }}><Box><Typography variant="body2" fontWeight={700}>Runtime fields mapped</Typography><Typography variant="caption" color="text.secondary">{runtimeInputRequests.length} field{runtimeInputRequests.length === 1 ? "" : "s"} were found on the live screen map. {runtimePendingCount > 0 ? `The ${runtimePendingCount} credential or sensitive field${runtimePendingCount === 1 ? " is" : "s are"} waiting for you in the checkpoint above.` : `${runtimeSyntheticCount || "These"} non-sensitive field${runtimeInputRequests.length === 1 ? " is" : "s are"} ready for bounded synthetic data on the first pass.`}</Typography></Box><Button size="small" variant="outlined" onClick={() => openSetup()}>Review probes</Button></Stack></Box>}
           {resumeBusy && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>Validating saved references and resuming the checkpoint…</Typography>}
         </Box>

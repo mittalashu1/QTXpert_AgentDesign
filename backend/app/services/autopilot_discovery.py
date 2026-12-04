@@ -2049,7 +2049,7 @@ class AutopilotDiscoveryService:
         bounded = str(payload.get("stop_reason") or "").lower()
         reached_budget = any(token in bounded for token in ("max_screens", "max_actions", "bounds reached", "discovery time budget"))
         can_continue = reached_budget
-        if target_kind == "android":
+        if target_kind in {"android", "ios"}:
             remaining = int(payload.get("unvisited_edge_count") or 0)
             routes_ran_out = bool(payload.get("frontier_unreachable"))
             retryable_frontier = routes_ran_out and remaining > 0 and (
