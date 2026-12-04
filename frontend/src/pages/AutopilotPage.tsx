@@ -237,6 +237,7 @@ type SuiteTestResult = {
 };
 type SuiteRunStatus = {
   run_id: string; status: "queued" | "running" | "completed" | "failed";
+  activity?: "discovery" | "execution";
   updated_at: string; completed_cases: number; remaining_cases: number; error?: string | null;
 };
 type SuiteResult = {
@@ -1414,11 +1415,16 @@ export default function AutopilotPage() {
           }
           timer = window.setTimeout(check, 8000);
         } else if (observedActive) {
-          const { data } = await apiClient.get<SuiteResult | null>(`/autopilot/${jobId}/suite`, { timeout: 15000 });
+          const [result, job] = await Promise.allSettled([
+            apiClient.get<SuiteResult | null>(`/autopilot/${jobId}/suite`, { timeout: 15000 }),
+            apiClient.get<AnalysisJob>(`/autopilot/jobs/${jobId}`, { timeout: 15000 }),
+          ]);
           if (!watching) return;
+          if (result.status !== "fulfilled") throw result.reason;
           setSuiteProgress(null);
           setSuiteRequest((current) => current?.jobId === jobId ? null : current);
-          setSuite(data);
+          setSuite(result.value.data);
+          if (job.status === "fulfilled") applyJob(job.value.data);
           if (run?.error) setError(run.error);
           await Promise.all([refreshSuiteDefects(jobId), refreshReport(jobId), refreshWorkflow(jobId)]);
         }
@@ -1431,7 +1437,7 @@ export default function AutopilotPage() {
     };
     void check();
     return () => { watching = false; window.clearTimeout(timer); };
-  }, [analysis?.job_id, suiteRequest, refreshSuiteDefects, refreshReport, refreshWorkflow]);
+  }, [analysis?.job_id, suiteRequest, applyJob, refreshSuiteDefects, refreshReport, refreshWorkflow]);
 
   const stats = useMemo(() => analysis ? {
     tests: analysis.tests.length,
@@ -2054,6 +2060,19 @@ export default function AutopilotPage() {
     setDiscoveryBusy(true); setError("");
     const stopKeepalive = startAutopilotKeepalive();
     try {
+      if (!runSafeSmokeOnly && !continuationToken) {
+        const { data } = await apiClient.post<SuiteRunStatus>(`/autopilot/${jobId}/suite/start`, {
+          ...selectedTarget,
+          execution_mode: "functional",
+          include_deferred: true,
+          run_all_eligible: true,
+          discover_first: true,
+        }, { timeout: 20000 });
+        setContextNotice("");
+        setSuiteProgress({ ...data, jobId });
+        setSuiteRequest({ jobId, runId: data.run_id });
+        return;
+      }
       let cursor = continuationToken;
       let discovered: Discovery;
       let previousPass: Discovery | undefined;
@@ -3388,8 +3407,8 @@ export default function AutopilotPage() {
           {deviceWorkBusy ? "Running…" : runSafeSmokeOnly ? "Run smoke check" : "Run all eligible cases"}
         </Button>
         {suiteProgress?.jobId === analysis.job_id && <Alert severity="info" sx={{ mt: 1 }}>
-          Execution is running. {suiteProgress.completed_cases} cases completed
-          {suiteProgress.remaining_cases > 0 ? ` · ${suiteProgress.remaining_cases} still queued` : ""}.
+          {suiteProgress.activity === "discovery" ? "Exploring the target. Execution starts automatically when discovery finishes."
+            : `Execution is running. ${suiteProgress.completed_cases} cases completed${suiteProgress.remaining_cases > 0 ? ` · ${suiteProgress.remaining_cases} still queued` : ""}.`}
         </Alert>}
         <Box sx={{ mt: 2, p: 1.5, border: "1px solid", borderColor: "divider", borderRadius: 2 }}>
           <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }} justifyContent="space-between">

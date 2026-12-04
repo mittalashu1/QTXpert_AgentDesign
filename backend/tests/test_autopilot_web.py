@@ -1,4 +1,7 @@
+from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -256,3 +259,61 @@ def test_email_and_password_with_sign_in_are_classified_as_authentication():
     assert [control.input_kind for control in inputs] == ["credential", "credential"]
     assert AutopilotWebService._auth_submit_control(normalized).semantic_label == "Sign in"
 
+@pytest.mark.asyncio
+async def test_discovery_resumes_a_sibling_after_the_link_budget(tmp_path, monkeypatch):
+    from app.config import Settings
+    from app.schemas.autopilot import AutopilotDiscoveryRequest
+    from app.services import autopilot_web
+
+    homepage = "https://fixture.example/"
+    links = [{"href": f"{homepage}{name}", "text": name} for name in ("left", "right")]
+
+    class Page:
+        url = homepage
+
+        def on(self, *_):
+            pass
+
+        async def goto(self, url, **_):
+            self.url = url
+            return SimpleNamespace(status=200)
+
+        async def content(self):
+            return "<html></html>"
+
+        async def title(self):
+            return self.url
+
+        def locator(self, selector):
+            assert selector == "a[href]:visible"
+            return SimpleNamespace(evaluate_all=AsyncMock(return_value=links if self.url == homepage else []))
+
+    context = SimpleNamespace(route=AsyncMock(), close=AsyncMock(), new_page=AsyncMock(side_effect=Page))
+    browser = SimpleNamespace(new_context=AsyncMock(return_value=context))
+
+    @asynccontextmanager
+    async def playwright():
+        yield None, browser
+
+    prototype = SimpleNamespace(
+        load_job=AsyncMock(return_value={"target_url": homepage}),
+        validate_web_url=lambda url, **_: url,
+        _job_dir=lambda _: tmp_path,
+    )
+    crawler = autopilot_web.AutopilotWebService(Settings(), prototype)
+    monkeypatch.setattr(crawler, "_playwright_context", playwright)
+    monkeypatch.setattr(crawler, "_controls", AsyncMock(return_value=[]))
+    monkeypatch.setattr(autopilot_web, "_capture_screenshot", AsyncMock(return_value=(None, None)))
+
+    request = AutopilotDiscoveryRequest(provider="playwright", target_kind="web", max_screens=1, max_actions=1)
+    result = await crawler.discover("website", request)
+    for _ in range(3):
+        if not result.can_continue:
+            break
+        result = await crawler.discover(
+            "website",
+            request.model_copy(update={"continuation_token": result.exploration_cursor}),
+            previous_discovery=result,
+        )
+
+    assert {screen.url for screen in result.screens} == {homepage, *(link["href"] for link in links)}

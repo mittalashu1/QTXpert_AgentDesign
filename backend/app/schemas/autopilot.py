@@ -1216,6 +1216,7 @@ class AutopilotSuiteRequest(AutopilotExecutionRequest):
     execution_mode: AutopilotSuiteMode = "functional"
     # Automated regression can select the entire case set.
     run_all_eligible: bool = False
+    discover_first: bool = False
     # Required for explicit full_uat requests. Functional runs use the server's
     # exact allowlist to determine which verified UAT cases are eligible.
     confirm_isolated_uat: bool = False
@@ -1224,6 +1225,7 @@ class AutopilotSuiteRequest(AutopilotExecutionRequest):
 class AutopilotSuiteRunStatus(BaseModel):
     run_id: str
     status: Literal["queued", "running", "completed", "failed"]
+    activity: Literal["discovery", "execution"] = "execution"
     updated_at: str
     completed_cases: int = 0
     remaining_cases: int = 0
