@@ -1622,12 +1622,9 @@ class AutopilotDiscoveryService:
         )
         candidates: list[DiscoveredControl] = []
         for control in controls:
-            # Flutter can expose an enabled semantic Button with clickable=false
-            # even though the normal WebDriver click activates it. The native
-            # button role is sufficient to attempt that normal click, but only
-            # after the observed form/label below identifies authentication.
-            # Disabled controls remain discovery-only; no coordinate/force click
-            # or general navigation policy is relaxed here.
+            # Flutter can expose an enabled semantic button with clickable=false.
+            # Accept the button role only when the surrounding observed form and
+            # label identify authentication.
             semantic_button = control.class_name in {"android.widget.Button", "XCUIElementTypeButton"}
             if (
                 (not control.enabled and not include_disabled)
@@ -1734,6 +1731,32 @@ class AutopilotDiscoveryService:
             if attempt < 20:
                 time.sleep(0.5)
         return None
+
+    @staticmethod
+    def _submit_observed_auth(
+        driver: Any, control: DiscoveredControl, element: Any, target_kind: str, *, password_follow_up: bool = False,
+    ) -> bool:
+        """Use a direct touch on the enabled Android password re-entry button."""
+        element_id = getattr(element, "id", None)
+        if (
+            password_follow_up and target_kind == "android"
+            and control.class_name == "android.widget.Button" and control.enabled and not control.clickable and element_id
+        ):
+            try:
+                driver.execute_script("mobile: clickGesture", {"elementId": element_id})
+            except AndroidDeviceDisconnected:
+                raise
+            except Exception as exc:
+                if not any(marker in str(exc).casefold() for marker in (
+                    "unknown mobile command", "unknown command", "unknown method", "unsupported command", "not implemented",
+                )):
+                    raise
+                # A definite unsupported command has not sent a touch.
+            else:
+                logging.getLogger(__name__).info("autopilot_auth_activation method=android_gesture")
+                return True
+        element.click()
+        return False
 
     @staticmethod
     def _find_discovered_element(driver: Any, control: DiscoveredControl, appium_by: Any) -> Any:
@@ -3118,7 +3141,9 @@ class AutopilotDiscoveryService:
                         used_otp_fields.update(otp_keys)
                         pre_submit_source = safe_page_source(driver)
                         pre_submit_feedback = self._auth_feedback_code(pre_submit_source)
-                        submit_element.click()
+                        gesture_attempted = self._submit_observed_auth(
+                            driver, submit, submit_element, request.target_kind, password_follow_up=password_step_followed,
+                        )
                         actions_attempted += 1
                         transition_prompt_path: list[RuntimePromptBranchRef] = []
                         transient_loading_screen_ids: set[str] = set()
@@ -3180,10 +3205,10 @@ class AutopilotDiscoveryService:
                         # the bounded wait. Unrelated hierarchy changes such as
                         # rotating promotional copy do not identify a new form.
                         username_stage = "username" in prior_hints
-                        gesture_attempted = False
                         current_submit = self._auth_submit_control(next_screen.controls) if same_form else None
                         if (
                             same_form and not same_stage_screen_changed
+                            and not gesture_attempted
                             and not otp_keys and (username_stage or password_stage)
                             and not feedback_code
                             and not self._runtime_prompt_kind(driver, post_native_source, request.target_kind)

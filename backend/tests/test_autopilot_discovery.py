@@ -1184,6 +1184,7 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
         def __init__(self, driver, locator):
             self.driver = driver
             self.locator = locator
+            self.id = locator
 
         def is_enabled(self):
             return True
@@ -1194,7 +1195,7 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
         def clear(self):
             self.driver.values[self.locator] = ""
 
-        def click(self):
+        def click(self, *, touch=False):
             if self.locator == "com.qtx.demo:id/login_entry":
                 self.driver.state = "username_step" if password_follow_up else "authentication"
             elif self.locator == "com.qtx.demo:id/continue_username" and self.driver.values.get("com.qtx.demo:id/user_id"):
@@ -1202,6 +1203,8 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
             elif self.locator == "com.qtx.demo:id/guest_entry":
                 self.driver.state = "guest"
             elif self.locator == "com.qtx.demo:id/login_submit":
+                if self.driver.state == "password_follow_up" and not touch:
+                    return
                 if self.driver.values.get("com.qtx.demo:id/user_id") and self.driver.values.get(
                     "com.qtx.demo:id/password"
                 ):
@@ -1251,6 +1254,7 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
             self.service_restarts = 0
             self.expired = False
             self.password_submissions = []
+            self.password_gestures = 0
 
         @property
         def current_package(self):
@@ -1363,12 +1367,13 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
                     ("authentication", "Enter your password to continue"),
                     ("password_follow_up", password_follow_up),
                 ):
+                    clickable = "false" if state == "password_follow_up" else "true"
                     shells[state] = (
                         f'<node package="com.qtx.demo" text="{heading}" class="android.view.View" />'
                         '<node package="com.qtx.demo" class="android.widget.EditText" '
                         'resource-id="com.qtx.demo:id/password" hint="Password" clickable="true" enabled="true" />'
                         '<node package="com.qtx.demo" class="android.widget.Button" '
-                        'resource-id="com.qtx.demo:id/login_submit" text="Login" clickable="true" enabled="true" />'
+                        f'resource-id="com.qtx.demo:id/login_submit" text="Login" clickable="{clickable}" enabled="true" />'
                     )
             return f'<hierarchy>{shells[self.state]}</hierarchy>'
 
@@ -1405,7 +1410,13 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
             self.service_restarts += 1
             self.state = "launcher"
 
-        def execute_script(self, _command, _arguments):
+        def execute_script(self, command, arguments):
+            if command == "mobile: clickGesture":
+                assert self.state == "password_follow_up"
+                assert arguments == {"elementId": "com.qtx.demo:id/login_submit"}
+                self.password_gestures += 1
+                Element(self, arguments["elementId"]).click(touch=True)
+                return None
             return False
 
         def get_window_size(self):
@@ -1481,7 +1492,16 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
     observed_labels = set().union(*screen_controls)
     assert {"Login", "Explore as a Guest", "Guest home"}.issubset(observed_labels)
     if password_follow_up:
+        from app.services.autopilot_suite import AutopilotSuiteService
+
         assert ("password_follow_up" in driver.password_submissions) is expect_authenticated
+        assert driver.password_gestures == int(expect_authenticated)
+        recorded_discovery = SimpleNamespace(screens=result["screens"], transitions=result["transitions"])
+        replay_with_touch = [
+            screen for screen in recorded_discovery.screens
+            if AutopilotSuiteService._is_observed_password_follow_up(recorded_discovery, screen)
+        ]
+        assert len(replay_with_touch) == int(expect_authenticated)
     if resume_after_service_error:
         assert driver.service_restarts == 1
         assert any("after its service error and resumed discovery" in warning for warning in result["warnings"])
