@@ -154,7 +154,9 @@ def safe_current_activity(driver: Any) -> str:
         return ""
 
 
-def _is_google_location_settings_checker(driver: Any, page_source: str) -> bool:
+def _is_google_location_settings_checker(
+    driver: Any, page_source: str, *, observed_activity: Optional[str] = None,
+) -> bool:
     """Recognize Google's location-settings activity even when its overlay is transparent.
 
     On Android, this resolution activity can be foreground while the accessibility
@@ -162,7 +164,7 @@ def _is_google_location_settings_checker(driver: Any, page_source: str) -> bool:
     name is authoritative in that case; requiring a Google package in the
     hierarchy would miss the prompt and leave Flutter apps parked on their splash.
     """
-    activity = safe_current_activity(driver).casefold()
+    activity = (safe_current_activity(driver) if observed_activity is None else observed_activity).casefold()
     if "locationsettingscheckeractivity" in activity:
         return True
 
@@ -172,11 +174,13 @@ def _is_google_location_settings_checker(driver: Any, page_source: str) -> bool:
     return "locationsettingscheckeractivity" in page_source.casefold()
 
 
-def known_android_prompt_kind(driver: Any, page_source: str) -> Optional[str]:
+def known_android_prompt_kind(
+    driver: Any, page_source: str, *, observed_activity: Optional[str] = None,
+) -> Optional[str]:
     """Classify supported Android system prompts without treating them as app UI."""
-    if _is_google_location_settings_checker(driver, page_source):
+    activity = (safe_current_activity(driver) if observed_activity is None else observed_activity).casefold()
+    if _is_google_location_settings_checker(driver, page_source, observed_activity=activity):
         return "location_settings"
-    activity = safe_current_activity(driver).casefold()
     packages = {item.casefold() for item in _hierarchy_packages(page_source)}
     permission_packages = {
         "com.android.permissioncontroller",
@@ -218,11 +222,13 @@ def known_ios_prompt_kind(page_source: str) -> Optional[str]:
     return "runtime_permission" if permission_copy else "app_confirmation"
 
 
-def known_native_prompt_kind(driver: Any, page_source: str, target_kind: str) -> Optional[str]:
+def known_native_prompt_kind(
+    driver: Any, page_source: str, target_kind: str, *, observed_activity: Optional[str] = None,
+) -> Optional[str]:
     """Recognize supported prompt surfaces for a native target platform."""
     if str(target_kind or "").casefold() == "ios":
         return known_ios_prompt_kind(page_source)
-    return known_android_prompt_kind(driver, page_source)
+    return known_android_prompt_kind(driver, page_source, observed_activity=observed_activity)
 
 
 def native_prompt_fingerprint(driver: Any, page_source: str, target_kind: str) -> Optional[str]:
@@ -262,6 +268,7 @@ def validate_target_surface(
     expected_activity: Optional[str] = None,
     page_source: Optional[str] = None,
     control_labels: Optional[list[str]] = None,
+    observed_activity: Optional[str] = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Verify that a live session is attached to the uploaded application.
 
@@ -275,7 +282,7 @@ def validate_target_surface(
     identity = observed_app_identity(driver, page_source=hierarchy)
     expected = str(expected_package or "").strip()
     packages = list(identity.get("hierarchy_packages") or [])
-    if _is_google_location_settings_checker(driver, hierarchy):
+    if _is_google_location_settings_checker(driver, hierarchy, observed_activity=observed_activity):
         return (
             False,
             "Google Play Services' location-settings prompt is foreground; location was not enabled automatically.",
