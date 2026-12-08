@@ -1162,11 +1162,19 @@ def test_runtime_discovery_crawls_followup_location_prompt(
     assert len(result["transitions"]) == 1
 
 @pytest.mark.parametrize(
-    ("post_login_frames", "expect_authenticated", "expire_session", "resume_after_service_error"),
-    [(2, True, False, False), (2, True, True, False), (50, False, False, False), (2, True, False, True)],
+    ("post_login_frames", "expect_authenticated", "expire_session", "resume_after_service_error", "password_follow_up"),
+    [
+        (2, True, False, False, None),
+        (2, True, True, False, None),
+        (50, False, False, False, None),
+        (2, True, False, True, None),
+        (2, True, False, False, "Welcome back"),
+        (2, False, False, False, "Updated sign-in display"),
+    ],
 )
 def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
     tmp_path, monkeypatch, post_login_frames, expect_authenticated, expire_session, resume_after_service_error,
+    password_follow_up,
 ):
     from appium import webdriver
 
@@ -1188,6 +1196,8 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
 
         def click(self):
             if self.locator == "com.qtx.demo:id/login_entry":
+                self.driver.state = "username_step" if password_follow_up else "authentication"
+            elif self.locator == "com.qtx.demo:id/continue_username" and self.driver.values.get("com.qtx.demo:id/user_id"):
                 self.driver.state = "authentication"
             elif self.locator == "com.qtx.demo:id/guest_entry":
                 self.driver.state = "guest"
@@ -1195,6 +1205,11 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
                 if self.driver.values.get("com.qtx.demo:id/user_id") and self.driver.values.get(
                     "com.qtx.demo:id/password"
                 ):
+                    self.driver.password_submissions.append(self.driver.state)
+                    if password_follow_up and self.driver.state == "authentication":
+                        self.driver.values.pop("com.qtx.demo:id/password")
+                        self.driver.state = "password_follow_up"
+                        return
                     self.driver.state = "post_login_loading"
                     self.driver.post_login_frames = self.driver.configured_post_login_frames
             elif self.locator == "Scrim":
@@ -1235,6 +1250,7 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
             self.reopened = 0
             self.service_restarts = 0
             self.expired = False
+            self.password_submissions = []
 
         @property
         def current_package(self):
@@ -1293,6 +1309,13 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
                     '<node package="com.qtx.demo" class="android.widget.Button" '
                     'resource-id="com.qtx.demo:id/login_submit" text="Login" clickable="true" enabled="true" />'
                 ),
+                "username_step": (
+                    '<node package="com.qtx.demo" text="Enter your username to continue" class="android.view.View" />'
+                    '<node package="com.qtx.demo" class="android.widget.EditText" '
+                    'resource-id="com.qtx.demo:id/user_id" hint="User ID" clickable="true" enabled="true" />'
+                    '<node package="com.qtx.demo" class="android.widget.Button" '
+                    'resource-id="com.qtx.demo:id/continue_username" text="Continue" clickable="true" enabled="true" />'
+                ),
                 "timeout": (
                     '<node package="com.qtx.demo" class="android.widget.TextView" text="Session Timeout" />'
                     '<node package="com.qtx.demo" class="android.widget.Button" '
@@ -1335,6 +1358,18 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
                     'resource-id="com.qtx.demo:id/profile_details" text="Profile details" enabled="true" />'
                 ),
             }
+            if password_follow_up:
+                for state, heading in (
+                    ("authentication", "Enter your password to continue"),
+                    ("password_follow_up", password_follow_up),
+                ):
+                    shells[state] = (
+                        f'<node package="com.qtx.demo" text="{heading}" class="android.view.View" />'
+                        '<node package="com.qtx.demo" class="android.widget.EditText" '
+                        'resource-id="com.qtx.demo:id/password" hint="Password" clickable="true" enabled="true" />'
+                        '<node package="com.qtx.demo" class="android.widget.Button" '
+                        'resource-id="com.qtx.demo:id/login_submit" text="Login" clickable="true" enabled="true" />'
+                    )
             return f'<hierarchy>{shells[self.state]}</hierarchy>'
 
         def find_element(self, _by, locator):
@@ -1347,6 +1382,8 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
         def back(self):
             self.state = {
                 "authentication": "welcome",
+                "username_step": "welcome",
+                "password_follow_up": "welcome",
                 "home": "launcher",
                 "accounts": "home",
                 "activity": "accounts",
@@ -1419,7 +1456,7 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
         AutopilotDiscoveryRequest(
             provider="appium" if resume_after_service_error else "devicefarm",
             device_name="Google Pixel 8",
-            max_screens=12,
+            max_screens=16 if password_follow_up else 12,
             max_actions=24,
             include_transaction_journeys=False,
         ),
@@ -1443,6 +1480,8 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
     ]
     observed_labels = set().union(*screen_controls)
     assert {"Login", "Explore as a Guest", "Guest home"}.issubset(observed_labels)
+    if password_follow_up:
+        assert ("password_follow_up" in driver.password_submissions) is expect_authenticated
     if resume_after_service_error:
         assert driver.service_restarts == 1
         assert any("after its service error and resumed discovery" in warning for warning in result["warnings"])
@@ -1499,7 +1538,11 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
         assert "Accounts" not in observed_labels
         assert result["authenticated_surface_observed"] is False
         assert result["authentication_blocked"] is False
-        assert result["stop_reason"].lower().startswith("sign-in did not reach a usable post-login screen")
+        expected_stop_reason = (
+            "the app changed its sign-in display but still requests the same credentials"
+            if password_follow_up else "sign-in did not reach a usable post-login screen"
+        )
+        assert result["stop_reason"].lower().startswith(expected_stop_reason)
         assert any("continued other safe journeys" in warning for warning in result["warnings"])
         assert not any(
             AutopilotDiscoveryService._looks_like_loading_screen(screen)

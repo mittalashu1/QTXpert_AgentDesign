@@ -1516,6 +1516,25 @@ class AutopilotDiscoveryService:
         return False
 
     @classmethod
+    def _is_distinct_password_step(cls, before: DiscoveredScreen, after: DiscoveredScreen) -> bool:
+        """Recognize a fresh sign-in prompt after a dedicated password step."""
+        previous_labels = {
+            cls._normalize(item.semantic_label) for item in before.controls if not item.input_capable
+        }
+        current_labels = {
+            cls._normalize(item.semantic_label) for item in after.controls if not item.input_capable
+        }
+        previous_prompt = {
+            label for label in previous_labels
+            if re.fullmatch(r"enter (?:your )?password to (?:continue|sign in|log in)[.!]?", label)
+        }
+        has_new_prompt = any(
+            re.match(r"^(?:welcome back\b|unlock your account\b|verify your password\b|re[- ]?enter your password\b)", label)
+            for label in current_labels - previous_labels
+        )
+        return bool(previous_prompt and has_new_prompt and previous_prompt.isdisjoint(current_labels))
+
+    @classmethod
     def _authentication_checkpoint_reason(
         cls,
         screen: DiscoveredScreen,
@@ -2979,6 +2998,7 @@ class AutopilotDiscoveryService:
             ) -> tuple[DiscoveredScreen, bool, Optional[str]]:
                 nonlocal actions_attempted, authenticated_surface_observed, successful_authentications
                 auth_rounds = 0
+                password_step_followed = False
                 while screen is not None:
                     credential_controls = self._credential_controls(screen)
                     if not credential_controls:
@@ -3249,14 +3269,20 @@ class AutopilotDiscoveryService:
                         if same_stage_screen_changed and prior_hints == {
                             self._credential_hint(item) for item in self._credential_controls(next_screen)
                         }:
-                            warnings.append(
-                                "Sign-in UI changed but still requested the same credential stage; "
-                                "no credential values or page text were recorded."
-                            )
-                            return screen, True, (
-                                "The app changed its sign-in display but still requests the same credentials. "
-                                "Review the app's visible validation or service response before retrying."
-                            )
+                            if (
+                                password_step_followed or prior_hints != {"password"}
+                                or not self._is_distinct_password_step(screen, next_screen)
+                            ):
+                                warnings.append(
+                                    "Sign-in UI changed but still requested the same credential stage. "
+                                    "No credential values or page text were recorded."
+                                )
+                                return screen, True, (
+                                    "The app changed its sign-in display but still requests the same credentials. "
+                                    "Review the app's visible validation or service response before retrying."
+                                )
+                            password_step_followed = True
+                            logging.getLogger(__name__).info("autopilot_auth_continuation stage=password")
                         next_has_sensitive_inputs = bool(self._credential_controls(next_screen))
                         evidence_interruption = None
                         if not duplicate and not next_has_sensitive_inputs:
