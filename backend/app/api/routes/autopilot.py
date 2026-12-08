@@ -1670,6 +1670,7 @@ def _merge_discovery_snapshot(
             "last_attempt_reason": str(reason)[:1200],
             "last_attempt_at": latest.finished_at,
             "last_attempt_screens": latest.screens,
+            "local_session_interrupted": latest.local_session_interrupted,
         }
     )
 
@@ -6575,6 +6576,7 @@ async def _discover_for_queued_suite(
     })
     cursors: set[str] = set()
     previous = None
+    local_recoveries = 0
     while True:
         actor = await db.get(User, owner_id)
         if actor is None:
@@ -6588,12 +6590,19 @@ async def _discover_for_queued_suite(
             or len(result.transitions) > len(previous.transitions)
         )
         cursor = result.exploration_cursor
+        recover_local = result.local_session_interrupted and local_recoveries < 2
+        if recover_local:
+            local_recoveries += 1
+            if not cursor and not discovery_request.continuation_token:
+                logger.info("autopilot_pipeline_retry_local_discovery job_id=%s attempt=%s", job_id, local_recoveries)
+                continue
+        continue_crawl = (advanced or recover_local) and result.can_continue and cursor and cursor not in cursors
         logger.info(
             "autopilot_pipeline_discovery job_id=%s status=%s screens=%s authenticated=%s resumable=%s",
             job_id, result.status, result.screen_count, result.authenticated_surface_observed,
-            bool(advanced and result.can_continue and cursor),
+            bool(continue_crawl),
         )
-        if not advanced or not result.can_continue or not cursor or cursor in cursors:
+        if not continue_crawl:
             break
         cursors.add(cursor)
         previous = result
@@ -6607,7 +6616,7 @@ async def _discover_for_queued_suite(
         diagnostics = " ".join(filter(None, [result.last_attempt_reason, result.error, result.stop_reason])).casefold()
         if (
             request.execution_mode == "functional"
-            and ("timeout" in diagnostics or "timed out" in diagnostics)
+            and (result.local_session_interrupted or "timeout" in diagnostics or "timed out" in diagnostics)
             and saved
             and saved.job_id == job_id
             and saved.provider == request.provider

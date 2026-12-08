@@ -15,6 +15,8 @@ import httpx
 
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,160}")
 PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+")
+RELAY_RETRY_DELAYS = (0, 0.5, 1, 2, 4)
+RELAY_RETRY_STATUSES = {429, 500, 502, 503, 504}
 BASE_APK_PATH = re.compile(r"package:(/data/app/(?:[A-Za-z0-9_~+=@-][A-Za-z0-9_~+=@.-]*/)+base\.apk)")
 NATIVE_COMMANDS = {
     "getPageSource": ("GET", "/source"),
@@ -131,7 +133,7 @@ class AndroidSession:
             "appium:noReset": no_reset,
             "appium:fullReset": full_reset,
             "appium:autoGrantPermissions": grant_permissions,
-            "appium:newCommandTimeout": 180,
+            "appium:newCommandTimeout": 240,
             "appium:androidInstallTimeout": 180_000,
             "appium:uiautomator2ServerInstallTimeout": 180_000,
             "appium:uiautomator2ServerLaunchTimeout": 100_000,
@@ -195,11 +197,29 @@ class AndroidSession:
                 pass
 
 
-def run_session(client, base_url, headers, manifest, appium_url, ready_devices, download, *, adb: str) -> None:
+def _post_relay(client, url, headers, *, body=None) -> httpx.Response:
+    for attempt, delay in enumerate(RELAY_RETRY_DELAYS, start=1):
+        if delay:
+            time.sleep(delay)
+        final_attempt = attempt == len(RELAY_RETRY_DELAYS)
+        try:
+            response = client.post(url, headers=headers, json=body)
+        except httpx.TransportError:
+            if final_attempt:
+                raise
+            continue
+        if final_attempt or response.status_code not in RELAY_RETRY_STATUSES:
+            return response
+    raise AssertionError("No Android relay attempt was made.")
+
+
+def run_session(client, base_url, headers, manifest, appium_url, ready_devices, prepare_apk, *, adb: str) -> None:
     parsed = urlparse(appium_url)
     if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1", "localhost"} or parsed.username:
         raise ValueError("The paired runner requires a loopback-only Appium endpoint.")
     session_url = f"{base_url}/{manifest['session_id']}"
+    headers = {**headers, "X-QTXpert-Command-Recovery": "1"}
+    last_answer = None
     with tempfile.TemporaryDirectory(prefix="qtxpert-autopilot-") as directory, httpx.Client(
         base_url=appium_url.rstrip("/") + "/", trust_env=False,
     ) as local_appium:
@@ -207,7 +227,7 @@ def run_session(client, base_url, headers, manifest, appium_url, ready_devices, 
         session = AndroidSession(local_appium, manifest, apk, adb)
         try:
             while True:
-                response = client.post(f"{session_url}/next", headers=headers)
+                response = _post_relay(client, f"{session_url}/next", headers)
                 if response.status_code in {401, 409}:
                     return
                 if response.status_code == 204:
@@ -215,33 +235,30 @@ def run_session(client, base_url, headers, manifest, appium_url, ready_devices, 
                     continue
                 response.raise_for_status()
                 command = response.json()
-                try:
-                    if command["name"] == "newSession" and not apk.is_file():
-                        if session.device not in ready_devices():
-                            raise RuntimeError("The selected ADB device is unavailable.")
-                        with client.stream("GET", f"{session_url}/artifact", headers=headers, timeout=120) as artifact:
-                            download(artifact, apk, manifest["app_sha256"])
-                    result = session.execute(command["name"], command["params"])
-                    if len(json.dumps(result)) > 7_900_000:
-                        raise ValueError("Appium evidence exceeded the command size limit.")
-                except (httpx.HTTPError, OSError, RuntimeError):
-                    if command["name"] == "newSession" and not session.session_id:
-                        apk.unlink(missing_ok=True)
-                    result = {"interrupted": "The runner could not reach the Android device or install its repository APK."}
-                except ValueError as exc:
-                    result = {"status": "invalid argument", "value": {"message": str(exc)[:200]}}
-                body = {"command_id": command["command_id"], "response_json": json.dumps(result)}
-                # Retrying the answer never executes the device action again.
-                for attempt in range(3):
+                command_id = command["command_id"]
+                if last_answer is None or last_answer["command_id"] != command_id:
                     try:
-                        answer = client.post(f"{session_url}/answer", headers=headers, json=body)
-                        if answer.status_code in {401, 409}:
-                            return
-                        answer.raise_for_status()
-                        break
-                    except httpx.TransportError:
-                        if attempt == 2:
-                            raise
-                        time.sleep(1)
+                        if command["name"] == "newSession" and not apk.is_file():
+                            if session.device not in ready_devices():
+                                raise RuntimeError("The selected ADB device is unavailable.")
+                            prepare_apk(client, f"{session_url}/artifact", headers, apk, manifest["app_sha256"])
+                        result = session.execute(command["name"], command["params"])
+                        if len(json.dumps(result)) > 7_900_000:
+                            raise ValueError("Appium evidence exceeded the command size limit.")
+                    except (httpx.HTTPError, OSError, RuntimeError):
+                        if command["name"] == "newSession" and not session.session_id:
+                            apk.unlink(missing_ok=True)
+                        result = {"interrupted": "The runner could not reach the Android device or install its repository APK."}
+                    except ValueError as exc:
+                        result = {"status": "invalid argument", "value": {"message": str(exc)[:200]}}
+                    last_answer = {"command_id": command_id, "response_json": json.dumps(result)}
+
+                answer = _post_relay(client, f"{session_url}/answer", headers, body=last_answer)
+                if answer.status_code == 401:
+                    return
+                if answer.status_code != 409:
+                    answer.raise_for_status()
+                # A 409 after a retry can mean the server already took the
+                # answer and queued the next command. /next checks the lease.
         finally:
             session.close()

@@ -1934,6 +1934,12 @@ class AutopilotSuiteService:
                             evidence["video_status"] = video_status
                         elif video_status == "captured":
                             evidence["video_status"] = "captured"
+                local_interruption = (
+                    appium_url.interruption if isinstance(appium_url, LocalAutopilotTransport) else None
+                )
+                if local_interruption:
+                    status = "blocked"
+                    error = dependency = local_interruption
                 result = AutopilotSuiteTestResult(
                     test_id=test.test_id,
                     title=test.title,
@@ -1958,6 +1964,11 @@ class AutopilotSuiteService:
                     status,
                     max(0, round((time.perf_counter() - test_started) * 1000)),
                 )
+                if local_interruption and paused_between_cases is not None:
+                    # The interrupted action might have run. Keep its case
+                    # blocked and let the next session run only untouched cases.
+                    paused_between_cases.set()
+                    break
             results_by_test_id = {result.test_id: result for result in results}
             return [
                 results_by_test_id[test.test_id]

@@ -1,6 +1,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 import base64
+from threading import Event
 
 import pytest
 
@@ -24,6 +25,7 @@ from app.schemas.autopilot import (
     RuntimePromptObservation,
 )
 from app.services.autopilot_suite import AutopilotSuiteService
+from app.services.local_autopilot import LocalAutopilotTransport
 
 
 @pytest.mark.asyncio
@@ -2640,8 +2642,8 @@ def test_observed_external_prompt_surface_updates_choice_outcome():
     assert choice.resulting_surface_label == "Android Location settings"
 
 
-@pytest.mark.parametrize("provider", ["devicefarm", "local_runner"])
-def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("provider, disconnect", [("devicefarm", False), ("local_runner", False), ("local_runner", True)])
+def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, monkeypatch, provider, disconnect):
     from appium import webdriver
 
     class StartupPromptDriver(_Driver):
@@ -2686,9 +2688,18 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, mo
         service._reset_prompt_case_state = lambda *_args, **_kwargs: driver.show_prompt()
         service._activate_application = lambda *_args, **_kwargs: None
     execution_order = []
+    endpoint = "https://devicefarm.invalid/appium"
+    paused = Event()
+    if disconnect:
+        endpoint = object.__new__(LocalAutopilotTransport)
+        endpoint.interruption = None
+        endpoint.connection = object
 
     def execute(_driver, test, *_args, **_kwargs):
         execution_order.append(test.test_id)
+        if disconnect:
+            endpoint.interruption = "The device response could not be verified."
+            return {}
         if test.steps[0].action == "prompt_choice":
             driver.prompt_active = False
             driver.current_activity = ".MainActivity"
@@ -2738,7 +2749,7 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, mo
 
     results = service._run_sync(
         "job-startup-prompt",
-        "https://devicefarm.invalid/appium",
+        endpoint,
         "arn:uploaded-app",
         AutopilotSuiteRequest(
             target_kind="android",
@@ -2753,8 +2764,16 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, mo
         1000,
         1000,
         discovery=discovery,
+        paused_between_cases=paused,
     )
 
+    if disconnect:
+        assert execution_order == ["startup-prompt"]
+        assert paused.is_set()
+        assert [(result.test_id, result.status, result.error) for result in results] == [
+            ("startup-prompt", "blocked", endpoint.interruption),
+        ]
+        return
     expected = ["startup-prompt"]
     if provider == "local_runner":
         expected.append("QT-SETUP-ENTRY-PROMPT-1")

@@ -1,5 +1,7 @@
 import asyncio
+from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -12,6 +14,7 @@ from app.api.middleware import RateLimitMiddleware
 from app.config import Settings
 from app.schemas.autopilot import AutopilotDiscoveryRequest, DiscoveredScreen
 from app.services.autopilot_discovery import AutopilotDiscoveryService
+from app.services import local_autopilot
 from app.services.local_autopilot import LocalAndroidTarget, LocalAutopilotTransport
 
 
@@ -87,3 +90,39 @@ async def test_paired_android_raises_an_appium_error_for_a_missing_locator(monke
     with pytest.raises(NoSuchElementException, match="Native control missing"):
         MobileErrorHandler().check_response(failure)
     assert await asyncio.to_thread(connection.execute, "findElements", {}) == {"value": []}
+
+
+@pytest.mark.asyncio
+async def test_android_relay_recovers_lost_database_responses_and_reuses_the_replied_slot(monkeypatch):
+    target = LocalAndroidTarget(uuid4(), uuid4(), uuid4(), uuid4(), "qa-usb", "com.qtx.demo", "a" * 64)
+    transport = LocalAutopilotTransport(Settings(), target)
+    reservation = SimpleNamespace(
+        session_id=transport.session_id, expires_at=local_autopilot.now() + timedelta(minutes=1),
+        command_id=None, command_answer=None,
+    )
+    queued_ids = []
+
+    async def commit():
+        queued_ids.append(reservation.command_id)
+        reservation.command_answer = "answer"
+        if len(queued_ids) == 1:
+            raise OSError("The connection closed after the write.")
+
+    async def execute(_query):
+        if len(queued_ids) == 1 and db.execute.await_count == 1:
+            raise TimeoutError("Temporary read delay.")
+        return SimpleNamespace(one_or_none=lambda: reservation)
+
+    db = AsyncMock()
+    db.__aenter__.return_value = db
+    db.get.return_value = reservation
+    db.commit.side_effect = commit
+    db.execute.side_effect = execute
+    monkeypatch.setattr(local_autopilot, "AsyncSessionLocal", lambda: db)
+    monkeypatch.setattr(local_autopilot, "pack", lambda settings, value: "payload")
+    monkeypatch.setattr(local_autopilot, "unpack", lambda settings, value: {"value": value})
+
+    assert await transport._exchange("clickElement", {}) == {"value": "answer"}
+    assert await transport._exchange("getPageSource", {}) == {"value": "answer"}
+    assert len(queued_ids) == 2 and queued_ids[0] != queued_ids[1]
+    assert transport.interruption is None

@@ -1,4 +1,6 @@
 """Fast standard-library tests for the local runner's fail-closed boundaries."""
+import hashlib
+import json
 import unittest
 from pathlib import Path
 import tempfile
@@ -7,8 +9,8 @@ from unittest.mock import MagicMock, call, patch
 
 import httpx
 
-from agent import compile_mobile_steps, normalize_api_url, inspect_local_stack, _download_artifact, execute_android_job, _case_error, _validate_startup_ui
-from autopilot_android import AndroidSession
+from agent import compile_mobile_steps, normalize_api_url, inspect_local_stack, _download_artifact, execute_android_job, _case_error, _prepare_autopilot_apk, _validate_startup_ui
+from autopilot_android import AndroidSession, run_session
 
 
 class LocalRunnerProtocolTests(unittest.TestCase):
@@ -47,7 +49,6 @@ class LocalRunnerProtocolTests(unittest.TestCase):
         self.assertFalse(result["ready"])
 
     def test_artifact_download_keeps_one_api_prefix_and_checks_hash(self):
-        import hashlib
         import uuid
         runner_id, run_id = str(uuid.uuid4()), str(uuid.uuid4())
         route = f"/api/v1/local-runners/{runner_id}/jobs/{run_id}/artifact"
@@ -66,6 +67,24 @@ class LocalRunnerProtocolTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "checksum"):
                 _download_artifact(client, credentials, job, "lease", path)
 
+    def test_local_autopilot_apk_must_match_the_selected_repository_build(self):
+        content = b"selected build bytes"
+        expected = hashlib.sha256(content).hexdigest()
+        url = "https://design.example/api/v1/autopilot/artifact"
+        download = MagicMock(return_value=httpx.Response(200, content=content))
+        with httpx.Client(transport=httpx.MockTransport(download)) as client, tempfile.TemporaryDirectory() as temp:
+            local_apk = Path(temp) / "provided.apk"
+            destination = Path(temp) / "runner.apk"
+            local_apk.write_bytes(content)
+            _prepare_autopilot_apk(client, url, {}, destination, expected, local_apk=local_apk)
+            self.assertEqual(destination.read_bytes(), content)
+            download.assert_not_called()
+
+            local_apk.write_bytes(b"older build")
+            _prepare_autopilot_apk(client, url, {}, destination, expected, local_apk=local_apk)
+            self.assertEqual(destination.read_bytes(), content)
+            download.assert_called_once()
+
     def test_android_resume_reuses_only_the_repository_apk(self):
         digest = "a" * 64
         manifest = {"device_name": "usb-device", "package_name": "com.example.app", "app_sha256": digest}
@@ -83,6 +102,46 @@ class LocalRunnerProtocolTests(unittest.TestCase):
                 self.assertEqual(capabilities["appium:enforceAppInstall"], should_install)
                 self.assertEqual(capabilities["appium:forceAppLaunch"], should_install)
                 self.assertEqual(adb.call_args.args[0], ["adb", "-s", "usb-device", "shell", "sha256sum", path])
+
+    def test_lost_relay_responses_keep_the_session_and_never_repeat_a_device_action(self):
+        first = {"command_id": "first", "name": "clickElement", "params": {"id": "continue"}}
+        second = {"command_id": "second", "name": "getPageSource", "params": {}}
+        issued = iter([None, first, first, second, False])
+        acknowledged = []
+
+        def relay(request):
+            self.assertEqual(request.headers["X-QTXpert-Command-Recovery"], "1")
+            if request.url.path.endswith("/next"):
+                command = next(issued)
+                if command is None:
+                    raise httpx.ReadTimeout("The connection closed before delivery.", request=request)
+                if not command:
+                    return httpx.Response(409)
+                return httpx.Response(200, json=command)
+            body = json.loads(request.content)
+            acknowledged.append(body)
+            if len(acknowledged) == 1:
+                return httpx.Response(409)
+            if len(acknowledged) == 3:
+                raise httpx.ConnectError("Could not send the answer.", request=request)
+            return httpx.Response(204)
+
+        manifest = {
+            "session_id": "session", "device_name": "usb-device",
+            "package_name": "com.example.app", "app_sha256": "a" * 64,
+        }
+        with httpx.Client(transport=httpx.MockTransport(relay)) as client, patch(
+            "autopilot_android.AndroidSession",
+        ) as native, patch("autopilot_android.time.sleep"):
+            session = native.return_value
+            session.execute.return_value = {"value": None}
+            run_session(client, "https://design.example/autopilot", {}, manifest, "http://127.0.0.1:4723", None, None, adb="adb")
+            self.assertEqual(session.execute.call_args_list, [
+                call("clickElement", {"id": "continue"}), call("getPageSource", {}),
+            ])
+            session.close.assert_called_once()
+        self.assertEqual([answer["command_id"] for answer in acknowledged], ["first", "first", "second", "second"])
+        self.assertEqual(acknowledged[0], acknowledged[1])
 
     def test_android_runner_accepts_appium_clear_as_well_as_selenium_clear(self):
         manifest = {"device_name": "usb-device", "package_name": "com.example.app", "app_sha256": "a" * 64}

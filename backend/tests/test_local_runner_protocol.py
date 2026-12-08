@@ -1,5 +1,6 @@
 """Protocol-boundary tests for project-paired local device execution."""
 import importlib.util
+import json
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -105,6 +106,35 @@ async def test_active_autopilot_poll_refreshes_runner_liveness(monkeypatch, age,
     assert response.status_code == 204
     assert (runner.last_seen_at > last_seen) is refresh
     assert db.commit.await_count == int(refresh)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery", [None, "1"])
+async def test_only_recovery_runners_can_fetch_an_unanswered_command_again(monkeypatch, recovery):
+    runner_id, session_id, worker_id, command_id = (uuid4() for _ in range(4))
+    runner = SimpleNamespace(last_seen_at=datetime.now(timezone.utc))
+    reservation = SimpleNamespace(
+        command_id=command_id, command_payload="encrypted", command_delivered=False, command_answer=None,
+    )
+    db = SimpleNamespace(commit=AsyncMock())
+    monkeypatch.setattr(local_runners, "_claimed_autopilot_session", AsyncMock(return_value=(runner, reservation)))
+    monkeypatch.setattr(local_runners, "unpack", lambda settings, value: {"name": "clickElement", "params": {}})
+    monkeypatch.setattr(local_runners, "pack", lambda settings, value: "encrypted-answer")
+    args = (runner_id, session_id, db, worker_id)
+    first = await local_runners.next_autopilot_command(*args, x_qtxpert_command_recovery=recovery)
+    repeated = await local_runners.next_autopilot_command(*args, x_qtxpert_command_recovery=recovery)
+    assert first["command_id"] == str(command_id)
+    if recovery:
+        assert repeated == first
+    else:
+        assert repeated.status_code == 204
+
+    answer = local_runners.AutopilotCommandAnswer(command_id=command_id, response_json=json.dumps({"value": None}))
+    assert (await local_runners.answer_autopilot_command(runner_id, session_id, answer, db, worker_id)).status_code == 204
+    assert (await local_runners.answer_autopilot_command(runner_id, session_id, answer, db, worker_id)).status_code == 204
+    assert reservation.command_payload is None
+    assert (await local_runners.next_autopilot_command(*args, x_qtxpert_command_recovery=recovery)).status_code == 204
+    assert db.commit.await_count == 2
 
 
 @pytest.mark.asyncio

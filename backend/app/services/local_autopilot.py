@@ -21,8 +21,8 @@ from app.services.appium_compat import AndroidDeviceDisconnected
 from app.services.autopilot_input_store import _fernet
 
 BOOT_TIMEOUT = 400
-COMMAND_TIMEOUT = 75
-LEASE_IDLE_SECONDS = 190
+COMMAND_TIMEOUT = 150
+LEASE_IDLE_SECONDS = 250
 APK_SERIAL = re.compile(r"^[A-Za-z0-9._:-]{1,120}$")
 PACKAGE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$")
 
@@ -63,6 +63,8 @@ class LocalAutopilotTransport:
         self.target = target
         self.session_id = uuid4()
         self.loop = asyncio.get_running_loop()
+        self._command_lock = asyncio.Lock()
+        self.interruption: str | None = None
 
     @classmethod
     async def open(cls, settings: Settings, target: LocalAndroidTarget) -> LocalAutopilotTransport:
@@ -131,36 +133,74 @@ class LocalAutopilotTransport:
         except SQLAlchemyError:
             logger.warning("The local Android reservation could not close immediately and will expire.")
 
-    async def _exchange(self, command: str, params: dict) -> dict:
-        command_id = uuid4()
-        timeout = BOOT_TIMEOUT if command == "newSession" else COMMAND_TIMEOUT
+    async def _enqueue(self, command_id: UUID, payload: str, timeout: int) -> None:
         async with AsyncSessionLocal() as db:
             session = await db.get(LocalAutopilotSession, self.target.runner_id, with_for_update=True)
             if not session or session.session_id != self.session_id or session.expires_at <= now():
                 raise LocalDeviceUnavailable("The paired Android session ended. Reconnect the device and continue discovery.")
-            if session.command_id is not None:
+            if session.command_id == command_id:
+                return  # A connection can close just after the enqueue commits.
+            if session.command_id is not None and session.command_answer is None:
                 raise LocalDeviceUnavailable("The previous Android command did not complete.")
             session.command_id = command_id
             session.command_delivered = False
-            session.command_payload = pack(self.settings, {"name": command, "params": params})
+            session.command_payload = payload
+            session.command_answer = None
             session.expires_at = now() + timedelta(seconds=max(timeout + 10, LEASE_IDLE_SECONDS))
             await db.commit()
-        deadline = self.loop.time() + timeout
-        while self.loop.time() < deadline:
-            await asyncio.sleep(0.35)
-            async with AsyncSessionLocal() as db:
-                session = await db.get(LocalAutopilotSession, self.target.runner_id)
-                if not session or session.session_id != self.session_id:
-                    raise LocalDeviceUnavailable("The paired runner session was closed.")
-                if session.command_id == command_id and session.command_answer is not None:
-                    answer = unpack(self.settings, session.command_answer)
-                    session.command_id = None
-                    session.command_answer = None
-                    await db.commit()
-                    if "interrupted" in answer:
-                        raise LocalDeviceUnavailable(str(answer["interrupted"]))
-                    return answer
-        raise LocalDeviceUnavailable("The paired runner did not answer the Android command. Check the device and continue discovery.")
+
+    async def _answer(self, command_id: UUID) -> str | None:
+        async with AsyncSessionLocal() as db:
+            row = (await db.execute(
+                select(
+                    LocalAutopilotSession.session_id,
+                    LocalAutopilotSession.command_id,
+                    LocalAutopilotSession.command_answer,
+                ).where(LocalAutopilotSession.runner_id == self.target.runner_id)
+            )).one_or_none()
+            if row is None or row.session_id != self.session_id or row.command_id != command_id:
+                raise LocalDeviceUnavailable("The paired runner session was closed.")
+            # Keep the answer until the next enqueue to make reading it safe
+            # to repeat without a database write to retire it.
+            return row.command_answer
+
+    async def _exchange(self, command: str, params: dict) -> dict:
+        command_id = uuid4()
+        timeout = BOOT_TIMEOUT if command == "newSession" else COMMAND_TIMEOUT
+        try:
+            async with asyncio.timeout(timeout):
+                async with self._command_lock:
+                    if self.interruption:
+                        raise LocalDeviceUnavailable(self.interruption)
+                    payload = pack(self.settings, {"name": command, "params": params})
+                    for attempt in range(3):
+                        try:
+                            await self._enqueue(command_id, payload, timeout)
+                            break
+                        except (SQLAlchemyError, OSError, TimeoutError):
+                            if attempt == 2:
+                                raise LocalDeviceUnavailable("Database connectivity interrupted the Android command.") from None
+                            await asyncio.sleep(0.5 * (attempt + 1))
+                    while True:
+                        await asyncio.sleep(0.45)
+                        try:
+                            response = await self._answer(command_id)
+                        except (SQLAlchemyError, OSError, TimeoutError):
+                            # The action may already have run. Read its saved
+                            # answer again using the original command ID.
+                            continue
+                        if response is not None:
+                            answer = unpack(self.settings, response)
+                            if "interrupted" in answer:
+                                raise LocalDeviceUnavailable(str(answer["interrupted"]))
+                            return answer
+        except TimeoutError as exc:
+            self.interruption = "The Android command timed out before its result could be verified."
+            logger.warning("autopilot_local_relay_timeout command=%s", command)
+            raise LocalDeviceUnavailable(self.interruption) from exc
+        except LocalDeviceUnavailable as exc:
+            self.interruption = str(exc)
+            raise
 
     def connection(self):
         from appium.webdriver.appium_connection import AppiumConnection
@@ -178,7 +218,8 @@ class LocalAutopilotTransport:
                     response = future.result(timeout=timeout + 5)
                 except ThreadTimeout as exc:
                     future.cancel()
-                    raise LocalDeviceUnavailable("The Android runner command timed out.") from exc
+                    transport.interruption = "The Android runner command timed out."
+                    raise LocalDeviceUnavailable(transport.interruption) from exc
                 if response.get("status"):
                     # Appium's Python client unwraps the value returned by its
                     # HTTP executor before reading the W3C error payload. Keep

@@ -1164,6 +1164,7 @@ class AutopilotDiscoveryResult(BaseModel):
     # True only when approved sign-in submission reached a concrete,
     # non-loading app surface. Seeing a login form alone does not satisfy it.
     authenticated_surface_observed: Optional[bool] = None
+    local_session_interrupted: bool = False
     checkpoint_message: Optional[str] = None
     target_identity: Optional[str] = None
     target_activity: Optional[str] = None
