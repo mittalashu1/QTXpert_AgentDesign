@@ -165,42 +165,44 @@ class LocalAutopilotTransport:
             return row.command_answer
 
     async def _exchange(self, command: str, params: dict) -> dict:
-        command_id = uuid4()
         timeout = BOOT_TIMEOUT if command == "newSession" else COMMAND_TIMEOUT
         try:
-            async with asyncio.timeout(timeout):
-                async with self._command_lock:
-                    if self.interruption:
-                        raise LocalDeviceUnavailable(self.interruption)
-                    payload = pack(self.settings, {"name": command, "params": params})
-                    for attempt in range(3):
-                        try:
-                            await self._enqueue(command_id, payload, timeout)
-                            break
-                        except (SQLAlchemyError, OSError, TimeoutError):
-                            if attempt == 2:
-                                raise LocalDeviceUnavailable("Database connectivity interrupted the Android command.") from None
-                            await asyncio.sleep(0.5 * (attempt + 1))
-                    while True:
-                        await asyncio.sleep(0.45)
-                        try:
-                            response = await self._answer(command_id)
-                        except (SQLAlchemyError, OSError, TimeoutError):
-                            # The action may already have run. Read its saved
-                            # answer again using the original command ID.
-                            continue
-                        if response is not None:
-                            answer = unpack(self.settings, response)
-                            if "interrupted" in answer:
-                                raise LocalDeviceUnavailable(str(answer["interrupted"]))
-                            return answer
-        except TimeoutError as exc:
+            return await asyncio.wait_for(self._exchange_serially(command, params, timeout), timeout)
+        except asyncio.TimeoutError as exc:
             self.interruption = "The Android command timed out before its result could be verified."
             logger.warning("autopilot_local_relay_timeout command=%s", command)
             raise LocalDeviceUnavailable(self.interruption) from exc
         except LocalDeviceUnavailable as exc:
             self.interruption = str(exc)
             raise
+
+    async def _exchange_serially(self, command: str, params: dict, timeout: int) -> dict:
+        async with self._command_lock:
+            if self.interruption:
+                raise LocalDeviceUnavailable(self.interruption)
+            command_id = uuid4()
+            payload = pack(self.settings, {"name": command, "params": params})
+            for attempt in range(3):
+                try:
+                    await self._enqueue(command_id, payload, timeout)
+                    break
+                except (SQLAlchemyError, OSError, asyncio.TimeoutError):
+                    if attempt == 2:
+                        raise LocalDeviceUnavailable("Database connectivity interrupted the Android command.") from None
+                    await asyncio.sleep(0.5 * (attempt + 1))
+            while True:
+                await asyncio.sleep(0.45)
+                try:
+                    response = await self._answer(command_id)
+                except (SQLAlchemyError, OSError, asyncio.TimeoutError):
+                    # The action may already have run. Read its saved answer
+                    # again using the original command ID.
+                    continue
+                if response is not None:
+                    answer = unpack(self.settings, response)
+                    if "interrupted" in answer:
+                        raise LocalDeviceUnavailable(str(answer["interrupted"]))
+                    return answer
 
     def connection(self):
         from appium.webdriver.appium_connection import AppiumConnection
