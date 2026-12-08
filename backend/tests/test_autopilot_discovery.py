@@ -1230,6 +1230,8 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
                 self.driver.state = "profile"
 
         def send_keys(self, value):
+            if self.driver.state == "password_follow_up" and self.locator == "com.qtx.demo:id/password":
+                self.driver.follow_up_reads_before_entry = self.driver.password_follow_up_reads
             self.driver.values[self.locator] = str(value)
 
         def get_attribute(self, name):
@@ -1255,6 +1257,8 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
             self.expired = False
             self.password_submissions = []
             self.password_gestures = 0
+            self.password_follow_up_reads = 0
+            self.follow_up_reads_before_entry = None
 
         @property
         def current_package(self):
@@ -1270,6 +1274,8 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
 
         @property
         def page_source(self):
+            if self.state == "password_follow_up":
+                self.password_follow_up_reads += 1
             if self.state == "post_login_loading":
                 if self.post_login_frames <= 0:
                     self.state = "home" if self.expired else "promotion"
@@ -1496,6 +1502,8 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
 
         assert ("password_follow_up" in driver.password_submissions) is expect_authenticated
         assert driver.password_gestures == int(expect_authenticated)
+        if expect_authenticated:
+            assert driver.follow_up_reads_before_entry < 18
         recorded_discovery = SimpleNamespace(screens=result["screens"], transitions=result["transitions"])
         replay_with_touch = [
             screen for screen in recorded_discovery.screens

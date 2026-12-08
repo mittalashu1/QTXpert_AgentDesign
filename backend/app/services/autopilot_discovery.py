@@ -179,12 +179,14 @@ class AutopilotDiscoveryService:
         return re.sub(r"\s+", " ", (value or "").strip()).lower()
 
     @classmethod
-    def _runtime_prompt_kind(cls, driver: Any, page_source: str, target_kind: str = "android") -> Optional[str]:
+    def _runtime_prompt_kind(
+        cls, driver: Any, page_source: str, target_kind: str = "android", *, observed_activity: Optional[str] = None,
+    ) -> Optional[str]:
         """Recognize native prompts and explicit yes/no checkpoints on mobile."""
         platform = str(target_kind or "").casefold()
         if platform not in {"android", "ios"}:
             return None
-        kind = known_native_prompt_kind(driver, page_source, target_kind)
+        kind = known_native_prompt_kind(driver, page_source, target_kind, observed_activity=observed_activity)
         if kind:
             return kind
         try:
@@ -343,13 +345,14 @@ class AutopilotDiscoveryService:
         target_kind: str = "android",
         *,
         persist_evidence: bool = True,
+        observed_activity: Optional[str] = None,
     ) -> Optional[RuntimePromptObservation]:
         """Capture a native or explicit mobile yes/no prompt as a branch artifact.
 
         Prompt controls bypass parse_controls so system UI is never mistaken
         for product navigation. Keep only observed option labels and locators.
         """
-        kind = cls._runtime_prompt_kind(driver, page_source, target_kind)
+        kind = cls._runtime_prompt_kind(driver, page_source, target_kind, observed_activity=observed_activity)
         if not kind:
             return None
         try:
@@ -2416,6 +2419,7 @@ class AutopilotDiscoveryService:
                 trigger_control.control_id if trigger_control else trigger_control_id
             )
             page_source = read_discovery_source()
+            observed_activity = safe_current_activity(driver) if not is_ios else None
             for _prompt_index in range(8):
                 prompt = self._runtime_prompt_observation(
                     driver,
@@ -2423,9 +2427,12 @@ class AutopilotDiscoveryService:
                     evidence_dir,
                     request.target_kind,
                     persist_evidence=persist_evidence,
+                    observed_activity=observed_activity,
                 )
                 if prompt is None:
                     break
+                # A prompt choice may change the activity before the next read.
+                observed_activity = None
                 if first_prompt_in_capture and (prompt_source_screen_id or prompt_trigger_control_id):
                     prompt = prompt.model_copy(update={
                         "source_screen_id": prompt_source_screen_id,
@@ -2611,6 +2618,7 @@ class AutopilotDiscoveryService:
                     expected_activity=activity_hint,
                     page_source=page_source,
                     control_labels=[control.semantic_label for control in controls],
+                    observed_activity=observed_activity,
                 )
                 if (
                     not target_ok and not is_ios and package_hint
@@ -3015,6 +3023,7 @@ class AutopilotDiscoveryService:
             stack: list[DiscoveredScreen] = []
             unresolved_authentication: dict[str, str] = {}
             used_otp_fields: set[str] = set()
+            auth_budget_reason = "Reached the discovery time budget while observing sign-in."
 
             def process_authentication(
                 screen: DiscoveredScreen,
@@ -3036,6 +3045,8 @@ class AutopilotDiscoveryService:
                                 screen.observed_issues.append(reason)
                             return screen, True, reason
                         return screen, False, None
+                    if time.monotonic() >= crawl_deadline:
+                        return screen, True, auth_budget_reason
                     otp_keys = {
                         self.runtime_input_key(screen.screen_id, item.control_id, item.input_kind or "credential")
                         for item in credential_controls if self._credential_hint(item) == "otp"
@@ -3138,8 +3149,10 @@ class AutopilotDiscoveryService:
                                 f"Authentication values are ready, but max_actions={request.max_actions} was reached",
                             )
                         submit_element = self._find_discovered_element(driver, submit, AppiumBy)
-                        used_otp_fields.update(otp_keys)
                         pre_submit_source = safe_page_source(driver)
+                        if time.monotonic() >= crawl_deadline:
+                            return screen, True, auth_budget_reason
+                        used_otp_fields.update(otp_keys)
                         pre_submit_feedback = self._auth_feedback_code(pre_submit_source)
                         gesture_attempted = self._submit_observed_auth(
                             driver, submit, submit_element, request.target_kind, password_follow_up=password_step_followed,
@@ -3161,6 +3174,8 @@ class AutopilotDiscoveryService:
                             nonlocal same_stage_screen_changed, transition_prompt_path
                             candidate, duplicate_candidate = screen, True
                             for observation in range(18 if password_stage else 8):
+                                if time.monotonic() >= crawl_deadline:
+                                    break
                                 time.sleep(1.0 if observation else 1.5)
                                 candidate, duplicate_candidate = capture(
                                     persist_evidence=False,
@@ -3181,16 +3196,21 @@ class AutopilotDiscoveryService:
                                     }
                                     if next_hints != prior_hints:
                                         break
-                                    # The form can redraw while the request is pending.
-                                    # Wait for an outcome without submitting again.
+                                    # A redraw alone does not identify the next step.
                                     same_stage_screen_changed = True
+                                    if (
+                                        not password_step_followed and prior_hints == {"password"}
+                                        and self._is_distinct_password_step(screen, candidate)
+                                    ):
+                                        break
                             return candidate, duplicate_candidate
 
                         next_screen, duplicate = observe_sign_in_response()
                         # A validation message is often static text and does
                         # not change the actionable-control fingerprint. Never
                         # turn an explicit rejection into a second login tap.
-                        post_native_source = safe_page_source(driver)
+                        out_of_time = time.monotonic() >= crawl_deadline
+                        post_native_source = safe_page_source(driver) if not out_of_time else ""
                         feedback_code = (
                             last_capture_auth_feedback if observed_auth_feedback(last_capture_auth_feedback)
                             else self._auth_feedback_code(post_native_source)
@@ -3209,6 +3229,7 @@ class AutopilotDiscoveryService:
                         if (
                             same_form and not same_stage_screen_changed
                             and not gesture_attempted
+                            and not out_of_time
                             and not otp_keys and (username_stage or password_stage)
                             and not feedback_code
                             and not self._runtime_prompt_kind(driver, post_native_source, request.target_kind)
@@ -3243,6 +3264,8 @@ class AutopilotDiscoveryService:
                         # ImageView/HorizontalScrollView skeleton first.
                         if self._looks_like_loading_screen(next_screen):
                             for _settle_retry in range(retry_limit):
+                                if time.monotonic() >= crawl_deadline:
+                                    break
                                 time.sleep(retry_wait)
                                 candidate, candidate_duplicate = capture(
                                     persist_evidence=False,
@@ -3258,13 +3281,16 @@ class AutopilotDiscoveryService:
                                     transient_loading_screen_ids.add(candidate.screen_id)
                                     continue
                                 break
-                            post_native_source = safe_page_source(driver)
-                            feedback_code = self._auth_feedback_code(post_native_source)
+                            out_of_time = time.monotonic() >= crawl_deadline
+                            if not out_of_time:
+                                post_native_source = safe_page_source(driver)
+                            feedback_code = self._auth_feedback_code(post_native_source) if not out_of_time else None
                             if feedback_code and observed_auth_feedback(feedback_code):
                                 warnings.append(
                                     f"Sign-in feedback category: {feedback_code}. No credential values were recorded."
                                 )
                                 return screen, True, self._auth_feedback_reason(feedback_code)
+                        out_of_time = time.monotonic() >= crawl_deadline
                         if self._looks_like_loading_screen(next_screen):
                             # Exclude placeholders from the product map and
                             # generated functional cases while retaining the
@@ -3288,6 +3314,7 @@ class AutopilotDiscoveryService:
                             return (
                                 screen,
                                 True,
+                                auth_budget_reason if out_of_time else
                                 "Sign-in did not reach a usable post-login screen after bounded settling; "
                                 "the authenticated journey remains incomplete.",
                             )
@@ -3353,9 +3380,12 @@ class AutopilotDiscoveryService:
                             verified_otp_fields.update(otp_keys)
                             authenticated_surface_observed = True
                             successful_authentications += 1
+                            logging.getLogger(__name__).info("autopilot_auth_result outcome=authenticated")
                         if evidence_interruption:
                             return next_screen, True, f"Sign-in reached the app, then its foreground was interrupted: {evidence_interruption}"
                         if same_form:
+                            if out_of_time:
+                                return screen, True, auth_budget_reason
                             final_source = safe_page_source(driver)
                             feedback_code = self._auth_feedback_code(final_source)
                             if feedback_code and observed_auth_feedback(feedback_code):
@@ -3406,6 +3436,8 @@ class AutopilotDiscoveryService:
                 reason_text = str(reason or "").casefold()
                 otp_checkpoint = reason_text.startswith("otp checkpoint")
                 if not blocked or not reason:
+                    return screen, blocked, reason, False
+                if reason == auth_budget_reason:
                     return screen, blocked, reason, False
                 unresolved_authentication[screen.screen_id] = reason
                 for control in self._credential_controls(screen):
