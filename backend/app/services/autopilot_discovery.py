@@ -1736,6 +1736,27 @@ class AutopilotDiscoveryService:
         return None
 
     @staticmethod
+    def _submit_observed_auth(driver: Any, control: DiscoveredControl, element: Any, target_kind: str) -> bool:
+        """Use a direct touch for an enabled Android button with no native click action."""
+        element_id = getattr(element, "id", None)
+        if target_kind == "android" and control.class_name == "android.widget.Button" and not control.clickable and element_id:
+            try:
+                driver.execute_script("mobile: clickGesture", {"elementId": element_id})
+            except AndroidDeviceDisconnected:
+                raise
+            except Exception as exc:
+                if not any(marker in str(exc).casefold() for marker in (
+                    "unknown mobile command", "unknown command", "unknown method", "unsupported command", "not implemented",
+                )):
+                    raise
+                # A definite unsupported command has not sent a touch.
+            else:
+                logging.getLogger(__name__).info("autopilot_auth_activation method=android_gesture")
+                return True
+        element.click()
+        return False
+
+    @staticmethod
     def _find_discovered_element(driver: Any, control: DiscoveredControl, appium_by: Any) -> Any:
         """Resolve one observed control without confusing duplicate labels.
 
@@ -3118,7 +3139,7 @@ class AutopilotDiscoveryService:
                         used_otp_fields.update(otp_keys)
                         pre_submit_source = safe_page_source(driver)
                         pre_submit_feedback = self._auth_feedback_code(pre_submit_source)
-                        submit_element.click()
+                        gesture_attempted = self._submit_observed_auth(driver, submit, submit_element, request.target_kind)
                         actions_attempted += 1
                         transition_prompt_path: list[RuntimePromptBranchRef] = []
                         transient_loading_screen_ids: set[str] = set()
@@ -3180,10 +3201,10 @@ class AutopilotDiscoveryService:
                         # the bounded wait. Unrelated hierarchy changes such as
                         # rotating promotional copy do not identify a new form.
                         username_stage = "username" in prior_hints
-                        gesture_attempted = False
                         current_submit = self._auth_submit_control(next_screen.controls) if same_form else None
                         if (
                             same_form and not same_stage_screen_changed
+                            and not gesture_attempted
                             and not otp_keys and (username_stage or password_stage)
                             and not feedback_code
                             and not self._runtime_prompt_kind(driver, post_native_source, request.target_kind)

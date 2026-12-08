@@ -3345,13 +3345,19 @@ class AutopilotSuiteService:
                     raise ProviderLifecycleUnavailable("The mobile provider cannot replay the observed scroll.")
             else:
                 route_label = route_control.semantic_label
-                element = self._route_control_element(driver, route_control, locator_map)
+                element = (
+                    AutopilotDiscoveryService._find_discovered_element(driver, route_control, AppiumBy)
+                    if authentication_replayed else self._route_control_element(driver, route_control, locator_map)
+                )
                 if element is None:
                     raise ProviderLifecycleUnavailable(
                         f"The observed navigation control {route_label} is no longer available. "
                         "The case was not attempted."
                     )
-                element.click()
+                if authentication_replayed:
+                    AutopilotDiscoveryService._submit_observed_auth(driver, route_control, element, target_kind)
+                else:
+                    element.click()
             target_screen = next(
                 screen for screen in discovery.screens if screen.screen_id == transition.to_screen_id
             )
@@ -3961,7 +3967,18 @@ class AutopilotSuiteService:
                         if not element.is_enabled():
                             raise AssertionError(f"Resolved control is disabled: {step.target}")
                         try:
-                            element.click()
+                            auth_submit = None
+                            if discovery and self._auth_submit_label(step.target):
+                                origin = next(
+                                    (screen for screen in discovery.screens if screen.screen_id == step.screen_id),
+                                    None,
+                                )
+                                if origin and AutopilotDiscoveryService._credential_controls(origin):
+                                    auth_submit = AutopilotDiscoveryService._auth_submit_control(origin.controls)
+                            if auth_submit and auth_submit.semantic_label == step.target:
+                                AutopilotDiscoveryService._submit_observed_auth(driver, auth_submit, element, target_kind)
+                            else:
+                                element.click()
                         except Exception:
                             # A control can resolve from a snapshot and still
                             # disappear before Appium dispatches the click.
