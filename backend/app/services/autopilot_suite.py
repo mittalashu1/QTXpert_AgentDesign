@@ -2298,6 +2298,34 @@ class AutopilotSuiteService:
         }
 
     @classmethod
+    def _is_observed_password_follow_up(
+        cls, discovery: AutopilotDiscoveryResult, screen: DiscoveredScreen,
+    ) -> bool:
+        incoming_submissions = [
+            edge
+            for edge in discovery.transitions
+            if edge.to_screen_id == screen.screen_id and edge.action == "tap"
+            and edge.from_screen_id != screen.screen_id and cls._auth_submit_label(edge.control_label)
+        ]
+        if not incoming_submissions:
+            return False
+        screens = {item.screen_id: item for item in discovery.screens}
+        for edge in incoming_submissions:
+            previous = screens.get(edge.from_screen_id)
+            if previous is None:
+                continue
+            submit = AutopilotDiscoveryService._auth_submit_control(previous.controls, include_disabled=True)
+            if submit is None or submit.control_id != edge.control_id:
+                continue
+            credential_kinds = {
+                AutopilotDiscoveryService._credential_hint(control)
+                for control in AutopilotDiscoveryService._credential_controls(previous)
+            }
+            if credential_kinds == {"password"} and AutopilotDiscoveryService._is_distinct_password_step(previous, screen):
+                return True
+        return False
+
+    @classmethod
     def _would_repeat_failed_auth_submission(
         cls,
         test: QTXTestIR,
@@ -3345,17 +3373,20 @@ class AutopilotSuiteService:
                     raise ProviderLifecycleUnavailable("The mobile provider cannot replay the observed scroll.")
             else:
                 route_label = route_control.semantic_label
+                password_follow_up = authentication_replayed and self._is_observed_password_follow_up(discovery, source_screen)
                 element = (
                     AutopilotDiscoveryService._find_discovered_element(driver, route_control, AppiumBy)
-                    if authentication_replayed else self._route_control_element(driver, route_control, locator_map)
+                    if password_follow_up else self._route_control_element(driver, route_control, locator_map)
                 )
                 if element is None:
                     raise ProviderLifecycleUnavailable(
                         f"The observed navigation control {route_label} is no longer available. "
                         "The case was not attempted."
                     )
-                if authentication_replayed:
-                    AutopilotDiscoveryService._submit_observed_auth(driver, route_control, element, target_kind)
+                if password_follow_up:
+                    AutopilotDiscoveryService._submit_observed_auth(
+                        driver, route_control, element, target_kind, password_follow_up=True,
+                    )
                 else:
                     element.click()
             target_screen = next(
@@ -3967,6 +3998,7 @@ class AutopilotSuiteService:
                         if not element.is_enabled():
                             raise AssertionError(f"Resolved control is disabled: {step.target}")
                         try:
+                            origin = None
                             auth_submit = None
                             if discovery and self._auth_submit_label(step.target):
                                 origin = next(
@@ -3975,8 +4007,11 @@ class AutopilotSuiteService:
                                 )
                                 if origin and AutopilotDiscoveryService._credential_controls(origin):
                                     auth_submit = AutopilotDiscoveryService._auth_submit_control(origin.controls)
-                            if auth_submit and auth_submit.semantic_label == step.target:
-                                AutopilotDiscoveryService._submit_observed_auth(driver, auth_submit, element, target_kind)
+                            if origin and auth_submit and auth_submit.semantic_label == step.target:
+                                AutopilotDiscoveryService._submit_observed_auth(
+                                    driver, auth_submit, element, target_kind,
+                                    password_follow_up=self._is_observed_password_follow_up(discovery, origin),
+                                )
                             else:
                                 element.click()
                         except Exception:

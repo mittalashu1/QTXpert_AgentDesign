@@ -1492,8 +1492,16 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
     observed_labels = set().union(*screen_controls)
     assert {"Login", "Explore as a Guest", "Guest home"}.issubset(observed_labels)
     if password_follow_up:
+        from app.services.autopilot_suite import AutopilotSuiteService
+
         assert ("password_follow_up" in driver.password_submissions) is expect_authenticated
         assert driver.password_gestures == int(expect_authenticated)
+        recorded_discovery = SimpleNamespace(screens=result["screens"], transitions=result["transitions"])
+        replay_with_touch = [
+            screen for screen in recorded_discovery.screens
+            if AutopilotSuiteService._is_observed_password_follow_up(recorded_discovery, screen)
+        ]
+        assert len(replay_with_touch) == int(expect_authenticated)
     if resume_after_service_error:
         assert driver.service_restarts == 1
         assert any("after its service error and resumed discovery" in warning for warning in result["warnings"])

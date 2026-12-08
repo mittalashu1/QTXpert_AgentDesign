@@ -1622,12 +1622,9 @@ class AutopilotDiscoveryService:
         )
         candidates: list[DiscoveredControl] = []
         for control in controls:
-            # Flutter can expose an enabled semantic Button with clickable=false
-            # even though the normal WebDriver click activates it. The native
-            # button role is sufficient to attempt that normal click, but only
-            # after the observed form/label below identifies authentication.
-            # Disabled controls remain discovery-only; no coordinate/force click
-            # or general navigation policy is relaxed here.
+            # Flutter can expose an enabled semantic button with clickable=false.
+            # Accept the button role only when the surrounding observed form and
+            # label identify authentication.
             semantic_button = control.class_name in {"android.widget.Button", "XCUIElementTypeButton"}
             if (
                 (not control.enabled and not include_disabled)
@@ -1736,10 +1733,15 @@ class AutopilotDiscoveryService:
         return None
 
     @staticmethod
-    def _submit_observed_auth(driver: Any, control: DiscoveredControl, element: Any, target_kind: str) -> bool:
-        """Use a direct touch for an enabled Android button with no native click action."""
+    def _submit_observed_auth(
+        driver: Any, control: DiscoveredControl, element: Any, target_kind: str, *, password_follow_up: bool = False,
+    ) -> bool:
+        """Use a direct touch on the enabled Android password re-entry button."""
         element_id = getattr(element, "id", None)
-        if target_kind == "android" and control.class_name == "android.widget.Button" and not control.clickable and element_id:
+        if (
+            password_follow_up and target_kind == "android"
+            and control.class_name == "android.widget.Button" and control.enabled and not control.clickable and element_id
+        ):
             try:
                 driver.execute_script("mobile: clickGesture", {"elementId": element_id})
             except AndroidDeviceDisconnected:
@@ -3139,7 +3141,9 @@ class AutopilotDiscoveryService:
                         used_otp_fields.update(otp_keys)
                         pre_submit_source = safe_page_source(driver)
                         pre_submit_feedback = self._auth_feedback_code(pre_submit_source)
-                        gesture_attempted = self._submit_observed_auth(driver, submit, submit_element, request.target_kind)
+                        gesture_attempted = self._submit_observed_auth(
+                            driver, submit, submit_element, request.target_kind, password_follow_up=password_step_followed,
+                        )
                         actions_attempted += 1
                         transition_prompt_path: list[RuntimePromptBranchRef] = []
                         transient_loading_screen_ids: set[str] = set()
