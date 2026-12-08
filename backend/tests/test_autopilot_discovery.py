@@ -1538,7 +1538,11 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
         assert "Accounts" not in observed_labels
         assert result["authenticated_surface_observed"] is False
         assert result["authentication_blocked"] is False
-        assert result["stop_reason"].lower().startswith("sign-in did not reach a usable post-login screen")
+        expected_stop_reason = (
+            "the app changed its sign-in display but still requests the same credentials"
+            if password_follow_up else "sign-in did not reach a usable post-login screen"
+        )
+        assert result["stop_reason"].lower().startswith(expected_stop_reason)
         assert any("continued other safe journeys" in warning for warning in result["warnings"])
         assert not any(
             AutopilotDiscoveryService._looks_like_loading_screen(screen)
