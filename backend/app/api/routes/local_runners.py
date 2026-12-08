@@ -575,7 +575,8 @@ async def claim_autopilot_session(
 async def _claimed_autopilot_session(
     db: AsyncSession, runner_id: UUID, session_id: UUID, authorization: str | None, worker_id: UUID,
 ) -> tuple[LocalDeviceRunner, LocalAutopilotSession]:
-    runner, _ = await _authenticate_runner(db, runner_id, authorization)
+    # Match claim and session creation, which lock the runner before its reservation.
+    runner, _ = await _authenticate_runner(db, runner_id, authorization, lock=True)
     reservation = await db.get(LocalAutopilotSession, runner.id, with_for_update=True)
     if (
         reservation is None or reservation.session_id != session_id
@@ -592,13 +593,20 @@ async def next_autopilot_command(
     db: Annotated[AsyncSession, Depends(get_db_session)],
     x_qtxpert_worker: Annotated[UUID, Header()],
     authorization: Annotated[str | None, Header()] = None,
+    x_qtxpert_command_recovery: Annotated[str | None, Header()] = None,
 ):
     runner, reservation = await _claimed_autopilot_session(db, runner_id, session_id, authorization, x_qtxpert_worker)
     now = datetime.now(timezone.utc)
     heartbeat_due = runner.last_seen_at is None or runner.last_seen_at <= now - timedelta(seconds=20)
     if heartbeat_due:
         runner.last_seen_at = now
-    if reservation.command_id is None or reservation.command_delivered or not reservation.command_payload:
+    recoverable = x_qtxpert_command_recovery == "1"
+    if (
+        reservation.command_id is None
+        or reservation.command_answer is not None
+        or not reservation.command_payload
+        or (reservation.command_delivered and not recoverable)
+    ):
         if heartbeat_due:
             await db.commit()
         return Response(status_code=204)
@@ -606,10 +614,15 @@ async def next_autopilot_command(
         "command_id": str(reservation.command_id),
         **unpack(get_settings(), reservation.command_payload),
     }
-    # Never replay an ambiguous device command after losing the response.
-    reservation.command_delivered = True
-    reservation.command_payload = None
-    await db.commit()
+    if not reservation.command_delivered:
+        reservation.command_delivered = True
+        # Only runners with a per-session command journal can receive this
+        # same command ID again without repeating its device action.
+        if not recoverable:
+            reservation.command_payload = None
+        await db.commit()
+    elif heartbeat_due:
+        await db.commit()
     return body
 
 
@@ -633,6 +646,7 @@ async def answer_autopilot_command(
         if not isinstance(response, dict):
             raise HTTPException(status_code=400, detail="Expected an Android command response object.")
         reservation.command_answer = pack(get_settings(), response)
+        reservation.command_payload = None
         runner.last_seen_at = datetime.now(timezone.utc)
         await db.commit()
     return Response(status_code=204)

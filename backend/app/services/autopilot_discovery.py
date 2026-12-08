@@ -1945,6 +1945,7 @@ class AutopilotDiscoveryService:
         device_farm_session = None
         checkpoint_message: Optional[str] = None
         transport = None
+        local_session_interrupted = False
         try:
             if request.provider == "local_runner":
                 if local_target is None:
@@ -2019,6 +2020,7 @@ class AutopilotDiscoveryService:
                     "No functional journeys were inferred."
                 )
             provider_interruption = payload.get("provider_interruption")
+            local_session_interrupted = request.provider == "local_runner" and bool(provider_interruption)
             navigation_interrupted = str(payload.get("stop_reason") or "").startswith(("Stopped ", "Discovery stopped "))
             status = (
                 "blocked"
@@ -2038,6 +2040,7 @@ class AutopilotDiscoveryService:
             }
             status = "blocked" if isinstance(exc, LocalDeviceUnavailable) or self.prototype._looks_like_connector_problem(exc) else "failed"
             error = payload["target_identity_reason"]
+            local_session_interrupted = request.provider == "local_runner" and isinstance(exc, LocalDeviceUnavailable)
         finally:
             if transport is not None:
                 await transport.close()
@@ -2104,6 +2107,7 @@ class AutopilotDiscoveryService:
             target_ready=payload.get("target_ready"),
             interactive_surface_ready=payload.get("interactive_surface_ready"),
             authenticated_surface_observed=payload.get("authenticated_surface_observed"),
+            local_session_interrupted=local_session_interrupted,
             checkpoint_message=checkpoint_message,
             target_identity=payload.get("target_identity"),
             target_activity=payload.get("target_activity"),

@@ -23,6 +23,8 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterable
+from functools import partial
 from typing import Any
 from urllib.parse import urlparse, urljoin
 from uuid import uuid4
@@ -33,6 +35,7 @@ DEFAULT_APPIUM_URL = "http://127.0.0.1:4723"
 ANDROID_SERIAL_ENV = "QTXPERT_ANDROID_SERIAL"
 LEASE_HEARTBEAT_SECONDS = 25
 MAX_APK_BYTES = 1024 * 1024 * 1024
+APK_CHUNK_BYTES = 1024 * 1024
 MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
 
@@ -243,10 +246,14 @@ def _write_verified_artifact(response: httpx.Response, destination: Path, expect
     length = int(response.headers.get("content-length", "0") or 0)
     if length > MAX_APK_BYTES:
         raise RuntimeError("The application package exceeds the local runner size limit")
+    _write_verified_apk(response.iter_bytes(APK_CHUNK_BYTES), destination, expected)
+
+
+def _write_verified_apk(chunks: Iterable[bytes], destination: Path, expected: str) -> None:
     digest = hashlib.sha256()
     size = 0
     with destination.open("wb") as handle:
-        for chunk in response.iter_bytes(1024 * 1024):
+        for chunk in chunks:
             size += len(chunk)
             if size > MAX_APK_BYTES:
                 raise RuntimeError("The application package exceeded the local runner size limit while downloading")
@@ -254,7 +261,30 @@ def _write_verified_artifact(response: httpx.Response, destination: Path, expect
             handle.write(chunk)
     expected = expected.lower()
     if expected and not hmac.compare_digest(digest.hexdigest(), expected):
-        raise RuntimeError("The downloaded application checksum does not match the project repository")
+        raise RuntimeError("The application checksum does not match the project repository")
+
+
+def _prepare_autopilot_apk(
+    client: httpx.Client,
+    url: str,
+    headers: dict[str, str],
+    destination: Path,
+    expected: str,
+    *,
+    local_apk: Path | None,
+) -> None:
+    if local_apk is not None and re.fullmatch(r"[0-9a-fA-F]{64}", expected):
+        try:
+            with local_apk.open("rb") as source:
+                _write_verified_apk(iter(lambda: source.read(APK_CHUNK_BYTES), b""), destination, expected)
+        except (OSError, RuntimeError):
+            destination.unlink(missing_ok=True)
+            LOG.warning("The configured local APK could not be verified. Downloading the selected Repository build.")
+        else:
+            LOG.info("Using a local APK verified against the selected Repository build.")
+            return
+    with client.stream("GET", url, headers=headers, timeout=120) as artifact:
+        _write_verified_artifact(artifact, destination, expected)
 
 
 def _locator(strategy: str | None):
@@ -583,7 +613,7 @@ def _execute_claimed_job(client: httpx.Client, credentials: dict[str, str], job:
         heartbeat.join(timeout=2)
 
 
-def run_agent(*, once: bool = False, poll_seconds: int = 5) -> int:
+def run_agent(*, once: bool = False, poll_seconds: int = 5, autopilot_apk: Path | None = None) -> int:
     import httpx
 
     credentials = load_credentials()
@@ -595,6 +625,7 @@ def run_agent(*, once: bool = False, poll_seconds: int = 5) -> int:
     claim_url = f"{credentials['api_url']}/local-runners/{credentials['runner_id']}/jobs/claim"
     heartbeat_url = f"{credentials['api_url']}/local-runners/{credentials['runner_id']}/heartbeat"
     autopilot_url = f"{credentials['api_url']}/local-runners/{credentials['runner_id']}/autopilot"
+    prepare_apk = partial(_prepare_autopilot_apk, local_apk=autopilot_apk)
     worker_id = str(uuid4())
     headers = {**_headers(credentials), "X-QTXpert-Worker": worker_id}
     refresh_devices_at = time.monotonic() + 15
@@ -617,11 +648,17 @@ def run_agent(*, once: bool = False, poll_seconds: int = 5) -> int:
                         else:
                             from autopilot_android import run_session
 
-                        run_session(
-                            client, autopilot_url, headers, discovery.json(), appium_url,
-                            lambda: inspect_local_stack(appium_url)["devices"], _write_verified_artifact,
-                            adb=_adb_executable(),
-                        )
+                        try:
+                            run_session(
+                                client, autopilot_url, headers, discovery.json(), appium_url,
+                                lambda: inspect_local_stack(appium_url)["devices"], prepare_apk,
+                                adb=_adb_executable(),
+                            )
+                        finally:
+                            # A lost session also loses its command journal.
+                            # A new claimant must never re-enter that lease.
+                            worker_id = str(uuid4())
+                            headers["X-QTXpert-Worker"] = worker_id
                         if once:
                             return 0
                         refresh_devices_at = 0
@@ -669,6 +706,11 @@ def main() -> int:
     run_parser = subparsers.add_parser("run", help="Poll QTXpert and execute queued Android runs")
     run_parser.add_argument("--once", action="store_true", help="Claim at most one run and exit")
     run_parser.add_argument("--poll-seconds", type=int, default=5, choices=range(2, 31))
+    run_parser.add_argument(
+        "--autopilot-apk",
+        type=Path,
+        help="Use this local APK when its SHA-256 matches the selected Autopilot Repository build",
+    )
     args = parser.parse_args()
     if args.device_serial:
         os.environ[ANDROID_SERIAL_ENV] = args.device_serial
@@ -685,7 +727,7 @@ def main() -> int:
             saved = pair(args.api_url, args.token, args.name, args.appium_url)
             LOG.info("Pairing complete. Runner token is DPAPI-protected for this Windows user at %s", saved)
             return 0
-        return run_agent(once=args.once, poll_seconds=args.poll_seconds)
+        return run_agent(once=args.once, poll_seconds=args.poll_seconds, autopilot_apk=args.autopilot_apk)
     except Exception as exc:
         LOG.error("%s", str(exc))
         return 2
