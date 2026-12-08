@@ -2301,6 +2301,8 @@ class AutopilotSuiteService:
     def _is_observed_password_follow_up(
         cls, discovery: AutopilotDiscoveryResult, screen: DiscoveredScreen,
     ) -> bool:
+        from app.services.autopilot_discovery import AutopilotDiscoveryService
+
         incoming_submissions = [
             edge
             for edge in discovery.transitions
