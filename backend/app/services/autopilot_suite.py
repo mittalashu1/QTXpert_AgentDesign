@@ -1397,11 +1397,10 @@ class AutopilotSuiteService:
                     "appium:appWaitDuration": adb_exec_timeout_ms,
                 }
             )
-        if reset_for_prompts and not is_device_farm:
-            # Local Appium can re-arm a prompt in-session with a full
-            # uninstall/install. BrowserStack cannot revoke Android permission
-            # grants, so each prompt choice gets a fresh Appium session.
-            # Device Farm has its own remote-access reinstall path below.
+        if reset_for_prompts and not is_device_farm and not is_local_android:
+            # Paired Android resets the app's prompt state in-session. A full
+            # reset would also uninstall the APK when the driver closes.
+            # Hosted providers use their own fresh-session or reinstall paths.
             capabilities["appium:fullReset"] = True
         if request.platform_version and not is_device_farm:
             capabilities["appium:platformVersion"] = request.platform_version
