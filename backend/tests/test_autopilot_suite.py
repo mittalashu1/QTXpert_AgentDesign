@@ -2642,8 +2642,14 @@ def test_observed_external_prompt_surface_updates_choice_outcome():
     assert choice.resulting_surface_label == "Android Location settings"
 
 
-@pytest.mark.parametrize("provider, disconnect", [("devicefarm", False), ("local_runner", False), ("local_runner", True)])
-def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, monkeypatch, provider, disconnect):
+@pytest.mark.parametrize(
+    "provider, disconnect, delayed_prompt",
+    [("devicefarm", False, False), ("local_runner", False, False),
+     ("local_runner", True, False), ("local_runner", False, True)],
+)
+def test_suite_routes_matching_startup_prompt_case_before_app_cases(
+    tmp_path, monkeypatch, provider, disconnect, delayed_prompt,
+):
     from appium import webdriver
 
     class StartupPromptDriver(_Driver):
@@ -2681,11 +2687,14 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, mo
             return tmp_path
 
     service = AutopilotSuiteService(Settings(), prototype=Prototype())
-    service._activate_verified_target = lambda _driver, package, **_kwargs: (
-        True,
-        "ready",
-        {"package": package},
-    )
+
+    def activate(_driver, package, *, preserve_known_system_prompt, **_kwargs):
+        if delayed_prompt:
+            assert preserve_known_system_prompt
+            driver.show_prompt()
+        return True, "ready", {"package": package}
+
+    service._activate_verified_target = activate
     def reset(_driver, _package, _activity, *, preserve_known_system_prompt, **_kwargs):
         if provider == "local_runner":
             assert preserve_known_system_prompt
@@ -2754,6 +2763,10 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, mo
             ],
             entry_prompt_path=[RuntimePromptBranchRef(prompt_id=prompt_id, choice_key="allow")],
         )
+    if delayed_prompt:
+        driver.prompt_active = False
+        driver.current_activity = ".MainActivity"
+        driver.page_source = '<hierarchy><node package="com.qtx.demo" text="Welcome" /></hierarchy>'
 
     results = service._run_sync(
         "job-startup-prompt",
@@ -2792,6 +2805,37 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, mo
     assert execution_order == expected
     assert [result.test_id for result in results] == [test.test_id for test in scheduled_tests]
     assert all(result.status == "passed" for result in results)
+
+
+def test_paired_suite_reuses_verified_app_state_without_native_prompt_cases(tmp_path, monkeypatch):
+    from appium import webdriver
+
+    driver = _Driver()
+
+    def create_driver(*_args, options, **_kwargs):
+        assert options.to_capabilities()["appium:noReset"] is True
+        return driver
+
+    monkeypatch.setattr(webdriver, "Remote", create_driver)
+    monkeypatch.setattr("app.services.autopilot_suite.time.sleep", lambda _seconds: None)
+    service = AutopilotSuiteService(Settings(), prototype=SimpleNamespace(_job_dir=lambda _job_id: tmp_path))
+    service._execute_test = lambda *_args, **_kwargs: {}
+    request = AutopilotSuiteRequest(
+        target_kind="android", provider="local_runner", device_name="USB phone", auto_grant_permissions=False,
+    )
+    discovery = AutopilotDiscoveryResult(
+        job_id="job-reuse-usb", status="completed", provider=request.provider,
+        started_at="2026-11-07T00:00:00+00:00", finished_at="2026-11-07T00:00:01+00:00",
+        duration_seconds=1, device_name=request.device_name, target_ready=True,
+    )
+    test = _test_ir([QTXIRStep(action="inspect_ui", description="Inspect the verified app.")])
+
+    results = service._run_sync(
+        "job-reuse-usb", "http://127.0.0.1:4723", "", request, [test],
+        "com.qtx.demo", None, 1000, 1000, 1000, discovery=discovery,
+    )
+
+    assert [result.status for result in results] == ["passed"]
 
 
 def test_local_prompt_reset_can_verify_launch_when_bulk_revoke_fails():
