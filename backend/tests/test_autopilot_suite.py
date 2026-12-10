@@ -2664,7 +2664,15 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(tmp_path, mo
             )
 
     driver = StartupPromptDriver()
-    monkeypatch.setattr(webdriver, "Remote", lambda *_args, **_kwargs: driver)
+
+    def create_driver(*_args, options, **_kwargs):
+        if provider == "local_runner":
+            capabilities = options.to_capabilities()
+            assert capabilities["appium:noReset"] is False
+            assert capabilities.get("appium:fullReset", False) is False
+        return driver
+
+    monkeypatch.setattr(webdriver, "Remote", create_driver)
     monkeypatch.setattr("app.services.autopilot_suite.time.sleep", lambda _seconds: None)
 
     class Prototype:
