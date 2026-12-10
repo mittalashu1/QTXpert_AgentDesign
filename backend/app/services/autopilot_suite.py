@@ -1335,10 +1335,18 @@ class AutopilotSuiteService:
             any(step.action == "prompt_choice" for step in test.steps)
             for test in tests
         )
-        preserves_app_confirmation_data = request.no_reset and not any(
+        has_native_prompt_cases = any(
             step.action == "prompt_choice" and step.target != "app_confirmation"
             for test in tests for step in test.steps
         )
+        reuse_discovered_android_state = (
+            is_local_android and not has_native_prompt_cases and not request.auto_grant_permissions
+            and discovery is not None and discovery.target_ready is True
+            and discovery.provider == request.provider and discovery.device_name == request.device_name
+            and discovery.local_runner_id == request.local_runner_id
+        )
+        keep_app_state = request.no_reset or reuse_discovered_android_state
+        preserves_app_confirmation_data = keep_app_state and not has_native_prompt_cases
         reset_for_prompts = has_prompt_cases and not preserves_app_confirmation_data
         has_app_confirmation_cases = any(
             test.test_id.startswith("QT-RUNTIME-CHECKPOINT-")
@@ -1348,7 +1356,7 @@ class AutopilotSuiteService:
             "platformName": "iOS" if is_ios else "Android",
             "appium:automationName": "XCUITest" if is_ios else "UiAutomator2",
             "appium:deviceName": request.device_name,
-            "appium:noReset": False if reset_for_prompts else request.no_reset,
+            "appium:noReset": keep_app_state and not reset_for_prompts,
             "appium:newCommandTimeout": 240,
         }
         if (
@@ -1446,25 +1454,22 @@ class AutopilotSuiteService:
 
         driver = create_driver()
         results: list[AutopilotSuiteTestResult] = []
+
+        def startup_case_index(prompt_kind: str | None) -> int | None:
+            if not prompt_kind:
+                return None
+            return next((
+                index for index, test in enumerate(tests)
+                if any(step.action == "prompt_choice" and step.target == prompt_kind for step in test.steps)
+            ), None)
+
         try:
             time.sleep(2)
             initial_source = safe_page_source(driver)
             initial_prompt_kind = AutopilotDiscoveryService._runtime_prompt_kind(
                 driver, initial_source, request.target_kind
             )
-            initial_prompt_test_index = next(
-                (
-                    index
-                    for index, candidate in enumerate(tests)
-                    if initial_prompt_kind
-                    and any(
-                        step.action == "prompt_choice"
-                        and step.target == initial_prompt_kind
-                        for step in candidate.steps
-                    )
-                ),
-                None,
-            )
+            initial_prompt_test_index = startup_case_index(initial_prompt_kind)
             foreground_started = time.monotonic()
             try:
                 target_ready, target_reason, target_identity = self._activate_verified_target(
@@ -1480,6 +1485,7 @@ class AutopilotSuiteService:
                     preserve_known_system_prompt=(
                         initial_prompt_test_index is not None
                         or has_app_confirmation_cases or bool(local_entry_prompt_ids)
+                        or (is_local_android and has_native_prompt_cases)
                     ),
                 )
             except Exception as exc:
@@ -1496,6 +1502,12 @@ class AutopilotSuiteService:
             )
             if not target_ready:
                 raise ProviderLifecycleUnavailable(target_reason)
+
+            if is_local_android and has_native_prompt_cases and initial_prompt_test_index is None:
+                initial_prompt_kind = AutopilotDiscoveryService._runtime_prompt_kind(
+                    driver, safe_page_source(driver), request.target_kind,
+                )
+                initial_prompt_test_index = startup_case_index(initial_prompt_kind)
 
             execution_tests = list(tests)
             startup_prompt_test = None
@@ -1536,7 +1548,7 @@ class AutopilotSuiteService:
                 and request.provider in {"appium", "local_runner"} and not request.prompt_only
             )
             preserve_paired_state = (
-                request.provider == "local_runner" and request.no_reset
+                request.provider == "local_runner" and keep_app_state
                 and not request.auto_grant_permissions and not full_uat_run
             )
             if share_sign_in:
