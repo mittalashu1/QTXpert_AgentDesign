@@ -7,6 +7,7 @@ import pytest
 
 from app.api.routes import autopilot
 from app.api.routes.autopilot import _run_suite_without_db_connection, _run_without_db_connection
+from app.config import Settings
 from app.schemas.autopilot import AutopilotDiscoveryResult, AutopilotSuiteRequest, DiscoveredScreen
 
 
@@ -34,8 +35,13 @@ async def test_start_suite_queues_once_and_returns_before_device_execution(monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reconnect", [False, True])
-async def test_queued_crawl_follows_the_cursor_and_approves_the_observed_cases(monkeypatch, reconnect):
+@pytest.mark.parametrize("reconnect, enabled_package, full_run", [
+    (False, None, True), (True, None, True), (False, "com.qtx.demo", True),
+    (False, "com.other.demo", True), (False, "com.qtx.demo", False),
+])
+async def test_queued_crawl_follows_the_cursor_and_approves_the_observed_cases(
+    monkeypatch, reconnect, enabled_package, full_run,
+):
     user = SimpleNamespace(id=uuid4())
     db = SimpleNamespace(get=AsyncMock(return_value=user))
     provider = "local_runner" if reconnect else "appium"
@@ -56,18 +62,31 @@ async def test_queued_crawl_follows_the_cursor_and_approves_the_observed_cases(m
         expected_cursors.append("reattached-route")
     discover = AsyncMock(side_effect=[*attempts, final])
     approve = AsyncMock()
-    service = SimpleNamespace(load_job=AsyncMock(return_value={"phase": "cases_pending_review"}))
+    service = SimpleNamespace(
+        load_job=AsyncMock(return_value={"phase": "cases_pending_review"}),
+        load_analysis=AsyncMock(return_value=SimpleNamespace(package_name="com.qtx.demo")),
+    )
     monkeypatch.setattr(autopilot, "_service", lambda _: service)
     monkeypatch.setattr(autopilot, "_safe_job_record", AsyncMock(return_value=None))
     monkeypatch.setattr(autopilot, "_discover_autopilot_target", discover)
     monkeypatch.setattr(autopilot, "approve_autopilot_cases", approve)
 
-    request = AutopilotSuiteRequest(run_all_eligible=True, discover_first=True, provider=provider)
-    execution, replay = await autopilot._discover_for_queued_suite("job", user.id, "run-id", request, None, db)
+    settings = Settings(
+        AUTOPILOT_FULL_UAT_SANDBOX_VERIFIED=bool(enabled_package),
+        AUTOPILOT_FULL_UAT_TARGET_ALLOWLIST=f"android:{enabled_package}" if enabled_package else "",
+    )
+    request = AutopilotSuiteRequest(
+        execution_mode="functional" if full_run else "safe_navigation",
+        run_all_eligible=full_run, discover_first=True, provider=provider,
+    )
+    execution, replay = await autopilot._discover_for_queued_suite("job", user.id, "run-id", request, settings, db)
 
     assert [call.args[1].continuation_token for call in discover.await_args_list] == expected_cursors
     assert all(call.kwargs["run_id"] == "run-id" for call in discover.await_args_list)
-    assert execution.run_all_eligible
+    assert execution.run_all_eligible is full_run
+    expected_uat = full_run and enabled_package == "com.qtx.demo"
+    assert all(call.args[1].full_uat_exploration is expected_uat for call in discover.await_args_list)
+    assert all(call.args[1].confirm_isolated_uat is expected_uat for call in discover.await_args_list)
     assert replay is None
     assert approve.await_args.args[1].approve_all
 
@@ -93,7 +112,7 @@ async def test_queued_crawl_keeps_a_verified_map_for_replay_after_a_timeout(monk
     monkeypatch.setattr(autopilot, "_discover_autopilot_target", AsyncMock(return_value=failed))
 
     request = AutopilotSuiteRequest(run_all_eligible=True, discover_first=True, provider="appium", device_name="test")
-    _, replay = await autopilot._discover_for_queued_suite("job", user.id, "run-id", request, None, db)
+    _, replay = await autopilot._discover_for_queued_suite("job", user.id, "run-id", request, Settings(), db)
 
     assert replay is not None and replay.screens == saved.screens
     assert replay.last_attempt_status is None

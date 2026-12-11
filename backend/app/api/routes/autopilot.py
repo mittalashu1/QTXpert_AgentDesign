@@ -1726,7 +1726,7 @@ def _runtime_discovery_checkpoint_message(
     *,
     target_blocked: bool,
     surface_blocked: bool,
-    pending_auth: bool,
+    pending_auth: list[AutopilotInputRequest],
     pending_inputs: bool,
     completed_message: str,
 ) -> str:
@@ -1762,7 +1762,9 @@ def _runtime_discovery_checkpoint_message(
             "resolve the startup state and retry."
         )
     if pending_auth:
-        return "Authentication checkpoint found. Enter the non-production User ID and Password before Autopilot continues."
+        if all(item.input_hint == "otp" for item in pending_auth):
+            return "This sign-in journey needs a one-time code. Other reachable journeys can continue."
+        return "This sign-in journey needs the inputs listed in its checkpoint. Other reachable journeys can continue."
     if pending_inputs:
         return "Runtime checkpoint found. Review the exact field or setup item observed on the target before dependent cases continue."
     if discovery.target_kind == "android" and discovery.can_continue:
@@ -2318,11 +2320,11 @@ def _setup_profile(
         elif pending_requests or pending_runtime_requests:
             raw["checkpoint_stage"] = "ready"
             raw["checkpoint_message"] = (
-                "Safe first pass is ready. Optional UAT/SIT references can be reviewed after the observed journeys are mapped."
+                "Ready to run. Cases that require additional UAT or SIT inputs will list them in the report."
             )
         elif normalized_requests and any(item.status == "skipped" for item in normalized_requests):
             raw["checkpoint_stage"] = "ready"
-            raw["checkpoint_message"] = "Skipped inputs remain blocked; safe, independent checks can continue."
+            raw["checkpoint_message"] = "Cases that depend on skipped inputs remain blocked. Other cases can continue."
         elif discovery is None or not discovery.screens:
             raw["checkpoint_stage"] = "runtime_discovery"
             raw["checkpoint_message"] = (
@@ -2745,7 +2747,7 @@ async def _resolve_discovery_input_values(
     return values, sensitive_keys
 
 
-def _pending_runtime_auth_requests(setup: Optional[AutopilotSetupProfile]) -> list:
+def _pending_runtime_auth_requests(setup: Optional[AutopilotSetupProfile]) -> list[AutopilotInputRequest]:
     """Return unresolved live or bundled sign-in checkpoints.
 
     A plan-level ``credential_reference`` is the compact UI bundle shown for
@@ -3196,7 +3198,6 @@ async def _resume_and_discover_background(
                 and resume_payload.confirm_isolated_uat
                 and latest_discovery_ready
                 and result.screens
-                and not pending_auth
             ):
                 suite_request = _build_resumed_full_uat_suite_request(request)
                 user = await db.get(User, owner_id)
@@ -5913,7 +5914,7 @@ async def _discover_autopilot_target(
                 surface_blocked=latest_surface_blocked,
                 pending_auth=pending_auth,
                 pending_inputs=bool(pending_checkpoints),
-                completed_message="Runtime Discovery completed. Generated an evidence-scoped coverage plan; review it and run safe execution.",
+                completed_message="Runtime Discovery mapped the observed journeys. The test plan is ready for execution.",
             ),
             input_requests=[item.model_dump(mode="json") for item in pending_checkpoints] if pending_checkpoints and latest_discovery_ready else [],
         )
@@ -6569,10 +6570,25 @@ async def _discover_for_queued_suite(
     settings: Settings, db: AsyncSession,
 ) -> tuple[AutopilotSuiteRequest, Optional[AutopilotDiscoveryResult]]:
     """Keep the crawl and execution in the same server operation."""
+    explore_isolated_uat = request.execution_mode == "full_uat" and request.confirm_isolated_uat
+    if (
+        request.execution_mode == "functional" and request.run_all_eligible and not request.prompt_only
+        and request.target_kind in {"android", "ios"} and settings.AUTOPILOT_FULL_UAT_SANDBOX_VERIFIED
+    ):
+        try:
+            analyzed = await _service(settings).load_analysis(job_id)
+        except FileNotFoundError:
+            analyzed = None
+        if analyzed is not None:
+            explore_isolated_uat = settings.full_uat_target_is_allowed(
+                request.target_kind, analyzed.package_name, analyzed.package_name,
+            )
     discovery_request = AutopilotDiscoveryRequest.model_validate(request.model_dump()).model_copy(update={
         "max_screens": 120,
         "max_actions": 300,
         "include_transaction_journeys": request.target_kind != "web" and request.run_all_eligible,
+        "full_uat_exploration": explore_isolated_uat,
+        "confirm_isolated_uat": explore_isolated_uat,
     })
     cursors: set[str] = set()
     previous = None
@@ -6588,6 +6604,8 @@ async def _discover_for_queued_suite(
             result.screen_count > previous.screen_count
             or result.control_count > previous.control_count
             or len(result.transitions) > len(previous.transitions)
+            or result.unvisited_edge_count < previous.unvisited_edge_count
+            or (result.authenticated_surface_observed and not previous.authenticated_surface_observed)
         )
         cursor = result.exploration_cursor
         recover_local = result.local_session_interrupted and local_recoveries < 2
