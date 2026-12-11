@@ -174,6 +174,57 @@ async def test_reusing_saved_test_data_preserves_earlier_run_bindings():
     assert [(item.job_id, item.decision) for item in saved] == [(first.job_id, "provide")]
 
 
+async def test_autopilot_start_reuses_plan_test_data_and_runtime_credentials(monkeypatch):
+    from app.api.routes import autopilot
+
+    settings = Settings(JWT_SECRET="unit-test-secret")
+    owner_id, project_id = UUID(int=1), UUID(int=2)
+    previous = AutopilotJob(id=UUID(int=3), owner_id=owner_id, project_id=project_id,
+                            job_id="previous", surface_key="fmon-uat-fixture")
+    current = AutopilotJob(id=UUID(int=4), owner_id=owner_id, project_id=project_id,
+                           job_id="current", surface_key=previous.surface_key)
+    plaintext = {
+        "test_data_reference": "uat-fixture-reference",
+        "credential_reference": '{"username":"fixture-user","password":"fixture-password"}',
+    }
+    requests = {
+        "test_data_reference": AutopilotInputRequest(
+            key="test_data_reference", label="Synthetic test-data reference", reason="Configured fixture.",
+            category="test_data", source="plan",
+        ),
+        "credential_reference": AutopilotInputRequest(
+            key="credential_reference", label="UAT sign-in credentials", reason="Provided sign-in inputs.",
+            category="credential", source="runtime", credential_bundle=True,
+        ),
+    }
+    rows: list[AutopilotInputRecord] = []
+    db = AsyncMock()
+    db.add = rows.append
+    db.scalars.side_effect = lambda _query: SimpleNamespace(all=lambda: list(reversed(rows)))
+    await apply_submissions(db, settings, previous, [
+        AutopilotInputSubmission(key=key, decision="provide", value=value, save_for_reuse=True)
+        for key, value in plaintext.items()
+    ], requests)
+    monkeypatch.setattr(autopilot, "_safe_job_record", AsyncMock(return_value=current))
+    service = SimpleNamespace(update_job=AsyncMock())
+
+    await autopilot._save_initial_autopilot_inputs(
+        db=db, settings=settings, service=service, job_id=current.job_id, owner_id=owner_id,
+        initial_inputs=[], save_for_reuse=True, reuse_existing_test_data=True, safe_authentication_approved=True,
+        execution_mode="functional", saved_run_instructions=None,
+    )
+
+    prior_rows = {row.input_key: row for row in rows if row.job_id == previous.job_id}
+    new_rows = {row.input_key: row for row in rows if row.job_id == current.job_id}
+    assert current.setup_profile["safe_authentication_approved"] is True
+    assert current.setup_profile["input_decisions"] == dict.fromkeys(plaintext, "reuse")
+    for key, request in requests.items():
+        assert new_rows[key].source == request.source
+        assert new_rows[key].encrypted_value == prior_rows[key].encrypted_value
+        assert plaintext[key] not in str(current.setup_profile)
+    service.update_job.assert_awaited_once_with(current.job_id, setup_profile=current.setup_profile)
+
+
 def _saved_runtime_username(*, input_key="runtime_old_username", label="Sign-in · Username · User ID / email", source="runtime"):
     return AutopilotInputRecord(
         owner_id=UUID("11111111-1111-1111-1111-111111111111"),
