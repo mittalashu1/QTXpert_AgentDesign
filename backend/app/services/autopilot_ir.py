@@ -1095,6 +1095,19 @@ class AutopilotIRCompiler:
         expired_sessions = {
             screen.screen_id for screen in discovery.screens if AutopilotDiscoveryService._is_session_timeout(screen)
         }
+        observed_android_submits: dict[str, DiscoveredControl] = {}
+        if discovery.target_kind == "android":
+            forward_taps = {
+                (edge.from_screen_id, edge.control_id) for edge in discovery.transitions
+                if edge.action == "tap" and edge.to_screen_id != edge.from_screen_id
+                and edge.to_screen_id in screens and edge.to_screen_id not in expired_sessions
+            }
+            for screen in discovery.screens:
+                if not AutopilotDiscoveryService._credential_controls(screen):
+                    continue
+                submit = AutopilotDiscoveryService._auth_submit_control(screen.controls, include_disabled=True)
+                if submit and (screen.screen_id, submit.control_id) in forward_taps:
+                    observed_android_submits[screen.screen_id] = submit
         root = AutopilotDiscoveryService.select_entry_screen(discovery.screens) or discovery.screens[0]
         current = root
         runtime_screen = screens.get(test.runtime_screen_id or "")
@@ -1127,19 +1140,20 @@ class AutopilotIRCompiler:
                             (item for item in (source.controls if source else []) if item.control_id == transition.control_id),
                             None,
                         )
-                        if (
-                            not control
-                            or not control.enabled
-                            or not control.clickable
-                            or control.input_capable
-                            or control.risk != "safe"
-                            and not (
-                                full_uat
-                                and control.risk == "review"
-                                and (
-                                    self._is_transaction_navigation_entry(control.semantic_label)
-                                    or discovery.full_uat_exploration
-                                    and AutopilotDiscoveryService._is_named_uat_navigation_control(control)
+                        if control is None:
+                            continue
+                        if control != observed_android_submits.get(source_id) and (
+                            not control.enabled or not control.clickable or control.input_capable
+                            or (
+                                control.risk != "safe"
+                                and not (
+                                    full_uat
+                                    and control.risk == "review"
+                                    and (
+                                        self._is_transaction_navigation_entry(control.semantic_label)
+                                        or discovery.full_uat_exploration
+                                        and AutopilotDiscoveryService._is_named_uat_navigation_control(control)
+                                    )
                                 )
                             )
                         ):
@@ -1267,14 +1281,18 @@ class AutopilotIRCompiler:
 
             tap_match = self._TAP_RE.match(step)
             if tap_match:
+                requested_control = tap_match.group(1)
+                recorded_submit = observed_android_submits.get(current.screen_id)
+                if recorded_submit and self._normalize_phrase(recorded_submit.semantic_label) != self._normalize_phrase(requested_control):
+                    recorded_submit = None
                 observed_confirmation_branch = (
                     test.id.startswith("QT-RUNTIME-CHECKPOINT-")
                     and not test.destructive
                     and test.bucket in {"functional_positive", "functional_negative"}
                 )
-                control = self._best_control(
+                control = recorded_submit or self._best_control(
                     current,
-                    tap_match.group(1),
+                    requested_control,
                     interaction=True,
                     allow_full_uat=full_uat or observed_confirmation_branch,
                 )
@@ -1285,14 +1303,11 @@ class AutopilotIRCompiler:
                     return None, f"No deterministic locator is strong enough for: {control.semantic_label}"
                 transition = transitions.get((current.screen_id, control.control_id))
 
-                # Runtime Discovery deliberately stops at the first sign-in
-                # form.  The generated plan may not contain literal “enter
-                # username/password” steps, so make the safe authentication
-                # handoff explicit in the replay IR immediately before the
-                # observed sign-in/continue control. Values are referenced by
-                # stable runtime keys and are resolved only inside the runner;
-                # they are never serialized into this bundle.
-                if self._is_auth_submit_control(control, current.controls):
+                # An observed Android submit can be reported as non-clickable
+                # in the hierarchy despite successfully advancing the form.
+                # Grant this exception only to a recorded forward interaction.
+                # Credential values remain referenced by their runtime keys.
+                if recorded_submit or self._is_auth_submit_control(control, current.controls):
                     credential_controls = [
                         item
                         for item in current.controls

@@ -336,7 +336,8 @@ def test_generated_evidence_scripts_redact_runtime_values():
 
 
 @pytest.mark.parametrize("include_failed_retry", [False, True])
-def test_authentication_steps_are_injected_before_observed_sign_in(include_failed_retry):
+@pytest.mark.parametrize("semantic_clickable", [True, False])
+def test_authentication_steps_are_injected_before_observed_sign_in(include_failed_retry, semantic_clickable):
     username = DiscoveredControl(
         control_id="user",
         semantic_label="User ID / email",
@@ -355,7 +356,7 @@ def test_authentication_steps_are_injected_before_observed_sign_in(include_faile
         input_kind="credential",
         locators=[DiscoveryLocator(strategy="id", value="com.qtxpert.demo:id/password", confidence=0.97)],
     )
-    sign_in = _control("sign-in", "Sign in")
+    sign_in = _control("sign-in", "Sign in").model_copy(update={"clickable": semantic_clickable})
     dashboard = _control("dashboard", "Dashboard")
     home_tab = _control("home", "Home Tab 1 of 4").model_copy(update={"selected": True})
     cards_tab = _control("cards", "Cards Tab 3 of 4")
