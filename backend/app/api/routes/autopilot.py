@@ -1494,7 +1494,7 @@ async def _save_initial_autopilot_inputs(
                 sensitive=item.category == "credential",
                 status="saved",
                 reference_present=True,
-                source="runtime",
+                source="plan" if item.source == "plan" else "runtime",
                 credential_bundle=item.category == "credential" and item.key == "credential_reference",
             )
             submissions.append(AutopilotInputSubmission(
