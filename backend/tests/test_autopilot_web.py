@@ -5,7 +5,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.schemas.autopilot import DiscoveredControl, DiscoveryLocator
+from app.config import Settings
+from app.schemas.autopilot import AutopilotDiscoveryResult, DiscoveredControl, DiscoveredScreen, DiscoveryLocator
+from app.services.appium_compat import ProviderLifecycleUnavailable
 from app.services.autopilot_web import AutopilotWebService, _capture_screenshot, _redact_html
 
 
@@ -259,9 +261,72 @@ def test_email_and_password_with_sign_in_are_classified_as_authentication():
     assert [control.input_kind for control in inputs] == ["credential", "credential"]
     assert AutopilotWebService._auth_submit_control(normalized).semantic_label == "Sign in"
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_is_challenge", [True, False])
+async def test_open_observed_otp_screen_without_submitting_the_challenge(target_is_challenge, monkeypatch):
+    def credential(control_id, label):
+        return DiscoveredControl(
+            control_id=control_id, semantic_label=label, class_name="input", input_capable=True,
+            input_kind="credential", locators=[DiscoveryLocator(strategy="css", value=f"#{control_id}", confidence=0.95)],
+        )
+
+    start = "https://fixture.example/sign-in"
+    challenge = "https://fixture.example/challenge"
+    dashboard = "https://fixture.example/dashboard"
+    sign_in = DiscoveredControl(
+        control_id="sign-in", semantic_label="Sign in", class_name="button", clickable=True,
+        locators=[DiscoveryLocator(strategy="css", value="#sign-in", confidence=0.95)],
+    )
+    initial = DiscoveredScreen(screen_id="screen-login", fingerprint="login", url=start, controls=[
+        credential("email", "Email"), credential("password", "Password"), sign_in,
+    ])
+    verification = DiscoveredScreen(screen_id="screen-otp", fingerprint="otp", url=challenge, controls=[
+        credential("code", "Verification code"),
+    ])
+    landing = DiscoveredScreen(screen_id="screen-dashboard", fingerprint="dashboard", url=dashboard)
+    discovery = AutopilotDiscoveryResult(
+        job_id="website", target_kind="web", status="partial", provider="playwright", device_name="Chromium",
+        started_at="2026-12-01T00:00:00Z", finished_at="2026-12-01T00:00:01Z", duration_seconds=1,
+        screens=[initial, verification, landing],
+    )
+    page = SimpleNamespace(url=start, goto=AsyncMock(), wait_for_load_state=AsyncMock())
+
+    async def click_sign_in(**_):
+        page.url = challenge
+
+    locators = {selector: SimpleNamespace(fill=AsyncMock(), click=AsyncMock()) for selector in (
+        "#email", "#password", "#code", "#sign-in",
+    )}
+    locators["#sign-in"].click.side_effect = click_sign_in
+    page.locator = locators.__getitem__
+    web = AutopilotWebService(Settings(), SimpleNamespace())
+    monkeypatch.setattr(web, "_controls", AsyncMock(
+        side_effect=lambda live: initial.controls if live.url == start else verification.controls,
+    ))
+    inputs = {"__auth_approved": "1", "__username": "qa@example.test", "__password": "fixture-password"}
+    destination = verification if target_is_challenge else landing
+
+    if target_is_challenge:
+        await web._open_observed_case_page(
+            page, start, destination.url, discovery, inputs, destination_screen=destination,
+        )
+        assert page.url == challenge
+    else:
+        with pytest.raises(ProviderLifecycleUnavailable, match="required input is missing"):
+            await web._open_observed_case_page(
+                page, start, destination.url, discovery, inputs, destination_screen=destination,
+            )
+
+    locators["#sign-in"].click.assert_awaited_once()
+    locators["#email"].fill.assert_awaited_once_with(inputs["__username"])
+    locators["#password"].fill.assert_awaited_once_with(inputs["__password"])
+    locators["#code"].fill.assert_not_awaited()
+    page.goto.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_discovery_resumes_a_sibling_after_the_link_budget(tmp_path, monkeypatch):
-    from app.config import Settings
     from app.schemas.autopilot import AutopilotAnalysis, AutopilotDiscoveryRequest
     from app.services import autopilot_web
     from app.services.autopilot import AutopilotPrototypeService
