@@ -829,6 +829,12 @@ def test_unique_text_only_android_controls_support_post_login_navigation():
     assert {control.semantic_label for control in ordinary} == {"Profile"}
     assert {control.semantic_label for control in isolated} == {"Profile", "Transfers", "Review transfer"}
     assert all('count(//*[@package="com.qtx"' in control.locators[0].value for control in isolated)
+    visited_elsewhere = {control.control_id for control in isolated if control.semantic_label != "Review transfer"}
+    next_control = AutopilotDiscoveryService._select_safe_control(
+        controls, set(), include_transaction_journeys=True, explore_named_uat_controls=True,
+        previously_visited_controls=visited_elsewhere,
+    )
+    assert next_control.semantic_label == "Review transfer"
 
 
 def test_persisted_mobile_hierarchy_redacts_input_values():

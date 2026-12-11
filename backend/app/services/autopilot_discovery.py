@@ -1334,6 +1334,7 @@ class AutopilotDiscoveryService:
         transaction_context: bool = False,
         explore_named_uat_controls: bool = False,
         observed_tabs: Iterable[str] = (),
+        previously_visited_controls: Iterable[str] = (),
     ) -> Optional[DiscoveredControl]:
         candidates = cls._eligible_navigation_controls(
             controls, visited, include_transaction_journeys=include_transaction_journeys,
@@ -1342,6 +1343,7 @@ class AutopilotDiscoveryService:
         if not candidates:
             return None
         visited_tabs = set(observed_tabs)
+        visited_controls = set(previously_visited_controls)
 
         def navigation_priority(control: DiscoveredControl) -> int:
             if not explore_named_uat_controls:
@@ -1358,6 +1360,9 @@ class AutopilotDiscoveryService:
         candidates.sort(key=lambda item: (
             0 if cls._is_auth_entry_control(item.semantic_label) else 1,
             0 if cls._normalize(item.semantic_label) == "scrim" else 1,
+            # Try controls revealed by this viewport before leaving it through
+            # an unchanged tab already exercised on another screen.
+            item.control_id in visited_controls,
             navigation_priority(item),
             1 if explore_named_uat_controls and item.risk != "safe" else 0,
             -max(locator.confidence for locator in item.locators),
@@ -3567,6 +3572,7 @@ class AutopilotDiscoveryService:
                         transaction_context=current.screen_id in transaction_screen_ids,
                         explore_named_uat_controls=explore_named_uat_controls,
                         observed_tabs={label for screen in screens for label in self._active_tab_labels(screen.controls)},
+                        previously_visited_controls={control_id for _, control_id in visited_edges},
                     )
                     if control is None:
                         # A large portion of mobile navigation is hidden below
