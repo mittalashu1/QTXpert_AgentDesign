@@ -266,7 +266,8 @@ def test_browserstack_uses_fresh_session_between_suite_cases():
     )
 
 
-def test_app_confirmation_replays_observed_startup_prompt_path(monkeypatch, tmp_path):
+@pytest.mark.parametrize("first_choice_stays_open", [False, True])
+def test_app_confirmation_replays_observed_startup_prompt_path(monkeypatch, tmp_path, first_choice_stays_open):
     from app.services.autopilot_discovery import AutopilotDiscoveryService
 
     service = AutopilotSuiteService(Settings(), prototype=object())
@@ -327,8 +328,9 @@ def test_app_confirmation_replays_observed_startup_prompt_path(monkeypatch, tmp_
                       _input_values, _sensitive_keys, _launch_activity, _discovery):
         step = setup_test.steps[0]
         assert step.action == "prompt_choice"
-        assert step.value == "while-using"
         executed.append(step.value)
+        if first_choice_stays_open and step.value == "while-using":
+            raise AssertionError("The same permission prompt is still visible.")
         driver_arg.current_package = package
         driver_arg.page_source = f'<hierarchy package="{package}"><node text="Home" /></hierarchy>'
         return {"actions": [{"action": "prompt_choice", "choice_key": step.value}]}
@@ -350,13 +352,24 @@ def test_app_confirmation_replays_observed_startup_prompt_path(monkeypatch, tmp_
         tmp_path / "confirmation",
     )
 
-    assert executed == ["while-using"]
-    assert evidence == [{
+    expected_first_attempt = {
         "prompt_kind": "runtime_permission",
         "choice": "while-using",
         "decision": "allow",
-        "status": "passed",
-    }]
+        "status": "did_not_advance" if first_choice_stays_open else "passed",
+    }
+    assert evidence[0] == expected_first_attempt
+    if first_choice_stays_open:
+        assert executed == ["while-using", "deny"]
+        assert evidence[1:] == [{
+            "prompt_kind": "runtime_permission",
+            "choice": "deny",
+            "decision": "deny",
+            "status": "passed",
+        }]
+    else:
+        assert executed == ["while-using"]
+        assert len(evidence) == 1
     assert driver.current_package == "com.qtx.demo"
 
 
@@ -1895,6 +1908,48 @@ def test_suite_does_not_repeat_unsuccessful_sign_in(reason):
     ])
 
     assert service._would_repeat_failed_auth_submission(test, discovery) is True
+
+
+@pytest.mark.parametrize(("stop_reason", "blocks_earlier_stage"), [
+    ("The observed sign-in form stayed unchanged after bounded submission.", False),
+    ("The UAT account is locked.", True),
+])
+def test_sign_in_replay_keeps_observed_earlier_steps_separate_from_failed_submit(
+    stop_reason, blocks_earlier_stage,
+):
+    service = AutopilotSuiteService(Settings(), prototype=object())
+    discovery = _navigation_discovery()
+    sign_in = discovery.screens[1]
+    submit = sign_in.controls[-1]
+    password_reentry = _observed_screen("screen-password-reentry", sign_in.controls[1:])
+    discovery = discovery.model_copy(update={
+        "stop_reason": stop_reason,
+        "screens": [*discovery.screens, password_reentry],
+        "transitions": [
+            *discovery.transitions,
+            DiscoveredTransition(
+                from_screen_id=sign_in.screen_id,
+                to_screen_id=password_reentry.screen_id,
+                control_id=submit.control_id,
+                control_label=submit.semantic_label,
+            ),
+        ],
+    })
+    earlier_submit = QTXIRStep(
+        action="tap", description="Continue to the password re-entry screen", target=submit.semantic_label,
+        screen_id=sign_in.screen_id, expected_resulting_screen_id=password_reentry.screen_id,
+        locator_strategy="id", locator_value=submit.resource_id,
+    )
+    final_submit = earlier_submit.model_copy(update={
+        "screen_id": password_reentry.screen_id,
+        "expected_resulting_screen_id": None,
+    })
+    assert service._would_repeat_failed_auth_submission(
+        _test_ir([earlier_submit]), discovery,
+    ) is blocks_earlier_stage
+    assert service._would_repeat_failed_auth_submission(
+        _test_ir([earlier_submit, final_submit]), discovery,
+    ) is True
 
 
 def test_suite_safe_route_will_not_submit_authentication_controls():

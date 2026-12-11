@@ -241,6 +241,34 @@ def test_ios_yes_no_app_checkpoint_does_not_require_an_alert_role(tmp_path):
     ]
 
 
+@pytest.mark.parametrize(("role", "message", "label", "detected"), [
+    ("android.app.AlertDialog", "Connection error", "OK", True),
+    ("android.app.AlertDialog", "Welcome", "Got it", True),
+    ("android.app.AlertDialog", "Confirm transfer", "OK", False),
+    ("android.widget.FrameLayout", "Welcome", "Close", False),
+])
+def test_single_dismissal_requires_an_observed_app_alert(tmp_path, role, message, label, detected):
+    driver = SimpleNamespace(current_activity="com.qtx.demo.MainActivity")
+    source = (
+        '<hierarchy><node package="com.qtx.demo" class="android.widget.FrameLayout">'
+        '<node package="com.qtx.demo" class="android.widget.Button" text="Login" clickable="true" />'
+        f'<node package="com.qtx.demo" class="{role}">'
+        f'<node package="com.qtx.demo" class="android.widget.TextView" text="{message}" />'
+        f'<node package="com.qtx.demo" class="android.widget.Button" text="{label}" '
+        'resource-id="com.qtx.demo:id/dismiss" clickable="true" enabled="true" />'
+        '</node></node></hierarchy>'
+    )
+    observation = AutopilotDiscoveryService._runtime_prompt_observation(
+        driver, source, tmp_path, "android", persist_evidence=False,
+    )
+    if detected:
+        assert observation is not None
+        assert observation.surface == "application"
+        assert [(choice.label, choice.decision) for choice in observation.choices] == [(label, "deny")]
+    else:
+        assert observation is None
+
+
 
 def test_prompt_discovery_grants_runtime_permission_and_declines_location_settings():
     class AppiumBy:
@@ -341,6 +369,15 @@ def test_prompt_discovery_grants_runtime_permission_and_declines_location_settin
     )
     assert (confirmation_key, confirmation_clicked) == ("proceed", True)
     assert driver.clicked == "proceed"
+
+
+@pytest.mark.parametrize(("label", "decision"), [
+    ("allow notifications", "allow"),
+    ("do not proceed", "deny"),
+    ("notifications", None),
+])
+def test_native_prompt_choice_uses_complete_option_words(label, decision):
+    assert AutopilotDiscoveryService._prompt_choice_decision(label) == decision
 
 
 def test_runtime_prompt_id_distinguishes_same_kind_with_different_prompt_copy(tmp_path):
@@ -987,11 +1024,11 @@ async def test_browserstack_upload_quota_is_returned_as_structured_blocker(tmp_p
     assert "testing time expired" in (result.target_identity_reason or "")
 
 @pytest.mark.parametrize(
-    ("deny_click_returns", "disconnect_at_location"),
-    [(True, False), (False, False), (False, True)],
+    ("deny_click_returns", "disconnect_at_location", "allow_stays_open"),
+    [(True, False, False), (False, False, False), (False, True, False), (False, False, True)],
 )
 def test_runtime_discovery_crawls_followup_location_prompt(
-    tmp_path, monkeypatch, deny_click_returns, disconnect_at_location,
+    tmp_path, monkeypatch, deny_click_returns, disconnect_at_location, allow_stays_open,
 ):
     import sys
     import types
@@ -1018,7 +1055,8 @@ def test_runtime_discovery_crawls_followup_location_prompt(
 
         def click(self):
             if self.value == "com.android.permissioncontroller:id/allow_button":
-                self.driver.state = "location_prompt"
+                if not allow_stays_open:
+                    self.driver.state = "location_prompt"
             elif self.value == "com.android.permissioncontroller:id/deny_button":
                 self.driver.state = "landing"
             elif self.value == "com.google.android.gms:id/negative_button":
@@ -1192,12 +1230,22 @@ def test_runtime_discovery_crawls_followup_location_prompt(
     )
 
     permission_prompt = next(item for item in result["runtime_prompts"] if item.kind == "runtime_permission")
-    location_prompt = next(item for item in result["runtime_prompts"] if item.kind == "location_settings")
     permission_allowance = next(choice for choice in permission_prompt.choices if choice.decision == "allow")
+    assert driver.quit_called is True
+    if allow_stays_open:
+        permission_denial = next(choice for choice in permission_prompt.choices if choice.decision == "deny")
+        assert permission_allowance.outcome_status == "unavailable"
+        assert permission_denial.outcome_status == "observed"
+        assert permission_denial.resulting_screen_id == "screen-001"
+        assert result["stop_reason"].startswith("Authentication checkpoint detected.")
+        assert result["actions_attempted"] == 3
+        assert driver.back_calls == 0
+        return
+
+    location_prompt = next(item for item in result["runtime_prompts"] if item.kind == "location_settings")
     assert permission_allowance.outcome_status == "observed"
     assert permission_allowance.resulting_prompt_id == location_prompt.prompt_id
     assert permission_allowance.resulting_screen_id is None
-    assert driver.quit_called is True
 
     if disconnect_at_location:
         assert result["target_ready"] is False
