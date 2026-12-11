@@ -846,10 +846,17 @@ class AutopilotWebService:
     async def _open_observed_case_page(
         self, page, start_url: str, destination: str, discovery: AutopilotDiscoveryResult,
         inputs: Mapping[str, str],
+        *, destination_screen: DiscoveredScreen | None = None,
     ):
         """Reopen a grounded module page using the target's observed sign-in form."""
         settings_timeout = self.settings.AUTOPILOT_WEB_TIMEOUT_SECONDS * 1000
         screens = {screen.screen_id: screen for screen in discovery.screens}
+        destination_fields = self._sign_in_fields(destination_screen.controls) if destination_screen else []
+        otp_destination_fields = (
+            {field.control_id for field in destination_fields}
+            if any(self._credential_hint(field) == "otp" for field in destination_fields)
+            else set()
+        )
         opening_steps = {
             (screens[transition.from_screen_id].url, transition.control_id)
             for transition in discovery.transitions
@@ -863,6 +870,15 @@ class AutopilotWebService:
                 raise ProviderLifecycleUnavailable("The web sign-in left the selected application.")
             live = self._ensure_auth_input_semantics(await self._controls(page))
             fields = self._sign_in_fields(live)
+            field_ids = {field.control_id for field in fields}
+            # A case that inspects the observed verification page has already
+            # reached its starting state. A later protected page still needs
+            # the code, and the live field identities must match at this URL.
+            if (
+                otp_destination_fields and field_ids == otp_destination_fields
+                and urldefrag(page.url)[0] == urldefrag(destination)[0]
+            ):
+                return None
             if not fields:
                 opener = next((item for item in live if (page.url, item.control_id) in opening_steps
                                and self._safe_probe_control(item)), None)
@@ -881,7 +897,6 @@ class AutopilotWebService:
                     continue
                 break
             opened_sign_in = True
-            field_ids = {item.control_id for item in fields}
             observed = next((screen for screen in discovery.screens
                 if screen.url == page.url and field_ids.issubset({item.control_id for item in screen.controls})), None)
             if observed is None or inputs.get("__auth_approved") != "1":
@@ -1019,8 +1034,10 @@ class AutopilotWebService:
                         denied = response is not None and response.status in {401, 403}
                         if redirected or denied or self._sign_in_fields(self._ensure_auth_input_semantics(await self._controls(page))):
                             await page.goto(target_url, wait_until="domcontentloaded", timeout=navigation_timeout)
-                            response = await self._open_observed_case_page(page, target_url, destination, discovery, input_values)
-                            if response is None or response.status < 400:
+                            response = await self._open_observed_case_page(
+                                page, target_url, destination, discovery, input_values, destination_screen=first_screen,
+                            )
+                            if response is not None and response.status < 400:
                                 signed_in_storage = await context.storage_state()
                     if destination and urldefrag(page.url)[0] != urldefrag(destination)[0]:
                         raise ProviderLifecycleUnavailable("The application redirected away from the observed case page.")
@@ -1181,6 +1198,10 @@ class AutopilotWebService:
                         if unnamed:
                             raise AssertionError(f"{unnamed} interactive control(s) have no accessible name")
                     if test.bucket == "security":
+                        if response is None:
+                            raise ProviderLifecycleUnavailable(
+                                "No HTTP navigation response was available for the security-header check."
+                            )
                         evidence["security_headers"] = {
                             key: response.headers.get(key)
                             for key in (
