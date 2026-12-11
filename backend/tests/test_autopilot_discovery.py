@@ -1886,9 +1886,9 @@ def test_discovery_keeps_distinct_selected_tabs_with_identical_controls():
     assert service._screen_similarity(screen, package, activity, investments) == 0.0
 
 
-@pytest.mark.parametrize("connectivity_dialog", [False, True])
-def test_discovery_preserves_incomplete_launch_status(tmp_path, monkeypatch, connectivity_dialog):
-    import appium
+@pytest.mark.parametrize("launch_state", ["splash", "offline_dialog", "connection_error"])
+def test_discovery_preserves_incomplete_launch_status(tmp_path, monkeypatch, launch_state):
+    from appium import webdriver
     from app.config import Settings
     from app.schemas.autopilot import AutopilotDiscoveryRequest
 
@@ -1912,14 +1912,24 @@ def test_discovery_preserves_incomplete_launch_status(tmp_path, monkeypatch, con
             return None
 
     driver = Driver()
-    if connectivity_dialog:
+    if launch_state == "offline_dialog":
         driver.page_source = (
             '<hierarchy><node package="com.qtx.demo" class="android.view.View" '
             'enabled="true" content-desc="No Internet Connection" />'
             '<node package="com.qtx.demo" class="android.view.View" '
             'enabled="true" clickable="true" content-desc="Okay" /></hierarchy>'
         )
-    monkeypatch.setattr(appium.webdriver, "Remote", lambda *args, **kwargs: driver)
+    elif launch_state == "connection_error":
+        driver.page_source = (
+            '<hierarchy><node package="com.qtx.demo" class="android.view.View" '
+            'enabled="true" content-desc="Connection Error" />'
+            '<node package="com.qtx.demo" class="android.view.View" enabled="true" '
+            'content-desc="It seems like you are having trouble connecting to the internet. '
+            'Please check your connection and try again." />'
+            '<node package="com.qtx.demo" class="android.widget.Button" enabled="true" '
+            'clickable="false" content-desc="Try Again" /></hierarchy>'
+        )
+    monkeypatch.setattr(webdriver, "Remote", lambda *args, **kwargs: driver)
     monkeypatch.setattr("app.services.autopilot_discovery.time.sleep", lambda _seconds: None)
 
     class Prototype:
@@ -1950,7 +1960,7 @@ def test_discovery_preserves_incomplete_launch_status(tmp_path, monkeypatch, con
         1000,
     )
 
-    assert ("no internet connection" if connectivity_dialog else "non-interactive launch screen") in (
+    assert ("non-interactive launch screen" if launch_state == "splash" else "connection error") in (
         result["stop_reason"].lower()
     )
     assert result["actions_attempted"] == 0

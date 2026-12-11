@@ -804,13 +804,22 @@ class AutopilotDiscoveryService:
 
     @classmethod
     def _has_blocking_connectivity_dialog(cls, screen: DiscoveredScreen) -> bool:
+        labels = {cls._normalize(control.semantic_label) for control in screen.controls}
+        reports_offline = "no internet connection" in labels or (
+            "connection error" in labels and any(
+                "trouble connecting to the internet" in label or "check your connection" in label
+                for label in labels
+            )
+        )
         actions = [
             control for control in screen.controls
-            if control.enabled and (control.clickable or control.input_capable)
+            if control.enabled and (
+                control.clickable or control.input_capable
+                or control.class_name in {"android.widget.Button", "XCUIElementTypeButton"}
+            )
         ]
         return (
-            any(cls._normalize(control.semantic_label) == "no internet connection" for control in screen.controls)
-            and bool(actions)
+            reports_offline and bool(actions)
             and all(
                 not control.input_capable
                 and cls._normalize(control.semantic_label) in {"ok", "okay", "dismiss", "retry", "try again"}
@@ -3027,10 +3036,10 @@ class AutopilotDiscoveryService:
             connectivity_blocked = self._has_blocking_connectivity_dialog(current)
             if launch_surface_incomplete or connectivity_blocked:
                 if connectivity_blocked:
-                    stop_reason = "The app reported No Internet Connection before it opened an interactive surface."
+                    stop_reason = "The app reported a connection error before it opened an interactive surface."
                     checkpoint_message = (
-                        "The app reported No Internet Connection. Check that the test device can reach the app's "
-                        "UAT services, then retry discovery."
+                        "The app reported a connection error. Check the test device's internet connection "
+                        "and access to the app's UAT services, then retry discovery."
                     )
                 else:
                     diagnostic = self._startup_surface_diagnostic(driver, package_hint)
