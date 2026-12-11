@@ -1271,11 +1271,7 @@ export default function AutopilotPage() {
         setError("");
         applyJob(job);
         if (job.status === "failed") throw new TerminalAutopilotJobError(job.error || "Autopilot analysis failed");
-        if (["analyzed", "waiting_for_input", "superseded"].includes(job.status) && job.analysis) {
-          return job.checkpoint_stage === "ready_for_discovery"
-            ? { ...job.analysis, checkpoint_stage: job.checkpoint_stage }
-            : job.analysis;
-        }
+        if (["analyzed", "waiting_for_input", "superseded"].includes(job.status) && job.analysis) return job;
       } catch (err) {
         if (err instanceof TerminalAutopilotJobError) throw err;
         const status = (err as { response?: { status?: number } })?.response?.status;
@@ -1646,7 +1642,7 @@ export default function AutopilotPage() {
       applyJob(response.data);
       const completed = await pollAnalysis(response.data.job_id);
       await Promise.all([
-        continueFirstPass(response.data.job_id, completed, selectedTarget),
+        continueFirstPass(completed, selectedTarget),
         refreshReportTabs(selectedProjectId),
         refreshAutomation(response.data.job_id),
         refreshReport(response.data.job_id),
@@ -2169,17 +2165,26 @@ export default function AutopilotPage() {
     } catch (err) { setError(readableError(err, "Runtime discovery failed")); }
     finally { stopKeepalive(); setDiscoveryBusy(false); }
   };
-  const continueFirstPass = async (jobId: string, completed: Analysis, selectedTarget: ExecutionTarget) => {
-    if (completed.checkpoint_stage !== "ready_for_discovery") return;
+  const continueFirstPass = async (job: AnalysisJob, selectedTarget: ExecutionTarget) => {
+    const analysis = job.analysis;
+    if (!analysis || job.status === "superseded") return;
+    const requests = concreteCheckpointRequests(job.input_requests?.length ? job.input_requests : analysis.input_requests);
+    if (job.status === "waiting_for_input" && requests.some(isBlockingCheckpoint)) return;
+    const phase = job.phase || analysis.phase;
+    const plan = job.generation_plan || analysis.generation_plan;
+    const planPending = phase === "plan_pending_review" || plan?.status === "pending_review";
+    const readyForDiscovery = job.checkpoint_stage === "ready_for_discovery"
+      || analysis.checkpoint_stage === "ready_for_discovery" || job.stage === "ready_for_discovery";
+    if (!readyForDiscovery && !planPending && phase !== "plan_approved" && plan?.status !== "approved") return;
     if (selectedTarget.provider === "local_runner" && executionTargetIssue(selectedTarget)) {
       setContextNotice("Analysis is ready. Continue with discovery once your local Android device is online.");
       return;
     }
-    if (completed.phase === "plan_pending_review" || completed.generation_plan?.status === "pending_review") {
-      const approved = await apiClient.post<GenerationPlan>(`/autopilot/${jobId}/plan/approve`, {}, { timeout: 20000 });
+    if (planPending) {
+      const approved = await apiClient.post<GenerationPlan>(`/autopilot/${job.job_id}/plan/approve`, {}, { timeout: 20000 });
       setGenerationPlan(approved.data);
     }
-    await runDiscovery(jobId, undefined, selectedTarget);
+    await runDiscovery(job.job_id, undefined, selectedTarget);
   };
   const approvePlanAndDiscover = async (requestedJobId?: unknown) => {
     const jobId = typeof requestedJobId === "string" ? requestedJobId : analysis?.job_id;
@@ -2422,7 +2427,7 @@ export default function AutopilotPage() {
       applyJob(response.data);
       const completed = await pollAnalysis(response.data.job_id);
       await Promise.all([
-        continueFirstPass(response.data.job_id, completed, selectedTarget),
+        continueFirstPass(completed, selectedTarget),
         refreshReportTabs(selectedProjectId),
         refreshAutomation(response.data.job_id),
         refreshReport(response.data.job_id),
