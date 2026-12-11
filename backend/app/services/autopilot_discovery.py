@@ -1977,10 +1977,26 @@ class AutopilotDiscoveryService:
         }[code]
 
     @classmethod
+    def _can_reopen_observed_control(
+        cls, control: Optional[DiscoveredControl], *, verified_uat: bool = False,
+    ) -> bool:
+        if (
+            control is None or not control.clickable or cls._is_auth_entry_control(control.semantic_label)
+            or _SUBMISSION_LABEL.match(cls._normalize(control.semantic_label))
+        ):
+            return False
+        return bool(cls._eligible_navigation_controls(
+            [control], set(), transaction_context=True,
+            include_transaction_journeys=verified_uat, explore_named_uat_controls=verified_uat,
+        ))
+
+    @classmethod
     def _saved_navigation_routes(
         cls,
         screens: Mapping[str, DiscoveredScreen],
         transitions: Iterable[DiscoveredTransition],
+        *,
+        verified_uat: bool = False,
     ) -> dict[str, list[DiscoveredTransition]]:
         """Find recorded navigation that can be used to reach unfinished screens."""
         routes: dict[str, list[DiscoveredTransition]] = defaultdict(list)
@@ -2000,12 +2016,7 @@ class AutopilotDiscoveryService:
                 continue
             if edge.action == "tap":
                 control = next((item for item in source.controls if item.control_id == edge.control_id), None)
-                if (
-                    control is None or control.risk != "safe" or not control.clickable
-                    or not cls._eligible_navigation_controls([control], set(), transaction_context=True)
-                    or cls._is_auth_entry_control(control.semantic_label)
-                    or _SUBMISSION_LABEL.match(cls._normalize(control.semantic_label))
-                ):
+                if not cls._can_reopen_observed_control(control, verified_uat=verified_uat):
                     continue
             routes[source.screen_id].append(edge)
         return routes
@@ -2418,7 +2429,9 @@ class AutopilotDiscoveryService:
 
         def next_saved_hop(origin: DiscoveredScreen) -> Optional[DiscoveredTransition]:
             route_screens = {screen.screen_id: screen for screen in screens}
-            routes = self._saved_navigation_routes(route_screens, transitions)
+            routes = self._saved_navigation_routes(
+                route_screens, transitions, verified_uat=explore_named_uat_controls,
+            )
             visited_by_screen: dict[str, set[str]] = defaultdict(set)
             for screen_id, control_id in visited_edges:
                 visited_by_screen[screen_id].add(control_id)
@@ -3684,8 +3697,8 @@ class AutopilotDiscoveryService:
                                 route_control = None
                                 if saved_hop.action == "tap":
                                     route_control = next(item for item in current.controls if item.control_id == saved_hop.control_id)
-                                    if route_control.risk != "safe" or not self._eligible_navigation_controls(
-                                        [route_control], set(), transaction_context=True,
+                                    if not self._can_reopen_observed_control(
+                                        route_control, verified_uat=explore_named_uat_controls,
                                     ):
                                         raise LookupError("The observed route control is unavailable.")
                                     route_element = self._find_discovered_element(driver, route_control, AppiumBy)

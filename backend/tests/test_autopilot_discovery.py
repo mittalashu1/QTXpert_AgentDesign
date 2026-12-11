@@ -8,6 +8,7 @@ from app.schemas.autopilot import (
     AutopilotDiscoveryResult,
     DiscoveredControl,
     DiscoveredScreen,
+    DiscoveredTransition,
     DiscoveryLocator,
     RuntimePromptChoice,
 )
@@ -835,6 +836,18 @@ def test_unique_text_only_android_controls_support_post_login_navigation():
         previously_visited_controls=visited_elsewhere,
     )
     assert next_control.semantic_label == "Review transfer"
+    review = DiscoveredTransition(
+        from_screen_id="transfers", to_screen_id="review", control_id=next_control.control_id,
+        control_label=next_control.semantic_label,
+    )
+    screens = {
+        "transfers": DiscoveredScreen(screen_id="transfers", fingerprint="transfers", controls=controls),
+        "review": DiscoveredScreen(screen_id="review", fingerprint="review"),
+    }
+    assert not AutopilotDiscoveryService._saved_navigation_routes(screens, [review])
+    assert AutopilotDiscoveryService._saved_navigation_routes(screens, [review], verified_uat=True) == {
+        "transfers": [review],
+    }
 
 
 def test_persisted_mobile_hierarchy_redacts_input_values():
