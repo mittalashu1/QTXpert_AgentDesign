@@ -786,6 +786,30 @@ def test_text_only_login_cta_is_reachable_for_auth_checkpoint():
     assert max(locator.confidence for locator in login.locators) == pytest.approx(0.82)
 
 
+def test_unique_text_only_android_controls_support_post_login_navigation():
+    controls = AutopilotDiscoveryService.parse_controls(
+        """
+        <hierarchy>
+          <node package="com.qtx" class="android.widget.Button" text="Profile" clickable="true" />
+          <node package="com.qtx" class="android.widget.TextView" text="Profile" />
+          <node package="com.qtx" class="android.widget.Button" text="Transfers" clickable="true" />
+          <node package="com.qtx" class="android.widget.Button" text="Review transfer" clickable="true" />
+          <node package="com.qtx" class="android.widget.Button" text="Submit transfer" clickable="true" />
+          <node package="com.qtx" class="android.widget.Button" text="Help" clickable="true" bounds="[0,0][60,60]" />
+          <node package="com.qtx" class="android.widget.Button" text="Help" clickable="true" bounds="[0,60][60,120]" />
+        </hierarchy>
+        """
+    )
+    ordinary = AutopilotDiscoveryService._eligible_navigation_controls(controls, set())
+    isolated = AutopilotDiscoveryService._eligible_navigation_controls(
+        controls, set(), include_transaction_journeys=True, explore_named_uat_controls=True,
+    )
+
+    assert {control.semantic_label for control in ordinary} == {"Profile"}
+    assert {control.semantic_label for control in isolated} == {"Profile", "Transfers", "Review transfer"}
+    assert all('count(//*[@package="com.qtx"' in control.locators[0].value for control in isolated)
+
+
 def test_persisted_mobile_hierarchy_redacts_input_values():
     source = (
         '<hierarchy><node class="android.widget.EditText" text="qa@example.test" '

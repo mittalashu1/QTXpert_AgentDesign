@@ -13,7 +13,7 @@ import logging
 import re
 import time
 import xml.etree.ElementTree as ET
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional
@@ -88,6 +88,10 @@ _SAFE_NAVIGATION_PATTERNS = (
     re.compile(r"^(?:open|view|go to|show)\s+(?:account|accounts|cards|portfolio|investments|transactions|activity|rewards|offers|benefits|support|notifications|documents|services|products|overview|insights|security)$", re.I),
 )
 _TAB_POSITION = re.compile(r"\s+tab\s+\d+\s+of\s+\d+$", re.I)
+_TRANSACTION_REVIEW_NAVIGATION = re.compile(
+    r"^(?:view|review|preview)\s+(?:the\s+)?(?:transfer|transaction|payment|order|deposit|withdrawal)(?:\s+details)?$",
+    re.I,
+)
 _SUBMISSION_LABEL = re.compile(
     r"^(?:send|share|invite|call|dial|submit|confirm|authori[sz]e|approve|"
     r"delete|remove|erase|reset|sign out|log\s*out)\b",
@@ -898,6 +902,8 @@ class AutopilotDiscoveryService:
             return "safe", None
         if cls._is_transaction_navigation_entry(normalized):
             return "review", "Transaction module entry; map this screen only, never submit a transaction."
+        if _TRANSACTION_REVIEW_NAVIGATION.fullmatch(normalized):
+            return "review", "Transaction review can be mapped on a verified isolated UAT target."
         for term in _BLOCKED_TERMS:
             if re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", haystack):
                 return "blocked", f"Blocked business/destructive action matched: {term}"
@@ -1016,6 +1022,10 @@ class AutopilotDiscoveryService:
         seen: set[str] = set()
         recent_static_labels: list[str] = []
         class_positions: dict[str, int] = {}
+        clickable_android_labels = Counter(
+            (node.get("package"), node.get("class"), node.get("text"))
+            for node in root.iter() if node.get("clickable") == "true" and node.get("package") and node.get("text")
+        )
         for index, node in enumerate(root.iter()):
             attrs = {str(k): str(v) for k, v in node.attrib.items()}
             class_name = attrs.get("class", "")
@@ -1066,6 +1076,26 @@ class AutopilotDiscoveryService:
             # Do not create a text XPath from a value in an input widget.
             locator_attrs = {**attrs, "text": ""} if input_capable else attrs
             locators = cls._locators(locator_attrs)
+            risk, reason = cls._risk(label, attrs)
+            package = attrs.get("package", "")
+            visible_text = attrs.get("text", "")
+            quote = "'" if '"' in visible_text else '"'
+            if (
+                clickable and enabled and not input_capable and risk != "blocked"
+                and len(locators) == 1 and locators[0].strategy == "xpath"
+                and 0 < len(visible_text) <= 120 and quote not in visible_text
+                and re.fullmatch(r"[A-Za-z0-9_.$]+", package)
+                and re.fullmatch(r"[A-Za-z0-9_.$]+", class_name)
+                and clickable_android_labels[(package, class_name, visible_text)] == 1
+            ):
+                # Text-only Android controls are replayable when the exact
+                # label and class identify one clickable node in the AUT.
+                # Require uniqueness again in the live hierarchy at replay.
+                match = (
+                    f'//*[@package="{package}" and @class="{class_name}" '
+                    f'and @text={quote}{visible_text}{quote} and @clickable="true"]'
+                )
+                locators = [DiscoveryLocator(strategy="xpath", value=f"{match}[count({match})=1]", confidence=0.93)]
             if (input_capable or scrollable) and not locators and re.fullmatch(r"[A-Za-z0-9_.]+", class_name):
                 locators = [DiscoveryLocator(
                     strategy="xpath", value=f'(//*[@class="{class_name}"])[{class_positions[class_name]}]', confidence=0.95,
@@ -1083,7 +1113,6 @@ class AutopilotDiscoveryService:
             if control_id in seen:
                 continue
             seen.add(control_id)
-            risk, reason = cls._risk(label, attrs)
             controls.append(
                 DiscoveredControl(
                     control_id=control_id,
