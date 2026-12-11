@@ -2191,18 +2191,9 @@ class AutopilotSuiteService:
                 )
             return
 
-        terminator = getattr(driver, "terminate_app", None)
-        if callable(terminator):
-            try:
-                terminator(package)
-            except Exception as exc:
-                raise ProviderLifecycleUnavailable(
-                    f"The provider could not stop the app before resetting its prompt state ({type(exc).__name__})."
-                ) from exc
-        else:
-            raise ProviderLifecycleUnavailable(
-                "The provider cannot stop the app before resetting Android permission state."
-            )
+        # Android's package-manager clear stops the selected application as
+        # part of the reset. A separate Appium terminate call can falsely fail
+        # on devices that report PID 0 after the real app process exits.
         try:
             execute_script("mobile: clearApp", {"appId": package})
         except Exception as exc:

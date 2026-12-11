@@ -26,6 +26,7 @@ from app.schemas.autopilot import (
     AutopilotSuiteTestResult,
     DiscoveredControl,
     DiscoveredScreen,
+    DiscoveredTransition,
     DiscoveryLocator,
     QTXTestIR,
 )
@@ -440,6 +441,9 @@ class AutopilotWebService:
         ]))
         module_urls = {urldefrag(screen.url)[0] for screen in screens if screen.url and screen.in_requested_scope}
         probed_controls = {f"{edge.from_screen_id}:{edge.control_id}" for edge in transitions if edge.action == "tap"}
+        link_targets: dict[str, dict[str, str]] = {}
+        observed_pages: dict[str, DiscoveredScreen] = {}
+        pending_links: dict[str, list[tuple[str, DiscoveredControl]]] = {}
         actions = 0
         authenticated = False
         stop_override: Optional[str] = None
@@ -475,12 +479,16 @@ class AutopilotWebService:
                 # Normalize unlabeled/generated login fields before computing
                 # the screen fingerprint. This makes authentication a
                 # first-class, login-first checkpoint for web targets too.
-                controls = self._ensure_auth_input_semantics(await self._controls(page, modules, in_scope=in_scope))
+                page_links: dict[str, str] = {}
+                controls = self._ensure_auth_input_semantics(
+                    await self._controls(page, modules, in_scope=in_scope, link_targets=page_links)
+                )
                 fingerprint = hashlib.sha256(
                     f"{page.url}|{title}|{','.join(item.control_id for item in controls)}".encode("utf-8")
                 ).hexdigest()
                 existing = next((item for item in screens if item.fingerprint == fingerprint), None)
                 if existing is not None:
+                    link_targets[existing.screen_id] = page_links
                     existing.in_requested_scope = existing.in_requested_scope or in_scope
                     existing.observed_issues = list(dict.fromkeys([*existing.observed_issues, *issues]))
                     # The immediate post-auth capture is intentionally
@@ -540,6 +548,7 @@ class AutopilotWebService:
                     controls=controls,
                 )
                 screens.append(screen)
+                link_targets[screen_id] = page_links
                 return screen, False
 
             rejected_sign_ins: dict[str, str] = {}
@@ -615,22 +624,33 @@ class AutopilotWebService:
                     return current, "Authentication has more than three sequential checkpoints; continue under supervision."
                 return current, None
 
-            async def queue_links(current: DiscoveredScreen) -> None:
+            def record_link(source_id: str, control: DiscoveredControl, destination: DiscoveredScreen) -> None:
+                key = f"{source_id}:{control.control_id}"
+                if key in probed_controls:
+                    return
+                probed_controls.add(key)
+                transitions.append(DiscoveredTransition(
+                    from_screen_id=source_id, to_screen_id=destination.screen_id, control_id=control.control_id,
+                    control_label=control.semantic_label, duplicate_state=source_id == destination.screen_id,
+                ))
+
+            def queue_links(current: DiscoveredScreen) -> None:
                 nonlocal actions
-                links = await page.locator("a[href]:visible").evaluate_all(
-                    "els => els.map(a => ({href: a.href, text: (a.innerText || a.getAttribute('aria-label') || '').trim()}))"
-                )
                 link_items: list[tuple[str, str]] = []
-                for link in links:
-                    href = str(link.get("href") or "")
-                    label = str(link.get("text") or "")
-                    if not href or not _scope_allows_link(modules, page.url, href, label, inside=current.in_requested_scope):
+                targets = link_targets.get(current.screen_id, {})
+                for control in current.controls:
+                    href = targets.get(control.control_id)
+                    if not href:
                         continue
-                    href = urldefrag(href)[0]
+                    label = control.semantic_label
                     if modules and (matches_module(modules, label, _module_route(href)) or not is_transit(label)):
                         module_urls.add(href)
-                    risk, _ = _blocked_label(label, href)
-                    if risk == "safe" and href not in visited and href not in queue:
+                    if any(locator.confidence >= 0.90 for locator in control.locators):
+                        if href in observed_pages:
+                            record_link(current.screen_id, control, observed_pages[href])
+                        else:
+                            pending_links.setdefault(href, []).append((current.screen_id, control))
+                    if href not in visited and href not in queue:
                         link_items.append((href, label))
                 # Visit sign-in/account links before the rest of the
                 # public site so authentication is always the first
@@ -639,8 +659,9 @@ class AutopilotWebService:
                 for href, _label in link_items:
                     if actions >= request.max_actions:
                         break
-                    queue.append(urldefrag(href)[0])
-                    actions += 1
+                    if href not in queue:
+                        queue.append(href)
+                        actions += 1
 
             window = self.settings.AUTOPILOT_DISCOVERY_TIMEOUT_SECONDS
             crawl_deadline = started + window - min(30, window / 4)
@@ -662,18 +683,25 @@ class AutopilotWebService:
                             continue
                         status_code = response.status if response is not None else None
                         current, _ = await append_screen(status_code=status_code)
+                        if (status_code is None or status_code < 400) and urldefrag(page.url)[0] == current_url:
+                            observed_pages[current_url] = current
+                            for source_id, link in pending_links.pop(current_url, []):
+                                record_link(source_id, link, current)
                         if status_code is not None and status_code >= 400:
                             warnings.append(f"{page.url} returned HTTP {status_code}")
                         if request.observe_only:
                             break
 
+                        before_sign_in = current
                         current, auth_reason = await follow_sign_in(current)
                         stop_override = stop_override or auth_reason
                         if not _same_origin(target_url, page.url):
                             continue
                         # Links already added to the queue counted against
                         # this batch's action budget. Finish visiting them.
-                        await queue_links(current)
+                        queue_links(before_sign_in)
+                        if current.screen_id != before_sign_in.screen_id:
+                            queue_links(current)
                         auth_submit = self._auth_submit_control(current.controls, include_disabled=True) if auth_reason else None
 
                         # Links do not represent the whole UI. Probe every
@@ -684,6 +712,8 @@ class AutopilotWebService:
                             if actions >= request.max_actions or len(screens) >= screen_limit or time.perf_counter() >= crawl_deadline:
                                 break
                             if not self._safe_probe_control(control):
+                                continue
+                            if control.control_id in link_targets.get(current.screen_id, {}):
                                 continue
                             if auth_submit and control.control_id == auth_submit.control_id:
                                 continue
@@ -725,10 +755,12 @@ class AutopilotWebService:
                                     }
                                 )
                                 if _same_origin(target_url, page.url) and self._sign_in_fields(probe_screen.controls):
+                                    before_sign_in = probe_screen
                                     probe_screen, auth_reason = await follow_sign_in(probe_screen)
                                     stop_override = stop_override or auth_reason
-                                    if not auth_reason:
-                                        await queue_links(probe_screen)
+                                    queue_links(before_sign_in)
+                                    if probe_screen.screen_id != before_sign_in.screen_id:
+                                        queue_links(probe_screen)
                                 if probe_screen.url and _same_origin(target_url, probe_screen.url):
                                     normalized_probe_url = urldefrag(probe_screen.url)[0]
                                     if normalized_probe_url not in visited and normalized_probe_url not in queue:
@@ -848,6 +880,7 @@ class AutopilotWebService:
                     opened_sign_in = True
                     continue
                 break
+            opened_sign_in = True
             field_ids = {item.control_id for item in fields}
             observed = next((screen for screen in discovery.screens
                 if screen.url == page.url and field_ids.issubset({item.control_id for item in screen.controls})), None)
@@ -905,6 +938,7 @@ class AutopilotWebService:
         sign_in_observed = bool(discovery and any(
             self._sign_in_fields(screen.controls) for screen in discovery.screens
         ))
+        screens = {screen.screen_id: screen for screen in discovery.screens} if discovery else {}
         signed_in_storage: dict | None = None
         async with self._playwright_context() as (manager, browser):
             for test in tests:
@@ -929,7 +963,9 @@ class AutopilotWebService:
                     test.requires_auth
                     or any(step.action == "fill" and not step.value for step in test.steps)
                 )
-                destination = test.page_url if test.page_url in eligible_pages and test.page_url != target_url else None
+                first_screen = next((screens[step.screen_id] for step in test.steps if step.screen_id in screens), None)
+                start_url = first_screen.url if first_screen and first_screen.url else test.page_url
+                destination = start_url if start_url in eligible_pages and start_url != target_url else None
                 if destination and sign_in_observed:
                     sensitive_case = True
                 if sensitive_case:
@@ -1019,6 +1055,7 @@ class AutopilotWebService:
                             "assert_visible",
                             "assert_text",
                             "assert_url",
+                            "assert_value",
                             "fill",
                             "clear",
                             "select",
@@ -1026,6 +1063,15 @@ class AutopilotWebService:
                         }:
                             raise AssertionError(f"Website runner cannot validate action: {step.action}")
                         if step.action == "assert_validation_feedback":
+                            if step.locator_strategy == "css" and step.locator_value:
+                                field = page.locator(step.locator_value)
+                                if await field.count() != 1 or not await field.is_visible():
+                                    raise AssertionError(f"The validation field is missing or ambiguous: {step.target}")
+                                if await field.evaluate(
+                                    "el => el.getAttribute('aria-invalid') === 'true' || Boolean(el.validationMessage)"
+                                ):
+                                    continue
+                                raise AssertionError(f"No field-level validation feedback was observed for {step.target}.")
                             # Look for an explicit validation affordance rather
                             # than treating a successful DOM interaction as a
                             # pass.  Missing feedback is a useful, actionable
@@ -1053,6 +1099,14 @@ class AutopilotWebService:
                             await element.click(timeout=10000)
                             if not _same_origin(target_url, page.url):
                                 raise AssertionError("Journey navigated outside the selected website")
+                            expected_screen = screens.get(step.expected_resulting_screen_id or "")
+                            if expected_screen and expected_screen.url and page.url != expected_screen.url:
+                                try:
+                                    await page.wait_for_url(
+                                        lambda url: url == expected_screen.url, wait_until="domcontentloaded", timeout=5000,
+                                    )
+                                except Exception:
+                                    raise AssertionError(f"{step.target} did not open its observed destination.") from None
                         elif step.action == "fill":
                             value = step.value or input_values.get(step.input_key or "")
                             if value is None or not str(value).strip():
@@ -1065,6 +1119,14 @@ class AutopilotWebService:
                             await element.evaluate("el => el.blur()")
                         elif step.action == "clear":
                             await element.fill("")
+                        elif step.action == "assert_value":
+                            value = step.value or input_values.get(step.input_key or "")
+                            observed = await element.evaluate(
+                                "el => ({value: el.isContentEditable ? el.innerText : el.value, "
+                                "invalid: el.getAttribute('aria-invalid') === 'true' || el.validity?.valid === false})"
+                            )
+                            if value is None or observed["value"] != value or observed["invalid"]:
+                                raise AssertionError(f"{step.target} did not retain the test input in a valid state.")
                         elif step.action == "select":
                             option = str(step.value or "").strip()
                             if not option:
@@ -1210,7 +1272,10 @@ class AutopilotWebService:
             tests=results,
         )
 
-    async def _controls(self, page: Any, modules: list[str] | None = None, *, in_scope: bool = False) -> list[DiscoveredControl]:
+    async def _controls(
+        self, page: Any, modules: list[str] | None = None, *, in_scope: bool = False,
+        link_targets: dict[str, str] | None = None,
+    ) -> list[DiscoveredControl]:
         elements = await page.locator('h1,a,button,input,select,textarea,[role=button],[role=tab],[contenteditable="true"]').all()
         controls: list[DiscoveredControl] = []
         seen: set[str] = set()
@@ -1232,6 +1297,7 @@ class AutopilotWebService:
                             tag: el.tagName.toLowerCase(),
                             aria: labelledBy || el.getAttribute("aria-label") || "",
                             label,
+                            linkUrl: el.tagName === "A" && el.hasAttribute("href") ? el.href : "",
                             editable: el.isContentEditable || false,
                             readOnly: el.readOnly === true,
                             globalNavigation: Boolean(el.closest('header, nav, [role=navigation], [role=tablist], [role=tab]')),
@@ -1272,10 +1338,11 @@ class AutopilotWebService:
                 elif input_type == "email" and label.strip().lower() in {"input", "email"}:
                     label = "User ID / email"
                 href = await element.get_attribute("href") or ""
+                link_url = observed["linkUrl"]
                 role = await element.get_attribute("role")
                 clickable = tag in {"a", "button"} or input_button or role in {"button", "tab"}
                 if modules and href:
-                    if not _scope_allows_link(modules, page.url, urljoin(page.url, href), label, inside=in_scope):
+                    if not _scope_allows_link(modules, page.url, link_url, label, inside=in_scope):
                         continue
                 elif modules and clickable and observed["globalNavigation"]:
                     if not scope_allows_navigation(modules, label, inside=in_scope, global_navigation=True):
@@ -1285,7 +1352,7 @@ class AutopilotWebService:
                 if control_id in seen:
                     continue
                 seen.add(control_id)
-                risk, reason = _blocked_label(label, href)
+                risk, reason = _blocked_label(label, link_url or href)
                 if element_id:
                     locator_value = _safe_css(element_id)
                     locator_confidence = 0.95
@@ -1303,6 +1370,16 @@ class AutopilotWebService:
                 else:
                     locator_value = f"{tag}"
                     locator_confidence = 0.55
+                if link_url and not href.startswith("#") and risk == "safe":
+                    absolute_url = urldefrag(link_url)[0]
+                    if _same_origin(page.url, absolute_url) and (
+                        not modules or _scope_allows_link(modules, page.url, absolute_url, label, inside=in_scope)
+                    ):
+                        if locator_confidence >= 0.82:
+                            unique = await page.locator(locator_value).count() == 1
+                            locator_confidence = max(locator_confidence, 0.93) if unique else 0.82
+                        if link_targets is not None:
+                            link_targets[control_id] = absolute_url
                 controls.append(
                     DiscoveredControl(
                         control_id=control_id,

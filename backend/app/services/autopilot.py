@@ -71,7 +71,7 @@ from app.services.appium_compat import (
 )
 from app.services.autopilot_context import default_context, get_profile, sanitize_target_url
 from app.services.autopilot_labels import input_probe_guidance, observed_journey_label, observed_page_label
-from app.services.autopilot_ir import is_blocking_input_request
+from app.services.autopilot_ir import OPEN_OBSERVED_WEB_PAGE, is_blocking_input_request
 from app.services.autopilot_research import AutopilotResearchService
 from app.services.browserstack_errors import upload_error_message
 from app.services.autopilot_scope import (
@@ -3173,6 +3173,12 @@ class AutopilotPrototypeService:
         def normalized_checkpoint_label(value: str | None) -> str:
             return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold())).strip()
 
+        web_entry_screens: dict[str, str] = {}
+        if discovery.target_kind == "web":
+            for screen in screens:
+                if screen.url:
+                    web_entry_screens.setdefault(screen.url, screen.screen_id)
+
         for screen_index, screen in enumerate(screens, start=1):
             screen_label = cls._runtime_screen_label(screen, screen_index)
             journey_label = screen.journey or observed_journey_label(screen, screen_index)
@@ -3189,7 +3195,10 @@ class AutopilotPrototypeService:
             if anchor is None and named_controls:
                 anchor = named_controls[0]
             anchor_label = anchor.semantic_label if anchor else None
-            navigation = ["Launch application", *paths.get(screen.screen_id, [])]
+            direct_web_entry = screen.url and web_entry_screens.get(screen.url) == screen.screen_id
+            navigation = (
+                [OPEN_OBSERVED_WEB_PAGE] if direct_web_entry else ["Launch application", *paths.get(screen.screen_id, [])]
+            )
 
             visible_labels = {AutopilotDiscoveryService._normalize(item.semantic_label) for item in screen.controls}
             source_tabs = AutopilotDiscoveryService._active_tab_labels(screen.controls)
@@ -3719,15 +3728,15 @@ class AutopilotPrototypeService:
                 merged.append(test)
                 seen_titles.add(key)
         queue_order = list(queues.values())
+        seen_runtime_ids: set[str] = set()
         while any(queue_order):
             for queue in queue_order:
                 if not queue:
                     continue
                 test = queue.pop(0)
-                key = re.sub(r"\W+", " ", test.title.lower()).strip()
-                if key and key not in seen_titles:
+                if test.id not in seen_runtime_ids:
                     merged.append(test)
-                    seen_titles.add(key)
+                    seen_runtime_ids.add(test.id)
         merged = cls._filter_tests_for_requested_scope(merged, analysis.scope.requested_test_types)
         existing_prompt_keys = {test.id for test in merged}
         merged.extend(test for test in prompt_tests if test.id not in existing_prompt_keys)

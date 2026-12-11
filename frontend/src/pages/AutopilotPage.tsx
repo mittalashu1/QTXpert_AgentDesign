@@ -1271,7 +1271,11 @@ export default function AutopilotPage() {
         setError("");
         applyJob(job);
         if (job.status === "failed") throw new TerminalAutopilotJobError(job.error || "Autopilot analysis failed");
-        if (["analyzed", "waiting_for_input", "superseded"].includes(job.status) && job.analysis) return job.analysis;
+        if (["analyzed", "waiting_for_input", "superseded"].includes(job.status) && job.analysis) {
+          return job.checkpoint_stage === "ready_for_discovery"
+            ? { ...job.analysis, checkpoint_stage: job.checkpoint_stage }
+            : job.analysis;
+        }
       } catch (err) {
         if (err instanceof TerminalAutopilotJobError) throw err;
         const status = (err as { response?: { status?: number } })?.response?.status;
@@ -1641,8 +1645,13 @@ export default function AutopilotPage() {
       }
       applyJob(response.data);
       const completed = await pollAnalysis(response.data.job_id);
-      await refreshAutomation(response.data.job_id); await refreshReport(response.data.job_id); await refreshWorkflow(response.data.job_id); await refreshReportTabs(selectedProjectId);
-      await continueFirstPass(response.data.job_id, completed, selectedTarget);
+      await Promise.all([
+        continueFirstPass(response.data.job_id, completed, selectedTarget),
+        refreshReportTabs(selectedProjectId),
+        refreshAutomation(response.data.job_id),
+        refreshReport(response.data.job_id),
+        refreshWorkflow(response.data.job_id),
+      ]);
     } catch (err) {
       const duplicate = duplicateReportTabDetails(err);
       if (duplicate && surfaceAction === "ask") {
@@ -2017,10 +2026,10 @@ export default function AutopilotPage() {
         await refreshAutomation(analysis.job_id);
         await refreshReport(analysis.job_id);
         await refreshWorkflow(analysis.job_id);
-        if (!latestPending && discoveryVerifiedForExecution(resumedDiscovery)) {
-          if (runSafeSmokeOnly) await runSmoke(analysis.job_id, selectedTarget);
-          else await runSuite(analysis.job_id, { target: selectedTarget });
-        } else if (!runSafeSmokeOnly && !latestPending && discoverySupportsPromptReplay(resumedDiscovery, analysis.tests)) {
+        if (discoveryVerifiedForExecution(resumedDiscovery)) {
+          if (!runSafeSmokeOnly) await runSuite(analysis.job_id, { target: selectedTarget });
+          else if (!latestPending) await runSmoke(analysis.job_id, selectedTarget);
+        } else if (!runSafeSmokeOnly && discoverySupportsPromptReplay(resumedDiscovery, analysis.tests)) {
           await runSuite(analysis.job_id, { bucket: "permissions", target: selectedTarget });
         }
         if (!discoveryReady && !latestPending) setContextNotice("Setup validated. Runtime Discovery is continuing in the background; refresh this tab to see its evidence.");
@@ -2412,9 +2421,13 @@ export default function AutopilotPage() {
       setDiscovery(null); setAutomation(null); setSuite(null);
       applyJob(response.data);
       const completed = await pollAnalysis(response.data.job_id);
-      await refreshAutomation(response.data.job_id); await refreshReport(response.data.job_id); await refreshWorkflow(response.data.job_id);
-      await refreshReportTabs(selectedProjectId);
-      await continueFirstPass(response.data.job_id, completed, selectedTarget);
+      await Promise.all([
+        continueFirstPass(response.data.job_id, completed, selectedTarget),
+        refreshReportTabs(selectedProjectId),
+        refreshAutomation(response.data.job_id),
+        refreshReport(response.data.job_id),
+        refreshWorkflow(response.data.job_id),
+      ]);
     } catch (err) { setError(readableError(err, "Autopilot rerun failed")); }
     finally { stopKeepalive(); setBusy(false); }
   };
