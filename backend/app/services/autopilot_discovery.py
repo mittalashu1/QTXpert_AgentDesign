@@ -1419,8 +1419,9 @@ class AutopilotDiscoveryService:
             directions.append("right")
         return directions or ["down"]
 
-    @staticmethod
+    @classmethod
     def _scroll_forward(
+        cls,
         driver: Any,
         direction: str = "down",
         *,
@@ -1454,12 +1455,26 @@ class AutopilotDiscoveryService:
             left, top, right, bottom = map(int, match.groups())
             right, bottom = min(width, right), min(height, bottom)
             if right - left >= 32 and bottom - top >= 32:
-                rectangles.append((left, top, right - left, bottom - top))
+                rectangles.append((left, top, right - left, bottom - top, control))
         execute_script = getattr(driver, "execute_script", None)
         if callable(execute_script):
             if rectangles:
-                left, top, area_width, area_height = max(rectangles, key=lambda rect: rect[2] * rect[3])
+                left, top, area_width, area_height, container = max(rectangles, key=lambda rect: rect[2] * rect[3])
                 gesture_bounds = {"left": left, "top": top, "width": area_width, "height": area_height}
+                if container.locators and container.class_name.startswith("android."):
+                    from appium.webdriver.common.appiumby import AppiumBy
+
+                    try:
+                        element = cls._find_discovered_element(driver, container, AppiumBy)
+                        if element.id:
+                            # Some Android devices ignore a coordinate gesture
+                            # even inside the correct ScrollView bounds.
+                            result = execute_script("mobile: scrollGesture", {
+                                "elementId": element.id, "direction": direction, "percent": 0.75,
+                            })
+                            return result is not False
+                    except Exception:
+                        pass
             elif direction == "right":
                 gesture_bounds = {
                     "left": max(0, int(width * 0.12)),

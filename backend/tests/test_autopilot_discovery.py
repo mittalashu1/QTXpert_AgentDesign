@@ -536,6 +536,27 @@ def test_scroll_gesture_uses_observed_container_bounds():
     })]
 
 
+def test_scroll_gesture_targets_the_observed_android_container_when_available():
+    observed = []
+    driver = SimpleNamespace(
+        get_window_size=lambda: {"width": 720, "height": 1600},
+        find_elements=lambda strategy, selector: (
+            [SimpleNamespace(id="scroll-container")] if (strategy, selector) == ("id", "qa:id/results") else []
+        ),
+        execute_script=lambda command, arguments: observed.append((command, arguments)) or False,
+    )
+    container = DiscoveredControl(
+        control_id="scroll", semantic_label="Results list", class_name="android.widget.ScrollView",
+        bounds="[27,489][693,1476]", scrollable=True,
+        locators=[DiscoveryLocator(strategy="id", value="qa:id/results", confidence=0.97)],
+    )
+
+    assert AutopilotDiscoveryService._scroll_forward(driver, controls=[container]) is False
+    assert observed == [("mobile: scrollGesture", {
+        "elementId": "scroll-container", "direction": "down", "percent": 0.75,
+    })]
+
+
 def test_scroll_viewport_preserves_new_clickable_controls():
     first_view = [
         DiscoveredControl(control_id=f"control-{index}", semantic_label=f"Item {name}", clickable=True)
