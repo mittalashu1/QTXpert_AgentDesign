@@ -13,7 +13,7 @@ import logging
 import re
 import time
 import xml.etree.ElementTree as ET
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional
@@ -88,6 +88,10 @@ _SAFE_NAVIGATION_PATTERNS = (
     re.compile(r"^(?:open|view|go to|show)\s+(?:account|accounts|cards|portfolio|investments|transactions|activity|rewards|offers|benefits|support|notifications|documents|services|products|overview|insights|security)$", re.I),
 )
 _TAB_POSITION = re.compile(r"\s+tab\s+\d+\s+of\s+\d+$", re.I)
+_TRANSACTION_REVIEW_NAVIGATION = re.compile(
+    r"^(?:view|review|preview)\s+(?:the\s+)?(?:transfer|transaction|payment|order|deposit|withdrawal)(?:\s+details)?$",
+    re.I,
+)
 _SUBMISSION_LABEL = re.compile(
     r"^(?:send|share|invite|call|dial|submit|confirm|authori[sz]e|approve|"
     r"delete|remove|erase|reset|sign out|log\s*out)\b",
@@ -898,6 +902,8 @@ class AutopilotDiscoveryService:
             return "safe", None
         if cls._is_transaction_navigation_entry(normalized):
             return "review", "Transaction module entry; map this screen only, never submit a transaction."
+        if _TRANSACTION_REVIEW_NAVIGATION.fullmatch(normalized):
+            return "review", "Transaction review can be mapped on a verified isolated UAT target."
         for term in _BLOCKED_TERMS:
             if re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", haystack):
                 return "blocked", f"Blocked business/destructive action matched: {term}"
@@ -1016,6 +1022,10 @@ class AutopilotDiscoveryService:
         seen: set[str] = set()
         recent_static_labels: list[str] = []
         class_positions: dict[str, int] = {}
+        clickable_android_labels = Counter(
+            (node.get("package"), node.get("class"), node.get("text"))
+            for node in root.iter() if node.get("clickable") == "true" and node.get("package") and node.get("text")
+        )
         for index, node in enumerate(root.iter()):
             attrs = {str(k): str(v) for k, v in node.attrib.items()}
             class_name = attrs.get("class", "")
@@ -1066,6 +1076,26 @@ class AutopilotDiscoveryService:
             # Do not create a text XPath from a value in an input widget.
             locator_attrs = {**attrs, "text": ""} if input_capable else attrs
             locators = cls._locators(locator_attrs)
+            risk, reason = cls._risk(label, attrs)
+            package = attrs.get("package", "")
+            visible_text = attrs.get("text", "")
+            quote = "'" if '"' in visible_text else '"'
+            if (
+                clickable and enabled and not input_capable and risk != "blocked"
+                and len(locators) == 1 and locators[0].strategy == "xpath"
+                and 0 < len(visible_text) <= 120 and quote not in visible_text
+                and re.fullmatch(r"[A-Za-z0-9_.$]+", package)
+                and re.fullmatch(r"[A-Za-z0-9_.$]+", class_name)
+                and clickable_android_labels[(package, class_name, visible_text)] == 1
+            ):
+                # Text-only Android controls are replayable when the exact
+                # label and class identify one clickable node in the AUT.
+                # Require uniqueness again in the live hierarchy at replay.
+                match = (
+                    f'//*[@package="{package}" and @class="{class_name}" '
+                    f'and @text={quote}{visible_text}{quote} and @clickable="true"]'
+                )
+                locators = [DiscoveryLocator(strategy="xpath", value=f"{match}[count({match})=1]", confidence=0.93)]
             if (input_capable or scrollable) and not locators and re.fullmatch(r"[A-Za-z0-9_.]+", class_name):
                 locators = [DiscoveryLocator(
                     strategy="xpath", value=f'(//*[@class="{class_name}"])[{class_positions[class_name]}]', confidence=0.95,
@@ -1083,7 +1113,6 @@ class AutopilotDiscoveryService:
             if control_id in seen:
                 continue
             seen.add(control_id)
-            risk, reason = cls._risk(label, attrs)
             controls.append(
                 DiscoveredControl(
                     control_id=control_id,
@@ -1305,6 +1334,7 @@ class AutopilotDiscoveryService:
         transaction_context: bool = False,
         explore_named_uat_controls: bool = False,
         observed_tabs: Iterable[str] = (),
+        previously_visited_controls: Iterable[str] = (),
     ) -> Optional[DiscoveredControl]:
         candidates = cls._eligible_navigation_controls(
             controls, visited, include_transaction_journeys=include_transaction_journeys,
@@ -1313,6 +1343,7 @@ class AutopilotDiscoveryService:
         if not candidates:
             return None
         visited_tabs = set(observed_tabs)
+        visited_controls = set(previously_visited_controls)
 
         def navigation_priority(control: DiscoveredControl) -> int:
             if not explore_named_uat_controls:
@@ -1329,6 +1360,9 @@ class AutopilotDiscoveryService:
         candidates.sort(key=lambda item: (
             0 if cls._is_auth_entry_control(item.semantic_label) else 1,
             0 if cls._normalize(item.semantic_label) == "scrim" else 1,
+            # Try controls revealed by this viewport before leaving it through
+            # an unchanged tab already exercised on another screen.
+            item.control_id in visited_controls,
             navigation_priority(item),
             1 if explore_named_uat_controls and item.risk != "safe" else 0,
             -max(locator.confidence for locator in item.locators),
@@ -1390,8 +1424,9 @@ class AutopilotDiscoveryService:
             directions.append("right")
         return directions or ["down"]
 
-    @staticmethod
+    @classmethod
     def _scroll_forward(
+        cls,
         driver: Any,
         direction: str = "down",
         *,
@@ -1425,12 +1460,26 @@ class AutopilotDiscoveryService:
             left, top, right, bottom = map(int, match.groups())
             right, bottom = min(width, right), min(height, bottom)
             if right - left >= 32 and bottom - top >= 32:
-                rectangles.append((left, top, right - left, bottom - top))
+                rectangles.append((left, top, right - left, bottom - top, control))
         execute_script = getattr(driver, "execute_script", None)
         if callable(execute_script):
             if rectangles:
-                left, top, area_width, area_height = max(rectangles, key=lambda rect: rect[2] * rect[3])
+                left, top, area_width, area_height, container = max(rectangles, key=lambda rect: rect[2] * rect[3])
                 gesture_bounds = {"left": left, "top": top, "width": area_width, "height": area_height}
+                if container.locators and container.class_name.startswith("android."):
+                    from appium.webdriver.common.appiumby import AppiumBy
+
+                    try:
+                        element = cls._find_discovered_element(driver, container, AppiumBy)
+                        if element.id:
+                            # Some Android devices ignore a coordinate gesture
+                            # even inside the correct ScrollView bounds.
+                            result = execute_script("mobile: scrollGesture", {
+                                "elementId": element.id, "direction": direction, "percent": 0.75,
+                            })
+                            return result is not False
+                    except Exception:
+                        pass
             elif direction == "right":
                 gesture_bounds = {
                     "left": max(0, int(width * 0.12)),
@@ -1928,10 +1977,26 @@ class AutopilotDiscoveryService:
         }[code]
 
     @classmethod
+    def _can_reopen_observed_control(
+        cls, control: Optional[DiscoveredControl], *, verified_uat: bool = False,
+    ) -> bool:
+        if (
+            control is None or not control.clickable or cls._is_auth_entry_control(control.semantic_label)
+            or _SUBMISSION_LABEL.match(cls._normalize(control.semantic_label))
+        ):
+            return False
+        return bool(cls._eligible_navigation_controls(
+            [control], set(), transaction_context=True,
+            include_transaction_journeys=verified_uat, explore_named_uat_controls=verified_uat,
+        ))
+
+    @classmethod
     def _saved_navigation_routes(
         cls,
         screens: Mapping[str, DiscoveredScreen],
         transitions: Iterable[DiscoveredTransition],
+        *,
+        verified_uat: bool = False,
     ) -> dict[str, list[DiscoveredTransition]]:
         """Find recorded navigation that can be used to reach unfinished screens."""
         routes: dict[str, list[DiscoveredTransition]] = defaultdict(list)
@@ -1951,12 +2016,7 @@ class AutopilotDiscoveryService:
                 continue
             if edge.action == "tap":
                 control = next((item for item in source.controls if item.control_id == edge.control_id), None)
-                if (
-                    control is None or control.risk != "safe" or not control.clickable
-                    or not cls._eligible_navigation_controls([control], set(), transaction_context=True)
-                    or cls._is_auth_entry_control(control.semantic_label)
-                    or _SUBMISSION_LABEL.match(cls._normalize(control.semantic_label))
-                ):
+                if not cls._can_reopen_observed_control(control, verified_uat=verified_uat):
                     continue
             routes[source.screen_id].append(edge)
         return routes
@@ -2360,6 +2420,13 @@ class AutopilotDiscoveryService:
             )]
 
         def pending_controls(screen: DiscoveredScreen, visited: set[str]) -> list[DiscoveredControl]:
+            # Sign-in submits belong to the authentication flow. A refreshed
+            # button can have a different control ID once the keyboard closes.
+            # Do not count that as unvisited navigation after handling login.
+            if self._credential_controls(screen):
+                submit = self._auth_submit_control(screen.controls, include_disabled=True)
+                if submit:
+                    visited = visited | {submit.control_id}
             return self._eligible_navigation_controls(
                 scoped_controls(screen), visited,
                 include_transaction_journeys=request.include_transaction_journeys,
@@ -2369,7 +2436,9 @@ class AutopilotDiscoveryService:
 
         def next_saved_hop(origin: DiscoveredScreen) -> Optional[DiscoveredTransition]:
             route_screens = {screen.screen_id: screen for screen in screens}
-            routes = self._saved_navigation_routes(route_screens, transitions)
+            routes = self._saved_navigation_routes(
+                route_screens, transitions, verified_uat=explore_named_uat_controls,
+            )
             visited_by_screen: dict[str, set[str]] = defaultdict(set)
             for screen_id, control_id in visited_edges:
                 visited_by_screen[screen_id].add(control_id)
@@ -3523,6 +3592,7 @@ class AutopilotDiscoveryService:
                         transaction_context=current.screen_id in transaction_screen_ids,
                         explore_named_uat_controls=explore_named_uat_controls,
                         observed_tabs={label for screen in screens for label in self._active_tab_labels(screen.controls)},
+                        previously_visited_controls={control_id for _, control_id in visited_edges},
                     )
                     if control is None:
                         # A large portion of mobile navigation is hidden below
@@ -3634,8 +3704,8 @@ class AutopilotDiscoveryService:
                                 route_control = None
                                 if saved_hop.action == "tap":
                                     route_control = next(item for item in current.controls if item.control_id == saved_hop.control_id)
-                                    if route_control.risk != "safe" or not self._eligible_navigation_controls(
-                                        [route_control], set(), transaction_context=True,
+                                    if not self._can_reopen_observed_control(
+                                        route_control, verified_uat=explore_named_uat_controls,
                                     ):
                                         raise LookupError("The observed route control is unavailable.")
                                     route_element = self._find_discovered_element(driver, route_control, AppiumBy)

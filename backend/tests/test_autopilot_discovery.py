@@ -8,6 +8,7 @@ from app.schemas.autopilot import (
     AutopilotDiscoveryResult,
     DiscoveredControl,
     DiscoveredScreen,
+    DiscoveredTransition,
     DiscoveryLocator,
     RuntimePromptChoice,
 )
@@ -536,6 +537,27 @@ def test_scroll_gesture_uses_observed_container_bounds():
     })]
 
 
+def test_scroll_gesture_targets_the_observed_android_container_when_available():
+    observed = []
+    driver = SimpleNamespace(
+        get_window_size=lambda: {"width": 720, "height": 1600},
+        find_elements=lambda strategy, selector: (
+            [SimpleNamespace(id="scroll-container")] if (strategy, selector) == ("id", "qa:id/results") else []
+        ),
+        execute_script=lambda command, arguments: observed.append((command, arguments)) or False,
+    )
+    container = DiscoveredControl(
+        control_id="scroll", semantic_label="Results list", class_name="android.widget.ScrollView",
+        bounds="[27,489][693,1476]", scrollable=True,
+        locators=[DiscoveryLocator(strategy="id", value="qa:id/results", confidence=0.97)],
+    )
+
+    assert AutopilotDiscoveryService._scroll_forward(driver, controls=[container]) is False
+    assert observed == [("mobile: scrollGesture", {
+        "elementId": "scroll-container", "direction": "down", "percent": 0.75,
+    })]
+
+
 def test_scroll_viewport_preserves_new_clickable_controls():
     first_view = [
         DiscoveredControl(control_id=f"control-{index}", semantic_label=f"Item {name}", clickable=True)
@@ -784,6 +806,48 @@ def test_text_only_login_cta_is_reachable_for_auth_checkpoint():
     assert login is not None
     assert login.semantic_label == "Login"
     assert max(locator.confidence for locator in login.locators) == pytest.approx(0.82)
+
+
+def test_unique_text_only_android_controls_support_post_login_navigation():
+    controls = AutopilotDiscoveryService.parse_controls(
+        """
+        <hierarchy>
+          <node package="com.qtx" class="android.widget.Button" text="Profile" clickable="true" />
+          <node package="com.qtx" class="android.widget.TextView" text="Profile" />
+          <node package="com.qtx" class="android.widget.Button" text="Transfers" clickable="true" />
+          <node package="com.qtx" class="android.widget.Button" text="Review transfer" clickable="true" />
+          <node package="com.qtx" class="android.widget.Button" text="Submit transfer" clickable="true" />
+          <node package="com.qtx" class="android.widget.Button" text="Help" clickable="true" bounds="[0,0][60,60]" />
+          <node package="com.qtx" class="android.widget.Button" text="Help" clickable="true" bounds="[0,60][60,120]" />
+        </hierarchy>
+        """
+    )
+    ordinary = AutopilotDiscoveryService._eligible_navigation_controls(controls, set())
+    isolated = AutopilotDiscoveryService._eligible_navigation_controls(
+        controls, set(), include_transaction_journeys=True, explore_named_uat_controls=True,
+    )
+
+    assert {control.semantic_label for control in ordinary} == {"Profile"}
+    assert {control.semantic_label for control in isolated} == {"Profile", "Transfers", "Review transfer"}
+    assert all('count(//*[@package="com.qtx"' in control.locators[0].value for control in isolated)
+    visited_elsewhere = {control.control_id for control in isolated if control.semantic_label != "Review transfer"}
+    next_control = AutopilotDiscoveryService._select_safe_control(
+        controls, set(), include_transaction_journeys=True, explore_named_uat_controls=True,
+        previously_visited_controls=visited_elsewhere,
+    )
+    assert next_control.semantic_label == "Review transfer"
+    review = DiscoveredTransition(
+        from_screen_id="transfers", to_screen_id="review", control_id=next_control.control_id,
+        control_label=next_control.semantic_label,
+    )
+    screens = {
+        "transfers": DiscoveredScreen(screen_id="transfers", fingerprint="transfers", controls=controls),
+        "review": DiscoveredScreen(screen_id="review", fingerprint="review"),
+    }
+    assert not AutopilotDiscoveryService._saved_navigation_routes(screens, [review])
+    assert AutopilotDiscoveryService._saved_navigation_routes(screens, [review], verified_uat=True) == {
+        "transfers": [review],
+    }
 
 
 def test_persisted_mobile_hierarchy_redacts_input_values():
