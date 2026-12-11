@@ -35,6 +35,7 @@ _AUTH_SUBMIT_TERMS = (
     "sign in", "sign-in", "log in", "login", "continue to account", "continue",
     "next", "unlock", "authenticate",
 )
+OPEN_OBSERVED_WEB_PAGE = "Open the observed web page"
 
 
 def _runtime_input_hint(request: AutopilotInputRequest) -> str:
@@ -1097,7 +1098,14 @@ class AutopilotIRCompiler:
         root = AutopilotDiscoveryService.select_entry_screen(discovery.screens) or discovery.screens[0]
         current = root
         runtime_screen = screens.get(test.runtime_screen_id or "")
-        if runtime_screen is not None and runtime_screen.screen_id != root.screen_id:
+        opens_observed_web_page = (
+            discovery.target_kind == "web" and runtime_screen is not None
+            and runtime_screen.url and runtime_screen.url == test.page_url
+            and test.steps and test.steps[0] == OPEN_OBSERVED_WEB_PAGE
+        )
+        if opens_observed_web_page:
+            current = runtime_screen
+        elif runtime_screen is not None and runtime_screen.screen_id != root.screen_id:
             # Resolve against the observed screen when discovery did not establish
             # a safe launch route. Execution still validates the live page.
             reachable = {root.screen_id}
@@ -1221,7 +1229,9 @@ class AutopilotIRCompiler:
                 )
                 filled_input_keys.add(input_key)
                 continue
-            if re.search(r"\b(?:launch|start)\s+(?:the\s+)?(?:application|app)\b", step, re.I):
+            if (opens_observed_web_page and step == OPEN_OBSERVED_WEB_PAGE) or re.search(
+                r"\b(?:launch|start)\s+(?:the\s+)?(?:application|app)\b", step, re.I,
+            ):
                 resolved.append(QTXIRStep(action="launch_app", description=raw_step, screen_id=current.screen_id))
                 continue
 
@@ -1381,6 +1391,19 @@ class AutopilotIRCompiler:
             assert_match = self._ASSERT_RE.match(step)
             if assert_match:
                 assertion_phrase = assert_match.group(1)
+                if discovery.target_kind == "web" and resolved and resolved[-1].action == "fill":
+                    prior_input = resolved[-1]
+                    if test.synthetic_data_strategy == "valid_field_probe" and assertion_phrase.endswith(" is accepted"):
+                        resolved.append(prior_input.model_copy(update={"action": "assert_value", "description": raw_step}))
+                        assertion_count += 1
+                        continue
+                    if test.synthetic_data_strategy == "invalid_field_probe" and assertion_phrase == "validation feedback":
+                        resolved.append(prior_input.model_copy(update={
+                            "action": "assert_validation_feedback", "description": raw_step,
+                            "value": None, "input_key": None,
+                        }))
+                        assertion_count += 1
+                        continue
                 selected_tab = re.fullmatch(r"selected tab (.+\s+tab\s+\d+\s+of\s+\d+)", assertion_phrase, re.I)
                 if selected_tab:
                     previous = resolved[-1] if resolved else None

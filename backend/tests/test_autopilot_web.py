@@ -262,11 +262,13 @@ def test_email_and_password_with_sign_in_are_classified_as_authentication():
 @pytest.mark.asyncio
 async def test_discovery_resumes_a_sibling_after_the_link_budget(tmp_path, monkeypatch):
     from app.config import Settings
-    from app.schemas.autopilot import AutopilotDiscoveryRequest
+    from app.schemas.autopilot import AutopilotAnalysis, AutopilotDiscoveryRequest
     from app.services import autopilot_web
+    from app.services.autopilot import AutopilotPrototypeService
+    from app.services.autopilot_ir import AutopilotIRCompiler
 
     homepage = "https://fixture.example/"
-    links = [{"href": f"{homepage}{name}", "text": name} for name in ("left", "right")]
+    links = {name: f"{homepage}{name}" for name in ("left", "right")}
 
     class Page:
         url = homepage
@@ -284,9 +286,18 @@ async def test_discovery_resumes_a_sibling_after_the_link_budget(tmp_path, monke
         async def title(self):
             return self.url
 
-        def locator(self, selector):
-            assert selector == "a[href]:visible"
-            return SimpleNamespace(evaluate_all=AsyncMock(return_value=links if self.url == homepage else []))
+    async def observed_controls(page, *_, link_targets, **_kwargs):
+        if page.url != homepage:
+            page_name = page.url.removeprefix(homepage)
+            return [DiscoveredControl(
+                control_id=f"{page_name}-heading", semantic_label=page_name.title(), class_name="h1",
+                locators=[DiscoveryLocator(strategy="css", value="h1", confidence=0.95)],
+            )]
+        link_targets.update(links)
+        return [DiscoveredControl(
+            control_id=name, semantic_label=name, class_name="a", clickable=True, risk="safe",
+            locators=[DiscoveryLocator(strategy="css", value=f"a#{name}", confidence=0.93)],
+        ) for name in links]
 
     context = SimpleNamespace(route=AsyncMock(), close=AsyncMock(), new_page=AsyncMock(side_effect=Page))
     browser = SimpleNamespace(new_context=AsyncMock(return_value=context))
@@ -302,7 +313,7 @@ async def test_discovery_resumes_a_sibling_after_the_link_budget(tmp_path, monke
     )
     crawler = autopilot_web.AutopilotWebService(Settings(), prototype)
     monkeypatch.setattr(crawler, "_playwright_context", playwright)
-    monkeypatch.setattr(crawler, "_controls", AsyncMock(return_value=[]))
+    monkeypatch.setattr(crawler, "_controls", observed_controls)
     monkeypatch.setattr(autopilot_web, "_capture_screenshot", AsyncMock(return_value=(None, None)))
 
     request = AutopilotDiscoveryRequest(provider="playwright", target_kind="web", max_screens=1, max_actions=1)
@@ -316,4 +327,17 @@ async def test_discovery_resumes_a_sibling_after_the_link_budget(tmp_path, monke
             previous_discovery=result,
         )
 
-    assert {screen.url for screen in result.screens} == {homepage, *(link["href"] for link in links)}
+    assert {screen.url for screen in result.screens} == {homepage, *links.values()}
+    assert {edge.control_id for edge in result.transitions} == set(links)
+    initial = AutopilotAnalysis(job_id="website", filename="website", sha256="fixture", target_kind="web")
+    expanded = AutopilotPrototypeService.expand_discovered_coverage(initial, result)
+    bundle = AutopilotIRCompiler().compile_bundle(expanded, result)
+    page_checks = [test for test in bundle.tests if test.page_url in links.values() and test.suite == "Page-level"]
+    assert len(page_checks) == 2
+    assert all(test.readiness == "executable" and not any(step.action == "tap" for step in test.steps)
+               for test in page_checks)
+    navigation_checks = [test for test in bundle.tests if test.bucket == "functional_positive"]
+    assert len(navigation_checks) == 2
+    assert all(test.readiness == "executable"
+               and any(step.action == "tap" and step.expected_resulting_screen_id for step in test.steps)
+               for test in navigation_checks)

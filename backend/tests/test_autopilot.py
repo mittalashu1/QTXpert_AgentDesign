@@ -3295,7 +3295,7 @@ def test_suite_resets_android_prompt_state_between_branches():
 
     class Driver:
         def terminate_app(self, package):
-            calls.append(("terminate_app", package))
+            pytest.fail("Android's app-specific reset already stops the app")
 
         def execute_script(self, command, arguments):
             calls.append((command, arguments))
@@ -3303,7 +3303,6 @@ def test_suite_resets_android_prompt_state_between_branches():
     AutopilotSuiteService._reset_prompt_case_state(Driver(), "com.qtx.demo", "android")
 
     assert calls == [
-        ("terminate_app", "com.qtx.demo"),
         ("mobile: clearApp", {"appId": "com.qtx.demo"}),
         (
             "mobile: changePermissions",

@@ -2,6 +2,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import base64
 from threading import Event
+from unittest.mock import Mock
 
 import pytest
 
@@ -2873,7 +2874,7 @@ def test_local_prompt_reset_can_verify_launch_when_bulk_revoke_fails():
             raise RuntimeError("The device rejected bulk permission revocation")
 
     driver = SimpleNamespace(
-        terminate_app=lambda name: commands.append(name),
+        terminate_app=Mock(side_effect=RuntimeError("Appium reported the placeholder PID 0")),
         execute_script=execute_script,
     )
 
@@ -2881,7 +2882,8 @@ def test_local_prompt_reset_can_verify_launch_when_bulk_revoke_fails():
         driver, package, "android", allow_launch_after_revoke_failure=True,
     )
 
-    assert commands == [package, "mobile: clearApp", "mobile: changePermissions"]
+    driver.terminate_app.assert_not_called()
+    assert commands == ["mobile: clearApp", "mobile: changePermissions"]
 
 
 def test_suite_device_farm_reinstalls_app_to_rearm_prompt_cases(tmp_path, monkeypatch):
