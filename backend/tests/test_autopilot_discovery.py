@@ -1170,6 +1170,8 @@ def test_runtime_discovery_crawls_followup_location_prompt(
         (2, True, False, True, None),
         (2, True, False, False, "Welcome back"),
         (2, False, False, False, "Updated sign-in display"),
+        (2, False, False, False, "Enter verification code"),
+        (2, True, False, False, "Enter verification code"),
     ],
 )
 def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
@@ -1179,6 +1181,7 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
     from appium import webdriver
 
     monkeypatch.setattr("app.services.autopilot_discovery.time.sleep", lambda _seconds: None)
+    otp_challenge = password_follow_up == "Enter verification code"
 
     class Element:
         def __init__(self, driver, locator):
@@ -1215,6 +1218,9 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
                         return
                     self.driver.state = "post_login_loading"
                     self.driver.post_login_frames = self.driver.configured_post_login_frames
+            elif self.locator == "com.qtx.demo:id/verify" and self.driver.values.get("com.qtx.demo:id/otp") == "246810":
+                self.driver.state = "post_login_loading"
+                self.driver.post_login_frames = self.driver.configured_post_login_frames
             elif self.locator == "Scrim":
                 self.driver.state = "tour"
             elif self.locator == "com.qtx.demo:id/tour_skip":
@@ -1381,6 +1387,14 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
                         '<node package="com.qtx.demo" class="android.widget.Button" '
                         f'resource-id="com.qtx.demo:id/login_submit" text="Login" clickable="{clickable}" enabled="true" />'
                     )
+                if otp_challenge:
+                    shells["password_follow_up"] = (
+                        '<node package="com.qtx.demo" text="Enter verification code" class="android.view.View" />'
+                        '<node package="com.qtx.demo" class="android.widget.EditText" '
+                        'resource-id="com.qtx.demo:id/otp" hint="Verification code" clickable="true" enabled="true" />'
+                        '<node package="com.qtx.demo" class="android.widget.Button" '
+                        'resource-id="com.qtx.demo:id/verify" text="Continue" clickable="true" enabled="true" />'
+                    )
             return f'<hierarchy>{shells[self.state]}</hierarchy>'
 
         def find_element(self, _by, locator):
@@ -1436,6 +1450,15 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
             self.quit_called = True
 
     driver = Driver(post_login_frames)
+    inputs = {"__auth_approved": "1", "__username": "qa@example.test", "__password": "test-only-password"}
+    if otp_challenge and expect_authenticated:
+        driver.state = "password_follow_up"
+        otp_field = next(
+            control for control in AutopilotDiscoveryService.parse_controls(driver.page_source) if control.input_capable
+        )
+        otp_key = AutopilotDiscoveryService.runtime_input_key("screen-004", otp_field.control_id, "credential")
+        inputs[otp_key] = "246810"
+        driver.state = "welcome"
     previous = None
     if resume_after_service_error:
         driver.state = "home"
@@ -1483,11 +1506,7 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
         1000,
         1000,
         1000,
-        {
-            "__auth_approved": "1",
-            "__username": "qa@example.test",
-            "__password": "test-only-password",
-        },
+        inputs,
         previous_discovery=previous,
     )
 
@@ -1497,7 +1516,7 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
     ]
     observed_labels = set().union(*screen_controls)
     assert {"Login", "Explore as a Guest", "Guest home"}.issubset(observed_labels)
-    if password_follow_up:
+    if password_follow_up and not otp_challenge:
         from app.services.autopilot_suite import AutopilotSuiteService
 
         assert ("password_follow_up" in driver.password_submissions) is expect_authenticated
@@ -1510,6 +1529,10 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
             if AutopilotSuiteService._is_observed_password_follow_up(recorded_discovery, screen)
         ]
         assert len(replay_with_touch) == int(expect_authenticated)
+    if otp_challenge:
+        assert ("com.qtx.demo:id/verify" in driver.clicked) is expect_authenticated
+        if expect_authenticated:
+            assert result["verified_otp_fields"] == [otp_key]
     if resume_after_service_error:
         assert driver.service_restarts == 1
         assert any("after its service error and resumed discovery" in warning for warning in result["warnings"])
@@ -1525,7 +1548,7 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
             if any(control.semantic_label == "Scrim" for control in screen.controls)
         )
         assert any(
-            transition.control_label == "Login"
+            transition.control_label == ("Continue" if otp_challenge else "Login")
             and transition.to_screen_id == promotion_screen.screen_id
             for transition in result["transitions"]
         )
@@ -1566,12 +1589,13 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
         assert "Accounts" not in observed_labels
         assert result["authenticated_surface_observed"] is False
         assert result["authentication_blocked"] is False
-        expected_stop_reason = (
-            "the app changed its sign-in display but still requests the same credentials"
-            if password_follow_up else "sign-in did not reach a usable post-login screen"
-        )
+        expected_stop_reason = "sign-in did not reach a usable post-login screen"
+        if otp_challenge:
+            expected_stop_reason = "otp checkpoint detected"
+        elif password_follow_up:
+            expected_stop_reason = "the app changed its sign-in display but still requests the same credentials"
         assert result["stop_reason"].lower().startswith(expected_stop_reason)
-        assert any("continued other safe journeys" in warning for warning in result["warnings"])
+        assert any("continued other " in warning for warning in result["warnings"])
         assert not any(
             AutopilotDiscoveryService._looks_like_loading_screen(screen)
             for screen in result["screens"]

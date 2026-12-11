@@ -817,17 +817,22 @@ class AutopilotSuiteService:
             })
             setup_case_dir = evidence_dir / "entry-prompt-setup" / f"{attempt + 1:02d}"
             setup_case_dir.mkdir(parents=True, exist_ok=True)
-            self._execute_test(
-                driver,
-                setup_test,
-                setup_case_dir,
-                package,
-                target_kind,
-                input_values,
-                sensitive_input_keys,
-                launch_activity,
-                discovery,
-            )
+            try:
+                self._execute_test(
+                    driver,
+                    setup_test,
+                    setup_case_dir,
+                    package,
+                    target_kind,
+                    input_values,
+                    sensitive_input_keys,
+                    launch_activity,
+                    discovery,
+                )
+            except AssertionError as exc:
+                raise ProviderLifecycleUnavailable(
+                    "The recorded startup permission choice did not restore the app."
+                ) from exc
             consumed_refs.add((observed_prompt.prompt_id, selected_choice.key))
             setup_choices.append({
                 "prompt_kind": prompt_kind,
@@ -871,6 +876,19 @@ class AutopilotSuiteService:
                 and test.readiness == "executable"
             )
         ]
+
+    @staticmethod
+    def _native_prompt_case_choice(test: QTXTestIR) -> QTXIRStep | None:
+        if test.runtime_prompt_id:
+            choice = next((
+                step for step in reversed(test.steps)
+                if step.action == "prompt_choice" and step.value == test.runtime_prompt_choice
+            ), None)
+        elif test.bucket == "permissions" or all(step.action in {"launch_app", "prompt_choice"} for step in test.steps):
+            choice = next((step for step in reversed(test.steps) if step.action == "prompt_choice"), None)
+        else:
+            return None
+        return choice if choice is not None and choice.target != "app_confirmation" else None
 
     @classmethod
     def _select_tests(
@@ -1331,6 +1349,17 @@ class AutopilotSuiteService:
             {ref.prompt_id for ref in (discovery.entry_prompt_path or [])}
             if is_local_android and discovery is not None else set()
         )
+        local_native_cases = {
+            test.test_id: choice for test in tests
+            if is_local_android and (choice := self._native_prompt_case_choice(test)) is not None
+        }
+        recorded_entry_choices = (
+            {ref.prompt_id: ref.choice_key for ref in discovery.entry_prompt_path}
+            if local_entry_prompt_ids else {}
+        )
+        run_app_cases_first = bool(recorded_entry_choices) and not request.prompt_only and any(
+            test.test_id not in local_native_cases for test in tests
+        )
         has_prompt_cases = request.prompt_only or any(
             any(step.action == "prompt_choice" for step in test.steps)
             for test in tests
@@ -1458,10 +1487,17 @@ class AutopilotSuiteService:
         def startup_case_index(prompt_kind: str | None) -> int | None:
             if not prompt_kind:
                 return None
-            return next((
-                index for index, test in enumerate(tests)
-                if any(step.action == "prompt_choice" and step.target == prompt_kind for step in test.steps)
-            ), None)
+            for index, test in enumerate(tests):
+                if run_app_cases_first:
+                    choice = local_native_cases.get(test.test_id)
+                    if choice is None or choice.target != prompt_kind:
+                        continue
+                    prompt_id = test.runtime_prompt_id or (choice.observation_ref or "").removeprefix("runtime-prompt:")
+                    if prompt_id and recorded_entry_choices.get(prompt_id) != choice.value:
+                        continue
+                if any(step.action == "prompt_choice" and step.target == prompt_kind for step in test.steps):
+                    return index
+            return None
 
         try:
             time.sleep(2)
@@ -1516,10 +1552,7 @@ class AutopilotSuiteService:
             if is_local_android and reset_for_prompts and not request.prompt_only:
                 # Native prompt variants can clear or restart the test app.
                 # Use the live startup route for ordinary cases before those resets.
-                execution_tests.sort(key=lambda candidate: any(
-                    step.action == "prompt_choice" and step.target != "app_confirmation"
-                    for step in candidate.steps
-                ))
+                execution_tests.sort(key=lambda case: case.test_id in local_native_cases)
             if startup_prompt_test is not None:
                 execution_tests.insert(0, startup_prompt_test)
                 _LOGGER.info(
@@ -1815,9 +1848,8 @@ class AutopilotSuiteService:
                         raise ProviderLifecycleUnavailable(case_target_reason)
                     if self._would_repeat_failed_auth_submission(test, discovery):
                         raise ProviderLifecycleUnavailable(
-                            "Runtime Discovery already tried the approved sign-in once but remained on the "
-                            "sign-in screen. Saved credentials were not submitted again during this safe batch; "
-                            "verify the UAT account or any additional sign-in verification before retrying."
+                            "Runtime Discovery submitted the saved sign-in details and could not verify a signed-in screen. "
+                            "This case needs a working UAT sign-in."
                         )
                     if reused_sign_in:
                         setup_navigation = session_navigation or []
@@ -2344,7 +2376,16 @@ class AutopilotSuiteService:
         test: QTXTestIR,
         discovery: AutopilotDiscoveryResult | None,
     ) -> bool:
-        if not discovery or "sign-in returned to the same screen" not in (discovery.stop_reason or "").casefold():
+        if discovery is None or discovery.authenticated_surface_observed:
+            return False
+        reason = (discovery.stop_reason or "").casefold()
+        if not any(message in reason for message in (
+            "sign-in returned to the same screen",
+            "sign-in form stayed unchanged after bounded submission",
+            "app rejected the saved uat sign-in details",
+            "uat account is locked",
+            "app reported a network or service error after sign-in",
+        )):
             return False
         screens = {screen.screen_id: screen for screen in discovery.screens}
         for step in test.steps:
@@ -3352,13 +3393,14 @@ class AutopilotSuiteService:
                         credential,
                         AppiumBy,
                     )
+                    credential_hint = AutopilotDiscoveryService._credential_hint(credential)
                     enter_observed_text(
                         driver,
                         field,
                         value,
                         target_kind="ios" if str(target_kind).casefold() == "ios" else "android",
-                        verify_text=AutopilotDiscoveryService._credential_hint(credential) == "username",
-                        prefer_element_entry=AutopilotDiscoveryService._credential_hint(credential) == "password",
+                        verify_text=credential_hint == "username",
+                        prefer_element_entry=credential_hint in {"password", "otp"},
                     )
                 refreshed_submit = AutopilotDiscoveryService._refresh_auth_submit(
                     driver,
@@ -4164,7 +4206,7 @@ class AutopilotSuiteService:
                         verify_text=sensitive and (
                             hint == "username" or any(term in field_name for term in ("email", "username", "user id"))
                         ),
-                        prefer_element_entry=sensitive and (hint == "password" or "password" in field_name),
+                        prefer_element_entry=sensitive and (hint in {"password", "otp"} or "password" in field_name),
                     )
                     if verified is False:
                         raise AssertionError("The device did not confirm the entered value")

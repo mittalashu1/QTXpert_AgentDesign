@@ -2176,7 +2176,7 @@ def test_location_settings_blocker_gets_an_actionable_runtime_checkpoint():
         discovery,
         target_blocked=False,
         surface_blocked=True,
-        pending_auth=False,
+        pending_auth=[],
         pending_inputs=False,
         completed_message="Discovery completed.",
     )
@@ -2185,6 +2185,24 @@ def test_location_settings_blocker_gets_an_actionable_runtime_checkpoint():
     assert "remote Appium session has ended" in message
     assert "Prepare the approved UAT device/session" in message
     assert "Functional journeys remain blocked" in message
+
+
+def test_runtime_checkpoint_requests_the_otp_without_asking_for_login_again():
+    discovery = AutopilotDiscoveryResult(
+        job_id="otp-job", status="partial", provider="local_runner", device_name="USB phone",
+        started_at="2026-12-10T00:00:00Z", finished_at="2026-12-10T00:02:00Z", duration_seconds=120,
+    )
+    otp = AutopilotInputRequest(
+        key="runtime-otp", label="Verification code", category="credential", reason="Observed in sign-in",
+        source="runtime", input_hint="otp",
+    )
+
+    message = _runtime_discovery_checkpoint_message(
+        discovery, target_blocked=False, surface_blocked=False, pending_auth=[otp],
+        pending_inputs=True, completed_message="Discovery completed.",
+    )
+
+    assert message == "This sign-in journey needs a one-time code. Other reachable journeys can continue."
 
 
 @pytest.mark.asyncio

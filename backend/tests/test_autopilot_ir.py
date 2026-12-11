@@ -424,6 +424,8 @@ def test_authentication_steps_are_injected_before_observed_sign_in(include_faile
     compiler = AutopilotIRCompiler()
     grouped = compiler.compile_test(navigation, analysis, discovery, setup, values, full_uat=True)
     assert grouped.sign_in_setup_count == 4
+    functional = compiler.compile_test(navigation, analysis, discovery, setup, values)
+    assert functional.sign_in_setup_count == grouped.sign_in_setup_count
     assert grouped.steps[4].assertion == "selected"
     assert grouped.steps[4].screen_id == "screen-002"
     assert [step.action for step in grouped.steps[:4]] == ["launch_app", "fill", "fill", "tap"]

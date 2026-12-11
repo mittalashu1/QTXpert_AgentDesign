@@ -2200,7 +2200,7 @@ class AutopilotDiscoveryService:
         # outer request timeout. The walker stops at an action boundary.
         crawl_deadline = (
             time.monotonic() + max(1, timeout_seconds - 30)
-            if request.target_kind == "android" and timeout_seconds else float("inf")
+            if timeout_seconds else float("inf")
         )
         capabilities: Dict[str, Any] = {
             "platformName": "iOS" if is_ios else "Android",
@@ -3053,16 +3053,12 @@ class AutopilotDiscoveryService:
                     }
                     if otp_keys & used_otp_fields:
                         return screen, True, "OTP checkpoint detected. Request a new code for this challenge."
-                    auth_rounds += 1
-                    if auth_rounds > 3:
-                        return (
-                            screen,
-                            True,
-                            "Authentication has more than three sequential checkpoints; continue under supervision.",
-                        )
                     checkpoint_reason = self._authentication_checkpoint_reason(screen, input_values)
                     if checkpoint_reason:
                         return screen, True, checkpoint_reason
+                    auth_rounds += 1
+                    if auth_rounds > 6:
+                        return screen, True, "Authentication exceeded six observed steps and needs review."
                     if actions_attempted >= request.max_actions:
                         return (
                             screen,
@@ -3075,16 +3071,17 @@ class AutopilotDiscoveryService:
                             value = self._credential_value(screen.screen_id, control, input_values)
                             if value is None:
                                 continue
+                            hint = self._credential_hint(control)
                             element = self._find_discovered_element(driver, control, AppiumBy)
                             confirmed = enter_observed_text(
                                 driver, element, value,
                                 target_kind="ios" if is_ios else "android",
-                                verify_text=self._credential_hint(control) == "username",
+                                verify_text=hint == "username",
                                 # Secure Flutter fields cannot be read back.
                                 # Target the observed element first: Android's
                                 # generic keyboard extension may silently
                                 # alter punctuation while still enabling Login.
-                                prefer_element_entry=self._credential_hint(control) == "password",
+                                prefer_element_entry=hint in {"password", "otp"},
                             )
                             if confirmed is not None:
                                 entry_confirmations.append(confirmed)
@@ -3164,7 +3161,12 @@ class AutopilotDiscoveryService:
                         password_stage = "password" in prior_hints
                         same_stage_screen_changed = False
 
-                        def observed_auth_feedback(code: Optional[str]) -> bool:
+                        def observed_auth_feedback(code: Optional[str], response: DiscoveredScreen) -> bool:
+                            if (
+                                code == "additional_verification" and response.screen_id != screen.screen_id
+                                and any(self._credential_hint(item) == "otp" for item in self._credential_controls(response))
+                            ):
+                                return False
                             return bool(code and (
                                 code != pre_submit_feedback
                                 or code in {"credential_rejected", "account_locked", "service_unavailable"}
@@ -3186,7 +3188,7 @@ class AutopilotDiscoveryService:
                                 )
                                 if last_capture_prompt_path:
                                     transition_prompt_path = list(last_capture_prompt_path)
-                                if observed_auth_feedback(last_capture_auth_feedback):
+                                if observed_auth_feedback(last_capture_auth_feedback, candidate):
                                     break
                                 if self._looks_like_loading_screen(candidate):
                                     transient_loading_screen_ids.add(candidate.screen_id)
@@ -3212,10 +3214,10 @@ class AutopilotDiscoveryService:
                         out_of_time = time.monotonic() >= crawl_deadline
                         post_native_source = safe_page_source(driver) if not out_of_time else ""
                         feedback_code = (
-                            last_capture_auth_feedback if observed_auth_feedback(last_capture_auth_feedback)
+                            last_capture_auth_feedback if observed_auth_feedback(last_capture_auth_feedback, next_screen)
                             else self._auth_feedback_code(post_native_source)
                         )
-                        if feedback_code and observed_auth_feedback(feedback_code):
+                        if feedback_code and observed_auth_feedback(feedback_code, next_screen):
                             warnings.append(f"Sign-in feedback category: {feedback_code}. No credential values were recorded.")
                             return screen, True, self._auth_feedback_reason(feedback_code)
                         same_form = next_screen.screen_id == screen.screen_id
@@ -3248,7 +3250,7 @@ class AutopilotDiscoveryService:
                                 actions_attempted += 1
                                 next_screen, duplicate = observe_sign_in_response()
                                 feedback_code = last_capture_auth_feedback
-                                if feedback_code and observed_auth_feedback(feedback_code):
+                                if feedback_code and observed_auth_feedback(feedback_code, next_screen):
                                     warnings.append(
                                         f"Sign-in feedback category: {feedback_code}. No credential values were recorded."
                                     )
@@ -3285,7 +3287,7 @@ class AutopilotDiscoveryService:
                             if not out_of_time:
                                 post_native_source = safe_page_source(driver)
                             feedback_code = self._auth_feedback_code(post_native_source) if not out_of_time else None
-                            if feedback_code and observed_auth_feedback(feedback_code):
+                            if feedback_code and observed_auth_feedback(feedback_code, next_screen):
                                 warnings.append(
                                     f"Sign-in feedback category: {feedback_code}. No credential values were recorded."
                                 )
@@ -3388,7 +3390,7 @@ class AutopilotDiscoveryService:
                                 return screen, True, auth_budget_reason
                             final_source = safe_page_source(driver)
                             feedback_code = self._auth_feedback_code(final_source)
-                            if feedback_code and observed_auth_feedback(feedback_code):
+                            if feedback_code and observed_auth_feedback(feedback_code, screen):
                                 warnings.append(f"Sign-in feedback category: {feedback_code}. No credential values were recorded.")
                                 return screen, True, self._auth_feedback_reason(feedback_code)
                             warnings.append(

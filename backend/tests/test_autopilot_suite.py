@@ -1871,10 +1871,15 @@ def test_missing_route_with_same_label_is_repaired_from_observed_safe_control():
     assert driver.navigation_clicks == 1
 
 
-def test_suite_does_not_repeat_sign_in_after_discovery_returns_to_same_screen():
+@pytest.mark.parametrize("reason", [
+    "Sign-in returned to the same screen; credentials may be invalid.",
+    "The observed sign-in form stayed unchanged after bounded submission, with no recognized validation message.",
+    "The app reported a network or service error after sign-in; no further sign-in was attempted.",
+])
+def test_suite_does_not_repeat_unsuccessful_sign_in(reason):
     service = AutopilotSuiteService(Settings(), prototype=object())
     discovery = _navigation_discovery().model_copy(
-        update={"stop_reason": "Sign-in returned to the same screen; credentials may be invalid."}
+        update={"stop_reason": reason}
     )
     test = _test_ir([
         QTXIRStep(
@@ -2643,12 +2648,13 @@ def test_observed_external_prompt_surface_updates_choice_outcome():
 
 
 @pytest.mark.parametrize(
-    "provider, disconnect, delayed_prompt",
-    [("devicefarm", False, False), ("local_runner", False, False),
-     ("local_runner", True, False), ("local_runner", False, True)],
+    "provider, disconnect, delayed_prompt, denial_last, setup_fails",
+    [("devicefarm", False, False, False, False), ("local_runner", False, False, False, False),
+     ("local_runner", True, False, False, False), ("local_runner", False, True, False, False),
+     ("local_runner", False, False, True, False), ("local_runner", False, False, True, True)],
 )
 def test_suite_routes_matching_startup_prompt_case_before_app_cases(
-    tmp_path, monkeypatch, provider, disconnect, delayed_prompt,
+    tmp_path, monkeypatch, provider, disconnect, delayed_prompt, denial_last, setup_fails,
 ):
     from appium import webdriver
 
@@ -2717,6 +2723,10 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(
         if disconnect:
             endpoint.interruption = "The device response could not be verified."
             return {}
+        if setup_fails and test.test_id.startswith("QT-SETUP-ENTRY-PROMPT-"):
+            raise AssertionError("The permission dialog did not close")
+        if denial_last and test.test_id == "startup-prompt":
+            raise AssertionError("The denial did not return to the app")
         if test.steps[0].action == "prompt_choice":
             driver.prompt_active = False
             driver.current_activity = ".MainActivity"
@@ -2748,6 +2758,12 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(
         sibling_prompt = prompt_test.model_copy(update={"test_id": "sibling-prompt"})
         scheduled_tests = [prompt_test, sibling_prompt, smoke_test]
         prompt_id = AutopilotDiscoveryService._runtime_prompt_fingerprint(driver, driver.page_source)
+        if denial_last:
+            prompt_test = prompt_test.model_copy(update={
+                "runtime_prompt_id": prompt_id,
+                "runtime_prompt_choice": "deny",
+            })
+            scheduled_tests = [prompt_test, smoke_test]
         discovery = AutopilotDiscoveryResult(
             job_id="job-startup-prompt", status="completed", provider=provider,
             started_at="2026-11-07T00:00:00+00:00", finished_at="2026-11-07T00:00:01+00:00",
@@ -2794,6 +2810,15 @@ def test_suite_routes_matching_startup_prompt_case_before_app_cases(
         assert [(result.test_id, result.status, result.error) for result in results] == [
             ("startup-prompt", "blocked", endpoint.interruption),
         ]
+        return
+    if denial_last:
+        assert execution_order == (["QT-SETUP-ENTRY-PROMPT-1", "startup-prompt"] if setup_fails else
+                                   ["QT-SETUP-ENTRY-PROMPT-1", "cold-launch", "startup-prompt"])
+        assert [(result.test_id, result.status) for result in results] == [
+            ("startup-prompt", "failed"), ("cold-launch", "blocked" if setup_fails else "passed"),
+        ]
+        if setup_fails:
+            assert "startup permission choice did not restore the app" in results[1].error
         return
     expected = ["startup-prompt"]
     if provider == "local_runner":

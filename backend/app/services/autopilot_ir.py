@@ -862,7 +862,7 @@ class AutopilotIRCompiler:
             steps=ir_steps,
             sign_in_setup_count=(
                 self._sign_in_setup_count(test, ir_steps, discovery)
-                if full_uat and analysis.target_kind == "android" and resolved_steps else 0
+                if analysis.target_kind == "android" and resolved_steps else 0
             ),
             assertions=list(test.expected),
             journey=test.journey,
