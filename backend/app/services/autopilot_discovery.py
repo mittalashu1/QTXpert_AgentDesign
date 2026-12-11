@@ -2420,6 +2420,13 @@ class AutopilotDiscoveryService:
             )]
 
         def pending_controls(screen: DiscoveredScreen, visited: set[str]) -> list[DiscoveredControl]:
+            # Sign-in submits belong to the authentication flow. A refreshed
+            # button can have a different control ID once the keyboard closes.
+            # Do not count that as unvisited navigation after handling login.
+            if self._credential_controls(screen):
+                submit = self._auth_submit_control(screen.controls, include_disabled=True)
+                if submit:
+                    visited = visited | {submit.control_id}
             return self._eligible_navigation_controls(
                 scoped_controls(screen), visited,
                 include_transaction_journeys=request.include_transaction_journeys,
