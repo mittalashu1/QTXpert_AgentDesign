@@ -115,6 +115,7 @@ export interface UploadedAsset {
   content_type: string | null;
   category: "apk" | "ipa" | "document" | "test_data" | "media" | "other" | string;
   source_module: string;
+  used_by_autopilot?: boolean;
   storage_backend: string;
   size_bytes: number;
   sha256: string;

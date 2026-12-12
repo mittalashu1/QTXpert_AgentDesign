@@ -328,3 +328,32 @@ def test_stale_legacy_user_source_value_can_rebind_when_field_match_is_unique():
 
     assert [item.key for item in accepted] == [current.key]
     assert reusable[current.key] is old_row
+async def test_automatic_sign_in_reuses_last_used_account_before_unused_credentials():
+    settings = Settings(JWT_SECRET="synthetic-reusable-input-key")
+    owner, project = UUID(int=1), UUID(int=2)
+    scope = "fixture-build"
+    key = "credential_reference"
+    request = AutopilotInputRequest(key=key, label="UAT sign-in credentials", category="credential",
+                                    reason="Fixture sign-in form.", source="runtime", credential_bundle=True)
+    rows = []
+    db = AsyncMock()
+    db.add = rows.append
+    db.scalars.side_effect = lambda _query: SimpleNamespace(all=lambda: list(reversed(rows)))
+
+    def job(index):
+        return AutopilotJob(id=UUID(int=index), job_id=f"fixture-{index}", owner_id=owner,
+                            project_id=project, surface_key=scope)
+
+    for index in (3, 4):
+        await apply_submissions(db, settings, job(index), [AutopilotInputSubmission(
+            key=key, decision="provide", value=f'{{"username":"user-{index}","password":"fixture-pass"}}',
+            save_for_reuse=True,
+        )], {key: request})
+    first, second = rows
+    first.last_used_at = datetime.now(timezone.utc)
+    assert first.updated_at <= second.updated_at and second.last_used_at is None
+
+    await apply_submissions(db, settings, job(5), [AutopilotInputSubmission(key=key, decision="reuse")],
+                            {key: request}, prefer_last_used_credentials=True)
+    assert rows[-1].encrypted_value == first.encrypted_value
+    assert rows[-1].last_used_at == first.last_used_at

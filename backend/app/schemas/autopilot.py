@@ -783,6 +783,7 @@ class AutopilotSetupProfile(AutopilotSetupUpdateRequest):
     job_id: str
     scope_modules: List[str] = Field(default_factory=list)
     saved_run_instructions: Optional[str] = None
+    sign_in_bundle_bound_at: Optional[datetime] = None
     progressive_intake: bool = False
     business_answers: List[AutopilotBusinessAnswer] = Field(default_factory=list)
     updated_at: Optional[str] = None
@@ -957,6 +958,9 @@ class AutopilotExecutionRequest(BaseModel):
     no_reset: bool = False
     auto_grant_permissions: bool = True
     browser: Literal["chromium"] = "chromium"
+    run_instructions: Any = Field(default=None, repr=False, exclude=True)
+    reuse_existing_test_data: Optional[bool] = Field(default=None, exclude=True)
+    save_initial_inputs_for_reuse: bool = Field(default=True, exclude=True)
 
 
 class AutopilotExecutionResult(BaseModel):
@@ -997,8 +1001,7 @@ class AutopilotAnalysisRerunRequest(BaseModel):
     run_instructions: Any = Field(default=None, repr=False, exclude=True)
     profile_id: str = Field(default="uae_fintech", max_length=80)
     surface_action: Literal["ask", "new", "override"] = "new"
-    # A rerun must not silently reuse credentials or seeded data.  The UI asks
-    # the user to confirm ``reuse`` (or choose ``fresh``) before submitting.
+    # Older clients can still send "ask". The reuse flag controls their default.
     setup_action: Literal["ask", "reuse", "fresh"] = "ask"
     initial_inputs: List[AutopilotInitialInput] = Field(default_factory=list, max_length=50)
     save_initial_inputs_for_reuse: bool = True

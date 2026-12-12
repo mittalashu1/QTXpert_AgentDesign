@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 import random
+import re
 import string
 from datetime import datetime, timedelta, timezone
 from typing import Iterable, Mapping, Optional
@@ -54,6 +55,50 @@ def _available_for_reuse(record: AutopilotInputRecord) -> bool:
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
     return expires_at > _now()
+
+
+def _stored_value_scope(surface_key: str, reuse_for_job: Optional[AutopilotJob]):
+    same_surface = AutopilotInputRecord.surface_key == surface_key
+    if reuse_for_job is None or reuse_for_job.project_id is None:
+        return same_surface
+    if reuse_for_job.target_kind == "web":
+        identity = reuse_for_job.surface_identity or ""
+        if not identity.startswith(("https://", "http://")):
+            return same_surface
+        same_app = AutopilotJob.surface_identity == identity
+    else:
+        analysis = reuse_for_job.analysis or {}
+        if not isinstance(analysis, dict):
+            return same_surface
+        package = str(analysis.get("package_name") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+", package):
+            return same_surface
+        same_app = AutopilotJob.analysis["package_name"].as_string() == package
+
+    app_jobs = select(AutopilotJob.job_id).where(
+        AutopilotJob.owner_id == reuse_for_job.owner_id,
+        AutopilotJob.project_id == reuse_for_job.project_id,
+        AutopilotJob.target_kind == reuse_for_job.target_kind,
+        same_app,
+    )
+    return or_(same_surface, and_(
+        AutopilotInputRecord.category == "credential",
+        AutopilotInputRecord.job_id.in_(app_jobs),
+    ))
+
+
+def _reusable_by_key(
+    rows: Iterable[AutopilotInputRecord], *, prefer_last_used: bool,
+) -> dict[str, AutopilotInputRecord]:
+    reusable: dict[str, AutopilotInputRecord] = {}
+    for row in rows:
+        if not _available_for_reuse(row):
+            continue
+        previous = reusable.setdefault(row.input_key, row)
+        if prefer_last_used and row.category == "credential" and row.last_used_at:
+            if previous.last_used_at is None or row.last_used_at.timestamp() > previous.last_used_at.timestamp():
+                reusable[row.input_key] = row
+    return reusable
 
 
 def _runtime_record_matches_request(
@@ -261,10 +306,11 @@ async def list_metadata(
     surface_key: str,
     *,
     job_id: Optional[str] = None,
+    reuse_for_job: Optional[AutopilotJob] = None,
 ) -> list[AutopilotSavedInput]:
     query = select(AutopilotInputRecord).where(
         AutopilotInputRecord.owner_id == owner_id,
-        AutopilotInputRecord.surface_key == surface_key,
+        _stored_value_scope(surface_key, reuse_for_job),
         or_(AutopilotInputRecord.expires_at.is_(None), AutopilotInputRecord.expires_at > _now()),
     )
     if project_id is None:
@@ -275,14 +321,13 @@ async def list_metadata(
         AutopilotInputRecord.updated_at.desc(), AutopilotInputRecord.id.desc(),
     ))).all()
     latest: dict[str, AutopilotInputRecord] = {}
-    reusable: dict[str, AutopilotInputRecord] = {}
     current: dict[str, AutopilotInputRecord] = {}
     for row in rows:
-        latest.setdefault(row.input_key, row)
-        if _available_for_reuse(row):
-            reusable.setdefault(row.input_key, row)
+        if row.surface_key == surface_key:
+            latest.setdefault(row.input_key, row)
         if row.job_id == job_id:
             current.setdefault(row.input_key, row)
+    reusable = _reusable_by_key(rows, prefer_last_used=reuse_for_job is not None)
     return [_metadata(row) for row in {**latest, **reusable, **current}.values()]
 
 
@@ -292,6 +337,8 @@ async def apply_submissions(
     job: AutopilotJob,
     submissions: Iterable[AutopilotInputSubmission],
     requests: Mapping[str, AutopilotInputRequest],
+    *,
+    prefer_last_used_credentials: bool = False,
 ) -> tuple[dict[str, AutopilotInputDecision], list[AutopilotSavedInput]]:
     """Validate, encrypt and upsert checkpoint decisions for one job surface."""
     submissions = list(submissions)
@@ -344,19 +391,20 @@ async def apply_submissions(
             select(AutopilotInputRecord).where(
                 AutopilotInputRecord.owner_id == job.owner_id,
                 project_scope,
-                AutopilotInputRecord.surface_key == scope,
+                _stored_value_scope(scope, job if prefer_last_used_credentials else None),
                 or_(*row_filters),
             ).order_by(AutopilotInputRecord.updated_at.desc(), AutopilotInputRecord.id.desc())
         )
     ).all()
     current: dict[str, AutopilotInputRecord] = {}
-    available: dict[str, AutopilotInputRecord] = {}
     for row in existing_rows:
         if row.job_id == job.job_id:
             current.setdefault(row.input_key, row)
-        if _available_for_reuse(row):
-            available.setdefault(row.input_key, row)
-    candidates = {**available, **{key: row for key, row in current.items() if _available_for_reuse(row)}}
+    candidates = _reusable_by_key(existing_rows, prefer_last_used=prefer_last_used_credentials)
+    candidates.update({
+        key: row for key, row in current.items()
+        if _available_for_reuse(row) and not (prefer_last_used_credentials and row.category == "credential")
+    })
     submissions, reusable_rows = _reconcile_runtime_reuse_submissions(
         submissions,
         requests,
@@ -448,10 +496,12 @@ async def apply_submissions(
         now = _now()
         if decision != "reuse":
             row.updated_at = now
+            row.last_used_at = None
         elif row.encrypted_value != encrypted:
             # Copy the value's revision, so reusing it cannot look like a
             # correction after the app has rejected the same sign-in.
             row.updated_at = source.updated_at or now
+            row.last_used_at = source.last_used_at
         row.input_key = item.key
         row.label = request.label[:240]
         row.category = request.category
@@ -463,8 +513,6 @@ async def apply_submissions(
         row.generator_spec = generator_spec
         row.source = request.source or "user"
         row.expires_at = now + timedelta(minutes=5) if one_time_code else _expiry(settings, row.save_for_reuse)
-        if decision == "reuse":
-            row.last_used_at = now
         current[item.key] = row
         decisions[item.key] = decision
 

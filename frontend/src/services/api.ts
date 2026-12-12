@@ -183,7 +183,7 @@ export const projectsApi = {
 };
 
 export const uploadsApi = {
-  list: (params?: { category?: string; extension?: string; project_id?: string }) => {
+  list: (params?: { category?: string; extension?: string; project_id?: string; include_autopilot_usage?: boolean }) => {
     const projectId = params?.project_id || activeProjectId();
     return apiClient.get<UploadedAsset[]>("/uploads", {
       params: { ...params, ...(projectId ? { project_id: projectId } : {}) },

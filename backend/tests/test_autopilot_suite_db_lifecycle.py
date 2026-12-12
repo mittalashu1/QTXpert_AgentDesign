@@ -8,6 +8,8 @@ import pytest
 from app.api.routes import autopilot
 from app.api.routes.autopilot import _run_suite_without_db_connection, _run_without_db_connection
 from app.config import Settings
+from app.database.models.autopilot_job import AutopilotJob
+from app.services.autopilot_input_store import _fernet
 from app.schemas.autopilot import AutopilotDiscoveryResult, AutopilotSuiteRequest, DiscoveredScreen
 
 
@@ -32,6 +34,42 @@ async def test_start_suite_queues_once_and_returns_before_device_execution(monke
         db.commit.assert_awaited_once()
     finally:
         autopilot._ACTIVE_SUITE_RUNS.discard(first.run_id)
+
+
+async def test_queued_discovery_saves_sign_in_from_run_instructions(monkeypatch):
+    settings = Settings(JWT_SECRET="synthetic-runtime-test-key")
+    user = SimpleNamespace(id=uuid4())
+    record = AutopilotJob(id=uuid4(), job_id="job", owner_id=user.id, project_id=uuid4(), surface_key="fixture")
+    rows = []
+    db = AsyncMock()
+    db.scalar.return_value = record
+    db.add = rows.append
+    db.scalars.side_effect = lambda _query: SimpleNamespace(all=lambda: rows)
+    service = SimpleNamespace(update_job=AsyncMock())
+    monkeypatch.setattr(autopilot, "_service", lambda _: service)
+    monkeypatch.setattr(autopilot, "_require_owned_job", AsyncMock(return_value={"phase": "plan_approved"}))
+    background = BackgroundTasks()
+    password = "FixturePasswordOnly42!"
+
+    run = await autopilot.start_autopilot_suite(
+        record.job_id,
+        AutopilotSuiteRequest(
+            run_instructions=f"User ID: qa@fixture.test\nPassword: {password}",
+            reuse_existing_test_data=False,
+            save_initial_inputs_for_reuse=False,
+            discover_first=True,
+        ),
+        background, user, settings, db,
+    )
+    try:
+        assert run.activity == "discovery"
+        assert len(rows) == 1 and rows[0].save_for_reuse is True
+        assert password.encode() in _fernet(settings).decrypt(rows[0].encrypted_value.encode())
+        assert password not in str(record.setup_profile)
+        assert background.tasks[0].args[-2].run_instructions is None
+        db.commit.assert_awaited_once()
+    finally:
+        autopilot._ACTIVE_SUITE_RUNS.discard(run.run_id)
 
 
 @pytest.mark.asyncio
