@@ -129,18 +129,37 @@ async def list_uploads(
     category: Optional[str] = None,
     extension: Optional[str] = None,
     project_id: Optional[UUID] = None,
+    include_autopilot_usage: bool = False,
     x_qtxpert_project_id: Annotated[Optional[str], Header()] = None,
 ):
     """List reusable files for the active project only."""
     active_project_id = await _resolve_project(db, user.id, project_id, x_qtxpert_project_id)
     await _repair_project_mobile_assets(db, user.id, active_project_id)
-    return await UploadRepositoryService.list_owned(
+    assets = await UploadRepositoryService.list_owned(
         db,
         user.id,
         category=category,
         extension=extension,
         project_id=active_project_id,
     )
+    if not include_autopilot_usage or not assets:
+        return assets
+    references = await db.execute(
+        select(AutopilotJob.repository_asset_id, AutopilotJob.document_asset_ids).where(
+            AutopilotJob.owner_id == user.id, AutopilotJob.project_id == active_project_id,
+        )
+    )
+    used_asset_ids: set[str] = set()
+    for build_id, document_ids in references:
+        if build_id:
+            used_asset_ids.add(str(build_id))
+        used_asset_ids.update(str(asset_id) for asset_id in (document_ids or []))
+    return [
+        UploadedAssetOut.model_validate(asset).model_copy(update={
+            "used_by_autopilot": asset.source_module == "autopilot" or str(asset.id) in used_asset_ids,
+        })
+        for asset in assets
+    ]
 
 
 @router.post("", response_model=UploadedAssetOut, status_code=status.HTTP_201_CREATED)

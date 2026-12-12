@@ -18,6 +18,7 @@ class UploadedAssetOut(BaseModel):
     content_type: Optional[str] = None
     category: str
     source_module: str
+    used_by_autopilot: bool = False
     storage_backend: str
     size_bytes: int
     sha256: str
@@ -33,8 +34,8 @@ class ReuseUploadedAssetRequest(BaseModel):
     profile_id: str = Field(default="uae_fintech", max_length=80)
     surface_action: Literal["ask", "new", "override"] = "ask"
     initial_inputs: list[AutopilotInitialInput] = Field(default_factory=list, max_length=50)
-    save_initial_inputs_for_reuse: bool = False
-    reuse_existing_test_data: bool = False
+    save_initial_inputs_for_reuse: bool = True
+    reuse_existing_test_data: bool = True
     safe_authentication_approved: bool = False
     execution_mode: AutopilotExecutionMode = "functional"
     # Optional project documentation to reuse as analysis context. ``None``

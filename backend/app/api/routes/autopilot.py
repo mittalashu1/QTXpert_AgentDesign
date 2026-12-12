@@ -90,6 +90,7 @@ from app.services.autopilot_ir import (
     AutopilotIRCompiler,
     bound_input_metadata,
     build_input_requests,
+    credential_value_available,
     is_credential_bundle_label,
     is_blocking_input_request,
     starting_field_for_request,
@@ -1409,8 +1410,9 @@ async def _save_initial_autopilot_inputs(
     execution_mode: AutopilotExecutionMode,
     saved_run_instructions: str | None,
     scope_modules: list[str] | None = None,
+    commit: bool = True,
 ) -> None:
-    """Encrypt supplied values before queueing analysis; persist safe metadata only."""
+    """Encrypt supplied values before analysis or device execution."""
     record = await _safe_job_record(db, job_id, owner_id)
     if record is None:
         if initial_inputs or reuse_existing_test_data:
@@ -1430,6 +1432,7 @@ async def _save_initial_autopilot_inputs(
         })
         return
 
+    bound_at = datetime.now(timezone.utc)
     requests: dict[str, AutopilotInputRequest] = {}
     submissions: list[AutopilotInputSubmission] = []
     direct_identities: set[tuple[str, str]] = set()
@@ -1442,7 +1445,7 @@ async def _save_initial_autopilot_inputs(
             key=key,
             label=label,
             category=category,
-            reason="Provided before analysis so Autopilot can use it only when the observed app flow requires it.",
+            reason="Provided in Run Instructions for a matching observed input.",
             sensitive=category == "credential",
             source="runtime",
             question=(
@@ -1457,14 +1460,17 @@ async def _save_initial_autopilot_inputs(
             key=key,
             decision="provide",
             value=item.value,
-            save_for_reuse=save_for_reuse,
+            save_for_reuse=save_for_reuse or (saved_run_instructions is not None and category == "credential"),
         ))
         credential_available = credential_available or category == "credential"
         direct_identities.add((category, field_identity(label)))
 
     if reuse_existing_test_data:
         try:
-            saved = await list_metadata(db, record.owner_id, record.project_id, (record.surface_key or job_id)[:128])
+            saved = await list_metadata(
+                db, record.owner_id, record.project_id, (record.surface_key or job_id)[:128],
+                reuse_for_job=record,
+            )
         except Exception as exc:
             await db.rollback()
             logger.warning("Autopilot saved-input lookup failed job_id=%s", job_id)
@@ -1505,7 +1511,9 @@ async def _save_initial_autopilot_inputs(
             credential_available = credential_available or item.category == "credential"
 
     try:
-        decisions, saved_metadata = await apply_submissions(db, settings, record, submissions, requests)
+        decisions, saved_metadata = await apply_submissions(
+            db, settings, record, submissions, requests, prefer_last_used_credentials=True,
+        )
         profile = dict(record.setup_profile or {})
         if scope_modules is not None:
             profile["scope_modules"] = scope_modules
@@ -1531,6 +1539,10 @@ async def _save_initial_autopilot_inputs(
                     for answer in sorted(answers.values(), key=lambda item: item.saved_at)[-50:]
                 ]
         profile.pop("input_submissions", None)
+        if decisions.get("credential_reference") in {"provide", "reuse"}:
+            profile["sign_in_bundle_bound_at"] = bound_at.isoformat()
+        elif not reuse_existing_test_data:
+            profile.pop("sign_in_bundle_bound_at", None)
         prior_decisions = dict(profile.get("input_decisions") or {})
         prior_decisions.update(decisions)
         profile.update({
@@ -1547,7 +1559,8 @@ async def _save_initial_autopilot_inputs(
         safe_profile = _setup_profile(job_id, profile).model_dump(mode="json")
         safe_profile.pop("input_submissions", None)
         record.setup_profile = safe_profile
-        await db.commit()
+        if commit:
+            await db.commit()
     except AutopilotInputStoreError as exc:
         await db.rollback()
         _log_checkpoint_submission_rejection(job_id=job_id, submitted_count=len(submissions), error=exc)
@@ -1564,7 +1577,52 @@ async def _save_initial_autopilot_inputs(
 
     # The local job manifest is a fallback for reads after a restart. It gets
     # safe metadata and decisions only; values stay exclusively in ciphertext.
-    await service.update_job(job_id, setup_profile=safe_profile)
+    if commit:
+        await service.update_job(job_id, setup_profile=safe_profile)
+
+
+async def _prepare_runtime_test_data(
+    db: AsyncSession,
+    settings: Settings,
+    service: AutopilotPrototypeService,
+    record: AutopilotJob,
+    payload: AutopilotExecutionRequest,
+    *,
+    commit: bool,
+) -> None:
+    """Bind instructions and saved inputs before the run is handed to a device."""
+    if payload.run_instructions is None and payload.reuse_existing_test_data is None:
+        return
+    profile = record.setup_profile or {}
+    reuse = payload.reuse_existing_test_data
+    if reuse is None:
+        reuse = profile.get("reuse_existing_test_data", True)
+    if payload.run_instructions is None:
+        # The automatic first pass must keep values supplied during analysis.
+        setup = _setup_profile(record.job_id, profile)
+        if (
+            (reuse or not setup.reuse_existing_test_data)
+            and setup.safe_authentication_approved
+            and credential_value_available(setup)
+        ):
+            return
+
+    instructions, inputs, reuse, modules = _starting_instructions(payload.run_instructions, [], reuse)
+    await _save_initial_autopilot_inputs(
+        db=db, settings=settings, service=service,
+        job_id=record.job_id, owner_id=record.owner_id, initial_inputs=inputs,
+        save_for_reuse=payload.save_initial_inputs_for_reuse,
+        reuse_existing_test_data=reuse, safe_authentication_approved=True,
+        execution_mode=(
+            payload.execution_mode if isinstance(payload, AutopilotSuiteRequest)
+            else profile.get("preferred_execution_mode") or "functional"
+        ),
+        saved_run_instructions=instructions or profile.get("saved_run_instructions") or (
+            "" if payload.run_instructions is not None else None
+        ),
+        scope_modules=modules if instructions else None,
+        commit=commit,
+    )
 
 
 def _record_discovery(
@@ -2426,6 +2484,23 @@ async def _setup_with_input_metadata(
     return _setup_profile(job_id, raw, analysis, discovery)
 
 
+def _input_revision(metadata: Any) -> Optional[datetime]:
+    try:
+        stamp = datetime.fromisoformat(str(getattr(metadata, "updated_at", None)).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+
+def _bound_bundle_precedes_field(profile: AutopilotSetupProfile, field_revision: Optional[datetime]) -> bool:
+    selected_at = getattr(profile, "sign_in_bundle_bound_at", None)
+    if selected_at is None:
+        return False
+    if selected_at.tzinfo is None:
+        selected_at = selected_at.replace(tzinfo=timezone.utc)
+    return field_revision is None or field_revision < selected_at
+
+
 async def _resolve_suite_input_values(
     db: AsyncSession,
     settings: Settings,
@@ -2462,13 +2537,7 @@ async def _resolve_suite_input_values(
         )
 
     def saved_at(key: str) -> Optional[datetime]:
-        metadata = used_bindings.get(key)
-        raw_time = getattr(metadata, "updated_at", None) if metadata is not None else None
-        try:
-            stamp = datetime.fromisoformat(str(raw_time).replace("Z", "+00:00"))
-            return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
-        except (TypeError, ValueError):
-            return None
+        return _input_revision(used_bindings.get(key))
 
     async def read(key: str) -> Optional[str]:
         if decisions.get(key) == "skip":
@@ -2554,7 +2623,8 @@ async def _resolve_suite_input_values(
                 field_explicit = is_explicit(used_bindings.get(request.key))
                 bundle_time, field_time = saved_at("credential_reference"), saved_at(request.key)
                 if (
-                    bundle_explicit and not field_explicit
+                    _bound_bundle_precedes_field(setup, field_time)
+                    or bundle_explicit and not field_explicit
                     or bundle_explicit == field_explicit
                     and bundle_time is not None and field_time is not None and bundle_time > field_time
                 ):
@@ -2657,8 +2727,15 @@ async def _resolve_discovery_input_values(
         return values, sensitive_keys
 
     bindings = bound_input_metadata(setup)
+    bundle_binding = bindings.get("credential_reference")
     for item in bindings.values():
         if not item.key.startswith("initial_auth_") or not item.has_value or item.category != "credential":
+            continue
+        if (
+            bundle_binding and bundle_binding.has_value
+            and field_identity(item.label) in {"username", "password"}
+            and _bound_bundle_precedes_field(setup, _input_revision(item))
+        ):
             continue
         try:
             supplied = await resolve_value(
@@ -4787,7 +4864,7 @@ async def rerun_autopilot_analysis(
     ) if same_project else (None, "")
     saved_instructions, initial_inputs, reuse_saved, scope_modules = _starting_instructions(
         payload.run_instructions, payload.initial_inputs,
-        payload.reuse_existing_test_data or payload.setup_action == "reuse",
+        payload.setup_action != "fresh" and (payload.reuse_existing_test_data or payload.setup_action == "reuse"),
     )
     if scope_modules is None:
         saved_instructions = previous_instructions
@@ -4797,12 +4874,10 @@ async def rerun_autopilot_analysis(
         "reuse_existing_test_data": reuse_saved,
         "setup_action": payload.setup_action if reuse_saved else "fresh",
     })
-    # Reusing setup is opt-in.  The default ``ask`` behaves like a fresh setup
-    # for older clients, while the current UI presents the saved references and
-    # sends ``reuse`` only after the user confirms them.
+    # The saved input store applies the reuse choice to both new analyses and reruns.
     setup_profile_to_copy = (
         dict(original_record.setup_profile)
-        if payload.setup_action == "reuse" and original_record is not None and original_record.setup_profile
+        if reuse_saved and same_project and original_record is not None and original_record.setup_profile
         else None
     )
     if setup_profile_to_copy is not None:
@@ -4823,8 +4898,8 @@ async def rerun_autopilot_analysis(
         setup_profile_to_copy["skipped_input_keys"] = []
         setup_profile_to_copy["random_input_keys"] = []
     def setup_for_rerun(target_scope: str) -> dict | None:
-        profile = dict(setup_profile_to_copy or {})
         same_target = target_scope == (getattr(original_record, "surface_key", None) or original.get("surface_key"))
+        profile = dict(setup_profile_to_copy or {}) if same_target and same_project else {}
         profile["business_answers"] = original_setup.get("business_answers", []) if same_target and same_project else []
         return profile
 
@@ -5556,6 +5631,20 @@ async def run_autopilot_discovery(
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
+    if not payload.continuation_token and not payload.observe_only and (
+        payload.run_instructions is not None or payload.reuse_existing_test_data is not None
+    ):
+        service = _service(settings)
+        owner_id = user.id
+        job = await _require_owned_job(service, job_id, user, owner_id=owner_id)
+        record = await db.scalar(select(AutopilotJob).where(
+            AutopilotJob.job_id == job_id, AutopilotJob.owner_id == owner_id,
+        ).with_for_update())
+        if record is None:
+            raise HTTPException(status_code=503, detail="Secure Test Data storage is unavailable. Try again when storage is online.")
+        _ensure_runtime_operation_available(job, record, "start Runtime Discovery")
+        await _prepare_runtime_test_data(db, settings, service, record, payload, commit=True)
+        payload = AutopilotDiscoveryRequest.model_validate(payload.model_dump())
     return await _discover_autopilot_target(job_id, payload, user, settings, db)
 
 
@@ -6737,7 +6826,8 @@ async def start_autopilot_suite(
 ):
     """Schedule a single report's suite without a long HTTP connection."""
     owner_id = user.id
-    job = await _require_owned_job(_service(settings), job_id, user, owner_id=owner_id)
+    service = _service(settings)
+    job = await _require_owned_job(service, job_id, user, owner_id=owner_id)
     record = await db.scalar(
         select(AutopilotJob).where(
             AutopilotJob.job_id == job_id, AutopilotJob.owner_id == owner_id,
@@ -6749,6 +6839,7 @@ async def start_autopilot_suite(
     if current and current.status in {"queued", "running"}:
         return current
     _ensure_runtime_operation_available(job, record, "start case execution")
+    await _prepare_runtime_test_data(db, settings, service, record, payload, commit=False)
     run = AutopilotSuiteRunStatus(
         run_id=str(uuid4()), status="queued", updated_at=datetime.now(timezone.utc).isoformat(),
         activity="discovery" if payload.discover_first else "execution",
@@ -6756,7 +6847,8 @@ async def start_autopilot_suite(
     record.suite_run = run.model_dump(mode="json")
     await db.commit()
     _ACTIVE_SUITE_RUNS.add(run.run_id)
-    background_tasks.add_task(_execute_queued_suite, job_id, owner_id, run.run_id, payload, settings)
+    execution = AutopilotSuiteRequest.model_validate(payload.model_dump())
+    background_tasks.add_task(_execute_queued_suite, job_id, owner_id, run.run_id, execution, settings)
     return run
 
 

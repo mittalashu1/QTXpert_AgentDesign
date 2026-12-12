@@ -103,13 +103,14 @@ export default function UploadsPage({ mode = "test_data" }: UploadsPageProps) {
   const isDocumentRepository = mode === "documents";
   const queryClient = useQueryClient();
   const { selectedProjectId, selectedProject } = useSelectedProject();
-  const [category, setCategory] = useState(isDocumentRepository ? "all" : "test_data");
+  const [category, setCategory] = useState("all");
   const [error, setError] = useState("");
 
   const uploadsQuery = useQuery({
     queryKey: ["uploads", selectedProjectId, isDocumentRepository ? "repository-documents" : "test-data"],
     queryFn: () => uploadsApi.list({
       project_id: selectedProjectId,
+      include_autopilot_usage: !isDocumentRepository,
       // Fetch metadata for the active project; each view applies its own
       // category/source boundary so legacy test-data uploads remain visible
       // after the repository split.
@@ -158,9 +159,11 @@ export default function UploadsPage({ mode = "test_data" }: UploadsPageProps) {
       if (isDocumentRepository) return isDocumentRepositoryAsset(asset);
       const source = String(asset.source_module || "").trim().toLowerCase();
       const assetCategory = String(asset.category || "").trim().toLowerCase();
-      return !isExecutionEvidence(asset) && (assetCategory === "test_data" || source === "test_data");
+      return !isExecutionEvidence(asset) && (
+        assetCategory === "test_data" || source === "test_data" || asset.used_by_autopilot
+      );
     });
-    if (category === "all" || (!isDocumentRepository && category === "test_data")) return assets;
+    if (category === "all") return assets;
     if (isDocumentRepository && category === "document") return assets.filter(isReusableProjectDocument);
     return assets.filter((asset) => {
       const normalizedCategory = String(asset.category || "").trim().toLowerCase();
@@ -215,7 +218,7 @@ export default function UploadsPage({ mode = "test_data" }: UploadsPageProps) {
   const title = isDocumentRepository ? "Document repository" : "Test data repository";
   const description = isDocumentRepository
     ? "Reusable requirements, contracts, plans and mobile builds for this project. Upload once, then attach the same asset from Autopilot, Document Intelligence or Test Design."
-    : "Structured fixtures and datasets kept separate from project documents and application builds.";
+    : "Saved Autopilot inputs, test fixtures, and files used by Autopilot.";
 
   return (
     <Stack spacing={1.5} className={isDocumentRepository ? "qtxpert-documents-repository" : "qtxpert-test-data"}>
@@ -233,7 +236,7 @@ export default function UploadsPage({ mode = "test_data" }: UploadsPageProps) {
       <Alert severity="info">
         {isDocumentRepository
           ? "This is the single source of truth for reusable documents and app builds. Analysis and Test Design read the stored asset; execution evidence remains with Test reports."
-          : "Test data is stored separately from documents and mobile builds. Execution evidence and reports are kept in Test reports."}
+          : "Autopilot uploads can be reused from this project's repository."}
       </Alert>
       {(uploadMutation.isPending || uploadsQuery.isLoading) && <LinearProgress />}
 
@@ -242,7 +245,7 @@ export default function UploadsPage({ mode = "test_data" }: UploadsPageProps) {
           <CardContent>
             <Typography variant="h6" fontWeight={800}>Saved Autopilot inputs</Typography>
             <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-              Values are encrypted. Select Use saved Test Data when starting or rerunning the matching app.
+              Values are encrypted. Autopilot reuses the last sign-in for the matching app by default.
             </Typography>
             {savedInputs.isLoading && <LinearProgress aria-label="Loading saved inputs" />}
             {savedInputs.isError && <Alert severity="error">Saved Autopilot inputs could not be loaded.</Alert>}
@@ -272,7 +275,7 @@ export default function UploadsPage({ mode = "test_data" }: UploadsPageProps) {
       <Stack direction={{ xs: "column", md: "row" }} spacing={2}>
         {[
           [isDocumentRepository ? "Repository files" : "Test data files", summary.files],
-          [isDocumentRepository ? "Documents" : "Structured fixtures", summary.documents || (isDocumentRepository ? 0 : summary.files)],
+          [isDocumentRepository ? "Documents" : "App builds", isDocumentRepository ? summary.documents : summary.mobile],
           [isDocumentRepository ? "Mobile builds" : "Stored size", isDocumentRepository ? summary.mobile : formatBytes(summary.bytes)],
           ...(isDocumentRepository ? [["Stored size", formatBytes(summary.bytes)] as [string, string]] : []),
         ].map(([label, value]) => (
@@ -317,7 +320,7 @@ export default function UploadsPage({ mode = "test_data" }: UploadsPageProps) {
                   {rows.map((asset) => (
                     <TableRow key={asset.id} hover>
                       <TableCell sx={{ maxWidth: 330 }}><Typography variant="body2" fontWeight={700} noWrap>{asset.filename}</Typography><Typography variant="caption" color="text.secondary" sx={{ fontFamily: "monospace" }}>{asset.extension.toUpperCase()} · SHA {asset.sha256.slice(0, 12)}…</Typography></TableCell>
-                      <TableCell><Chip size="small" variant="outlined" label={categoryLabel(isDocumentRepository ? asset.category : "test_data")} /></TableCell>
+                      <TableCell><Chip size="small" variant="outlined" label={categoryLabel(asset.category)} /></TableCell>
                       <TableCell><Chip size="small" variant="outlined" label={categoryLabel(asset.source_module)} /></TableCell>
                       <TableCell>{formatBytes(asset.size_bytes)}</TableCell>
                       <TableCell sx={{ whiteSpace: "nowrap" }}>{formatDate(asset.created_at)}</TableCell>

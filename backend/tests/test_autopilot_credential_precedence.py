@@ -14,6 +14,7 @@ from app.schemas.autopilot import (
     AutopilotTest,
 )
 from app.services.autopilot_ir import credential_value_available
+from app.services.autopilot_instructions import auth_binding_key
 
 
 @pytest.mark.parametrize("field_time,bundle_time,expected", [
@@ -57,6 +58,36 @@ def test_disabled_sign_in_can_resume_after_corrected_input():
     discovery = SimpleNamespace(status="partial", stop_reason="The observed sign-in button did not become enabled")
     setup = SimpleNamespace(safe_authentication_approved=True)
     assert autopilot._resume_should_run_discovery(False, discovery, setup)
+
+
+@pytest.mark.parametrize("field_time, expected", [
+    ("2026-12-11T09:00:00Z", "last-used@fixture.test"),
+    ("2026-12-11T11:00:00Z", "entered@fixture.test"),
+])
+async def test_bound_sign_in_bundle_only_replaces_older_saved_field_aliases(monkeypatch, field_time, expected):
+    key = "initial_auth_username"
+
+    async def resolve(*args, **kwargs):
+        return {
+            key: "entered@fixture.test",
+            "credential_reference": '{"username":"last-used@fixture.test","password":"fixture-only"}',
+        }.get(args[-1])
+
+    monkeypatch.setattr(autopilot, "resolve_value", resolve)
+    setup = AutopilotSetupProfile(
+        job_id="job", safe_authentication_approved=True, sign_in_bundle_bound_at="2026-12-11T10:00:00Z",
+        saved_inputs=[
+            AutopilotSavedInput(key=key, job_id="job", label="User ID", category="credential",
+                                decision="provide", has_value=True, updated_at=field_time),
+            AutopilotSavedInput(key="credential_reference", job_id="job", label="UAT sign-in credentials",
+                                category="credential", decision="reuse", has_value=True),
+        ],
+    )
+    record = SimpleNamespace(surface_key="fixture", job_id="job", owner_id="owner", project_id="project")
+
+    values, _ = await autopilot._resolve_discovery_input_values(None, None, record, setup)
+
+    assert values.get(auth_binding_key("User ID"), values["__username"]) == expected
 
 
 def test_mobile_replay_reuses_approved_login_without_consuming_a_one_time_code(monkeypatch):

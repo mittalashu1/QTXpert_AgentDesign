@@ -939,6 +939,7 @@ export default function AutopilotPage() {
   const [artifactAvailable, setArtifactAvailable] = useState(true);
   const [smokeBusy, setSmokeBusy] = useState(false);
   const [discoveryBusy, setDiscoveryBusy] = useState(false);
+  const [discoveryError, setDiscoveryError] = useState("");
   const [suiteSubmitting, setSuiteBusy] = useState(false);
   const [suiteRequest, setSuiteRequest] = useState<{ jobId: string; runId: string } | null>(null);
   const [suiteProgress, setSuiteProgress] = useState<(SuiteRunStatus & { jobId: string }) | null>(null);
@@ -977,6 +978,7 @@ export default function AutopilotPage() {
     setExecution(null);
     setExecutionHistory([]);
     setDiscovery(null);
+    setDiscoveryError("");
     setAutomation(null);
     setSuite(null);
     setSuiteDefects([]);
@@ -2046,10 +2048,26 @@ export default function AutopilotPage() {
     [key]: { ...(current[key] || { decision: "provide", value: "", username: "", password: "", save_for_reuse: false, random_spec: { ...DEFAULT_RANDOM_SPEC } }), ...patch },
   }));
 
+  const runtimeTestData = (useCurrentInstructions: boolean) => ({
+    run_instructions: useCurrentInstructions ? runInstructions.trim() : undefined,
+    reuse_existing_test_data: reuseExistingTestData,
+    save_initial_inputs_for_reuse: saveInitialInputsForReuse,
+  });
+
+  const refreshSavedRunInstructions = async (jobId: string) => {
+    try {
+      const { data: job } = await apiClient.get<AnalysisJob>(`/autopilot/jobs/${jobId}`);
+      if (instructionsJobId.current === jobId && typeof job.saved_run_instructions === "string") {
+        setRunInstructions(job.saved_run_instructions);
+      }
+    } catch { /* A queued run does not depend on refreshing the editor. */ }
+  };
+
   const runDiscovery = async (
     requestedJobId?: unknown,
     continuationToken?: string,
     selectedTarget = executionPayload(),
+    useCurrentInstructions = true,
   ) => {
     const jobId = typeof requestedJobId === "string" ? requestedJobId : analysis?.job_id;
     if (!jobId) return;
@@ -2062,12 +2080,14 @@ export default function AutopilotPage() {
       setContextNotice("Wait for the active Autopilot device work to finish before starting Runtime Discovery.");
       return;
     }
-    setDiscoveryBusy(true); setError("");
+    setDiscoveryBusy(true); setDiscoveryError(""); setError("");
     const stopKeepalive = startAutopilotKeepalive();
+    const testDataOptions = runtimeTestData(useCurrentInstructions);
     try {
       if (!runSafeSmokeOnly && !continuationToken) {
         const { data } = await apiClient.post<SuiteRunStatus>(`/autopilot/${jobId}/suite/start`, {
           ...selectedTarget,
+          ...testDataOptions,
           execution_mode: "functional",
           include_deferred: true,
           run_all_eligible: true,
@@ -2076,6 +2096,7 @@ export default function AutopilotPage() {
         setContextNotice("");
         setSuiteProgress({ ...data, jobId });
         setSuiteRequest({ jobId, runId: data.run_id });
+        if (useCurrentInstructions) void refreshSavedRunInstructions(jobId);
         return;
       }
       let cursor = continuationToken;
@@ -2086,6 +2107,7 @@ export default function AutopilotPage() {
         if (cursor) visitedCursors.add(cursor);
         const response = await apiClient.post<Discovery>(`/autopilot/${jobId}/discover`, {
           ...selectedTarget,
+          ...(!cursor ? testDataOptions : {}),
           ...(cursor ? { continuation_token: cursor } : {}),
           include_transaction_journeys: selectedTarget.target_kind !== "web" && !runSafeSmokeOnly,
           max_screens: 120,
@@ -2106,6 +2128,9 @@ export default function AutopilotPage() {
       try {
         latestJob = (await apiClient.get<AnalysisJob>(`/autopilot/jobs/${jobId}`, { timeout: 15000 })).data;
         applyJob(latestJob);
+        if (useCurrentInstructions && !continuationToken && typeof latestJob.saved_run_instructions === "string") {
+          setRunInstructions(latestJob.saved_run_instructions);
+        }
       } catch {
         setContextNotice("Discovery returned, but Autopilot could not refresh the saved run status. Retry when the status is available.");
         return;
@@ -2162,7 +2187,7 @@ export default function AutopilotPage() {
       } else if (promptReplayAvailable) {
         await runSuite(jobId, { target: selectedTarget, bucket: "permissions" });
       }
-    } catch (err) { setError(readableError(err, "Runtime discovery failed")); }
+    } catch (err) { setDiscoveryError(readableError(err, "Runtime discovery failed")); }
     finally { stopKeepalive(); setDiscoveryBusy(false); }
   };
   const continueFirstPass = async (job: AnalysisJob, selectedTarget: ExecutionTarget) => {
@@ -2184,7 +2209,7 @@ export default function AutopilotPage() {
       const approved = await apiClient.post<GenerationPlan>(`/autopilot/${job.job_id}/plan/approve`, {}, { timeout: 20000 });
       setGenerationPlan(approved.data);
     }
-    await runDiscovery(job.job_id, undefined, selectedTarget);
+    await runDiscovery(job.job_id, undefined, selectedTarget, false);
   };
   const approvePlanAndDiscover = async (requestedJobId?: unknown) => {
     const jobId = typeof requestedJobId === "string" ? requestedJobId : analysis?.job_id;
@@ -2307,6 +2332,7 @@ export default function AutopilotPage() {
 
       const response = await apiClient.post<SuiteRunStatus>(`/autopilot/${jobId}/suite/start`, {
         ...selectedTarget,
+        ...(!options.target ? runtimeTestData(true) : {}),
         ...(options.scopedSmoke ? { max_tests: 1 } : {}),
         buckets: options.bucket && !promptOnly ? [options.bucket] : [],
         include_deferred: true,
@@ -2316,6 +2342,7 @@ export default function AutopilotPage() {
       }, { timeout: 20000 });
       setSuiteProgress({ ...response.data, jobId });
       setSuiteRequest({ jobId, runId: response.data.run_id });
+      if (!options.target) void refreshSavedRunInstructions(jobId);
     } catch (err) { setError(readableError(err, "Autopilot suite execution failed")); }
     finally { stopKeepalive(); setSuiteBusy(false); }
   };
@@ -2480,9 +2507,8 @@ export default function AutopilotPage() {
   const pairedDevices = onlineAndroidRunners.flatMap((runner) => runner.devices.map((serial) => ({
     runnerId: runner.id, serial, value: `${runner.id}/${serial}`, label: `${runner.name} · ${serial}`,
   })));
-  const selectedPairedDevice = pairedDeviceValue
-    ? pairedDevices.find((device) => device.value === pairedDeviceValue)
-    : pairedDevices.length === 1 ? pairedDevices[0] : undefined;
+  const selectedPairedDevice = pairedDevices.find((device) => device.value === pairedDeviceValue)
+    ?? (pairedDevices.length === 1 ? pairedDevices[0] : undefined);
   const activeTargetKind = analysis?.target_kind || targetKind;
   const currentExecutionTarget = executionPayload();
   const startExecutionTarget = executionPayload(targetKind, targetUrl.trim());
@@ -2971,7 +2997,7 @@ export default function AutopilotPage() {
         </Stack></Grid>
         <Grid item xs={12} md={7}>
           <TextField fullWidth multiline minRows={6} maxRows={12} inputProps={{ maxLength: 8000, spellCheck: false }}
-            label="Run instructions" autoComplete="off" disabled={busy}
+            label="Run instructions" autoComplete="off" disabled={deviceWorkBusy}
             placeholder="Edit the brief to describe what Autopilot should test."
             value={runInstructions} onChange={(event) => setRunInstructions(event.target.value)}
             helperText="Change Modules: All to a name such as Modules: Login. Add optional UAT inputs on separate lines, for example User ID: …, Password: …, Login data: Member number = …, or Test data: Search term = …." />
@@ -2999,7 +3025,7 @@ export default function AutopilotPage() {
           <Stack sx={{ mt: 1 }} spacing={.25}>
             <Box>
               <FormControlLabel control={<Checkbox size="small" checked={reuseExistingTestData} disabled={deviceWorkBusy} onChange={(event) => setReuseExistingTestData(event.target.checked)} />} label="Use saved Test Data" />
-              <FormControlLabel control={<Checkbox size="small" checked={saveInitialInputsForReuse} disabled={deviceWorkBusy} onChange={(event) => setSaveInitialInputsForReuse(event.target.checked)} />} label="Save inputs to Test Data" />
+              <FormControlLabel control={<Checkbox size="small" checked={saveInitialInputsForReuse} disabled={deviceWorkBusy} onChange={(event) => setSaveInitialInputsForReuse(event.target.checked)} />} label="Save other inputs to Test Data" />
             </Box>
             <FormControlLabel control={<Checkbox size="small" checked={runSafeSmokeOnly} disabled={deviceWorkBusy} onChange={(event) => setRunSafeSmokeOnly(event.target.checked)} />} label="Run safe smoke only" />
             <Typography variant="caption" color="text.secondary" sx={{ pl: 4 }}>Leave unchecked to run every eligible case.</Typography>
@@ -3383,13 +3409,17 @@ export default function AutopilotPage() {
             <Typography variant="body2" color="text.secondary" sx={{ mt: .5 }}>Map screens and controls on the selected execution target.</Typography>
           </Box>
           <Button variant="contained" startIcon={discoveryBusy ? <CircularProgress size={16} color="inherit" /> : <TravelExploreOutlinedIcon />}
-            disabled={executionUnavailable || planAwaitingApproval} onClick={runDiscovery}>
-            {discoveryBusy ? "Discovering…" : planAwaitingApproval ? "Approve plan first" : "Run discovery"}
+            disabled={executionUnavailable || workflowBusy} onClick={planAwaitingApproval ? approvePlanAndDiscover : runDiscovery}>
+            {discoveryBusy ? "Discovering…" : planAwaitingApproval ? "Approve & run discovery" : "Run discovery"}
           </Button>
         </Stack>
-        {executionTargetIssue(currentExecutionTarget) && <Alert severity="info" sx={{ mt: 2 }} action={<Button size="small" onClick={openScopeSetup}>Edit target</Button>}>
-          {executionTargetIssue(currentExecutionTarget)}
+        {runtimeTargetIssue && <Alert severity="info" sx={{ mt: 2 }} action={<Button size="small" onClick={openScopeSetup}>Edit target</Button>}>
+          {runtimeTargetIssue}
         </Alert>}
+        {!artifactAvailable && <Alert severity="warning" sx={{ mt: 2 }}>
+          The saved build is unavailable. Select a build from the repository and rerun the analysis.
+        </Alert>}
+        {discoveryError && <Alert severity="error" sx={{ mt: 2 }} onClose={() => setDiscoveryError("")}>{discoveryError}</Alert>}
         {canContinueDiscovery && discovery?.exploration_cursor && (
           <Alert severity="info" sx={{ mt: 2 }} action={
             <Button
