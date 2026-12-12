@@ -183,6 +183,32 @@ class AutopilotDiscoveryService:
         return re.sub(r"\s+", " ", (value or "").strip()).lower()
 
     @classmethod
+    def _single_dismissal_alert(cls, root: ET.Element) -> Optional[ET.Element]:
+        for dialog in root.iter():
+            role = (dialog.get("class") or dialog.get("type") or dialog.tag).casefold()
+            if (
+                role not in {"android.app.alertdialog", "android.app.dialog", "xcuielementtypealert"}
+                and dialog.get("role") not in {"alert", "alertdialog"}
+                and dialog.get("resource-id") != "android:id/parentPanel"
+            ):
+                continue
+            actions = [
+                item for item in dialog.iter() if item is not dialog and (
+                    item.get("clickable") == "true"
+                    or (item.get("class") or item.get("type") or item.tag).casefold().endswith("button")
+                )
+            ]
+            if len(actions) != 1:
+                continue
+            label = cls._normalize(cls._semantic_label(actions[0].attrib))
+            if label in {"close", "dismiss", "got it"} or (
+                label in {"ok", "okay"} and cls._auth_feedback_code(ET.tostring(dialog, encoding="unicode"))
+                in {"credential_rejected", "account_locked", "service_unavailable"}
+            ):
+                return dialog
+        return None
+
+    @classmethod
     def _runtime_prompt_kind(
         cls, driver: Any, page_source: str, target_kind: str = "android", *, observed_activity: Optional[str] = None,
     ) -> Optional[str]:
@@ -197,6 +223,8 @@ class AutopilotDiscoveryService:
             root = ET.fromstring(page_source or "")
         except ET.ParseError:
             return None
+        if cls._single_dismissal_alert(root) is not None:
+            return "app_confirmation"
         decisions: set[str] = set()
         for node in root.iter():
             attrs = {str(key): str(value) for key, value in node.attrib.items()}
@@ -233,6 +261,9 @@ class AutopilotDiscoveryService:
         visible_context: list[str] = []
         try:
             root = ET.fromstring(page_source or "")
+            dismissal = cls._single_dismissal_alert(root)
+            if dismissal is not None:
+                root = dismissal
             for node in root.iter():
                 attrs = {str(key): str(value) for key, value in node.attrib.items()}
                 label = cls._normalize(cls._semantic_label(attrs))
@@ -241,7 +272,9 @@ class AutopilotDiscoveryService:
                     attrs.get("clickable", "false").casefold() == "true"
                     or class_name.endswith("button")
                 )
-                decision = cls._prompt_choice_decision(label, exact=True) if actionable and label else None
+                decision = None
+                if actionable and label and node is not dismissal:
+                    decision = "deny" if dismissal is not None else cls._prompt_choice_decision(label, exact=True)
                 key = re.sub(r"[^a-z0-9]+", "-", label).strip("-") if decision else ""
                 if key and key not in choice_keys:
                     choice_keys.append(key[:48])
@@ -367,6 +400,9 @@ class AutopilotDiscoveryService:
         choices: list[RuntimePromptChoice] = []
         seen: set[str] = set()
         if root is not None:
+            dismissal = cls._single_dismissal_alert(root) if kind == "app_confirmation" else None
+            if dismissal is not None:
+                root = dismissal
             for node in root.iter():
                 attrs = {str(key): str(value) for key, value in node.attrib.items()}
                 class_name = str(attrs.get("class") or attrs.get("type") or node.tag)
@@ -376,9 +412,11 @@ class AutopilotDiscoveryService:
                 )
                 label = cls._semantic_label(attrs)
                 normalized = cls._normalize(label)
-                if not actionable or not normalized or normalized in seen:
+                if node is dismissal or not actionable or not normalized or normalized in seen:
                     continue
-                decision = cls._prompt_choice_decision(normalized, exact=kind == "app_confirmation")
+                decision = "deny" if dismissal is not None else cls._prompt_choice_decision(
+                    normalized, exact=kind == "app_confirmation",
+                )
                 if decision is None:
                     continue
                 locators = cls._locators(attrs)
@@ -437,7 +475,7 @@ class AutopilotDiscoveryService:
             "always allow", "proceed",
         )
         deny = (
-            "deny", "no", "not now", "no thanks", "don't allow", "don’t allow",
+            "deny", "no", "not now", "no thanks", "don't allow", "don’t allow", "do not allow",
             "never allow", "cancel", "decline", "do not proceed", "not proceed",
         )
         if exact:
@@ -447,11 +485,26 @@ class AutopilotDiscoveryService:
             return "allow" if label in allow else None
         # Decline labels can contain an allow token ("Don't allow"). Test
         # them first so a denial is never generated as a grant branch.
-        if any(token in normalized_label for token in deny):
+        if any(re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", normalized_label) for token in deny):
             return "deny"
-        if any(token in normalized_label for token in allow):
+        if any(re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", normalized_label) for token in allow):
             return "allow"
         return None
+
+    @staticmethod
+    def _ordered_system_prompt_choices(
+        choices: list[RuntimePromptChoice],
+        prompt_kind: Optional[str],
+        allow_app_confirmation: bool,
+    ) -> list[RuntimePromptChoice]:
+        try_allow = prompt_kind == "runtime_permission" or (
+            prompt_kind == "app_confirmation" and allow_app_confirmation
+        )
+        eligible = [
+            choice for choice in choices
+            if choice.decision == "deny" or (try_allow and choice.decision == "allow")
+        ]
+        return sorted(eligible, key=lambda choice: try_allow and choice.decision != "allow")
 
     @classmethod
     def _choose_system_prompt_branch(
@@ -470,36 +523,30 @@ class AutopilotDiscoveryService:
         the affirmative route only for a server-verified isolated UAT crawl;
         generated cases retain every observed allow and deny option.
         """
-        normalized_kind = str(prompt_kind or "").casefold()
-        preferred_decision = (
-            "allow"
-            if normalized_kind == "runtime_permission"
-            or normalized_kind == "app_confirmation" and allow_app_confirmation
-            else "deny"
+        options = cls._ordered_system_prompt_choices(
+            choices, str(prompt_kind or "").casefold(), allow_app_confirmation,
         )
-        choice = next((item for item in choices if item.decision == preferred_decision), None)
-        if choice is None and preferred_decision == "allow":
-            choice = next((item for item in choices if item.decision == "deny"), None)
-        if choice is None:
-            return None, False
         locator_map = {
             "accessibility_id": appium_by.ACCESSIBILITY_ID,
             "id": appium_by.ID,
             "xpath": appium_by.XPATH,
         }
-        for locator in sorted(choice.locators, key=lambda item: -item.confidence):
-            by = locator_map.get(locator.strategy)
-            if by is None:
-                continue
-            try:
-                element = driver.find_element(by, locator.value)
-                if not element.is_enabled():
+        for choice in options:
+            for locator in sorted(choice.locators, key=lambda item: -item.confidence):
+                by = locator_map.get(locator.strategy)
+                if by is None:
                     continue
-                element.click()
-                return choice.key, True
-            except Exception:
-                continue
-        return choice.key, False
+                try:
+                    element = driver.find_element(by, locator.value)
+                    if not element.is_enabled():
+                        continue
+                    element.click()
+                    return choice.key, True
+                except AndroidDeviceDisconnected:
+                    raise
+                except Exception:
+                    continue
+        return (options[0].key if options else None), False
 
     @classmethod
     def _semantic_label(cls, attrs: Dict[str, str]) -> str:
@@ -2492,6 +2539,7 @@ class AutopilotDiscoveryService:
             last_capture_prompt_path = []
             last_capture_auth_feedback = None
             first_prompt_in_capture = True
+            attempted_prompt_choices: dict[str, set[str]] = defaultdict(set)
             prompt_source_screen_id = source_screen.screen_id if source_screen else None
             prompt_trigger_control_id = (
                 trigger_control.control_id if trigger_control else trigger_control_id
@@ -2499,6 +2547,8 @@ class AutopilotDiscoveryService:
             page_source = read_discovery_source()
             observed_activity = safe_current_activity(driver) if not is_ios else None
             for _prompt_index in range(8):
+                if check_auth_feedback and not last_capture_auth_feedback:
+                    last_capture_auth_feedback = self._auth_feedback_code(page_source)
                 prompt = self._runtime_prompt_observation(
                     driver,
                     page_source,
@@ -2523,18 +2573,11 @@ class AutopilotDiscoveryService:
                 )
                 if existing_prompt_index is None:
                     runtime_prompts.append(prompt)
-                elif (
-                    first_prompt_in_capture
-                    and not runtime_prompts[existing_prompt_index].source_screen_id
-                    and prompt_source_screen_id
-                ):
-                    runtime_prompts[existing_prompt_index] = runtime_prompts[existing_prompt_index].model_copy(
-                        update={
-                            "source_screen_id": prompt_source_screen_id,
-                            "trigger_control_id": prompt_trigger_control_id,
-                        }
-                    )
+                else:
                     prompt = runtime_prompts[existing_prompt_index]
+                    if first_prompt_in_capture and not prompt.source_screen_id and prompt_source_screen_id:
+                        prompt.source_screen_id = prompt_source_screen_id
+                        prompt.trigger_control_id = prompt_trigger_control_id
                 first_prompt_in_capture = False
                 if pending_prompt_links:
                     for source_prompt, choice_key in pending_prompt_links:
@@ -2552,18 +2595,23 @@ class AutopilotDiscoveryService:
                     and self._credential_controls(source_screen)
                     and self._is_auth_entry_control(trigger_control.semantic_label)
                 )
+                allow_app_confirmation = (
+                    request.full_uat_exploration
+                    and request.confirm_isolated_uat
+                    and self.settings.full_uat_target_is_allowed(request.target_kind, target_identity, package_hint)
+                    and (from_sign_in or source_screen is None or source_screen.screen_id not in transaction_screen_ids)
+                )
+                attempted = attempted_prompt_choices[prompt.prompt_id]
+                remaining = [choice for choice in prompt.choices if choice.key not in attempted]
                 selected_key, clicked = self._choose_system_prompt_branch(
                     driver,
-                    prompt.choices,
+                    remaining,
                     AppiumBy,
                     prompt_kind=prompt.kind,
-                    allow_app_confirmation=(
-                        request.full_uat_exploration
-                        and request.confirm_isolated_uat
-                        and self.settings.full_uat_target_is_allowed(request.target_kind, target_identity, package_hint)
-                        and (from_sign_in or source_screen is None or source_screen.screen_id not in transaction_screen_ids)
-                    ),
+                    allow_app_confirmation=allow_app_confirmation,
                 )
+                if selected_key:
+                    attempted.add(selected_key)
                 if selected_key and clicked:
                     actions_attempted += 1
                 elif prompt.choices:
@@ -2580,15 +2628,20 @@ class AutopilotDiscoveryService:
                     pass
                 prompt_deadline = time.monotonic() + 8.0
                 decline_returned_to_app = False
+                same_prompt_visible = False
                 followup_prompt_kind: Optional[str] = None
                 while time.monotonic() < prompt_deadline:
                     page_source = read_discovery_source()
                     active_prompt_kind = self._runtime_prompt_kind(driver, page_source, request.target_kind)
+                    same_prompt_visible = False
                     if active_prompt_kind:
                         active_prompt_id = self._runtime_prompt_fingerprint(
                             driver,
                             page_source,
                             request.target_kind,
+                        )
+                        same_prompt_visible = (
+                            active_prompt_kind == prompt.kind and active_prompt_id == initial_prompt_id
                         )
                         if active_prompt_kind != prompt.kind or (
                             active_prompt_id and initial_prompt_id and active_prompt_id != initial_prompt_id
@@ -2606,15 +2659,10 @@ class AutopilotDiscoveryService:
                             break
                     time.sleep(0.25)
                 if selected_key:
+                    advanced = clicked and bool(decline_returned_to_app or followup_prompt_kind)
                     prompt.choices = [
-                        choice.model_copy(
-                            update={
-                                "outcome_status": "observed"
-                                if clicked and (decline_returned_to_app or followup_prompt_kind)
-                                else "unavailable"
-                            }
-                        )
-                        if choice.key == selected_key
+                        choice.model_copy(update={"outcome_status": "observed" if advanced else "unavailable"})
+                        if choice.key == selected_key and (advanced or choice.outcome_status != "observed")
                         else choice
                         for choice in prompt.choices
                     ]
@@ -2637,6 +2685,16 @@ class AutopilotDiscoveryService:
                     prompt_trigger_control_id = None
                     continue
                 returned_to_app = decline_returned_to_app
+                if clicked and same_prompt_visible and self._ordered_system_prompt_choices(
+                    [choice for choice in remaining if choice.key not in attempted],
+                    prompt.kind,
+                    allow_app_confirmation,
+                ):
+                    warnings.append(
+                        f"The {prompt.kind.replace('_', ' ')} prompt stayed open after a choice. "
+                        "Discovery is trying another observed option."
+                    )
+                    continue
                 if not returned_to_app:
                     # A native prompt can remain foreground after a choice.
                     # Dismiss only a recognized Android system prompt, then
@@ -2720,7 +2778,7 @@ class AutopilotDiscoveryService:
                                 warnings.append("Autopilot restored the uploaded app after a Google Play Services interruption.")
                 if not target_ok:
                     raise _UnexpectedTargetSurface(reason)
-            if check_auth_feedback:
+            if check_auth_feedback and not last_capture_auth_feedback:
                 last_capture_auth_feedback = self._auth_feedback_code(page_source)
             identity = safe_app_identity(
                 driver,

@@ -753,13 +753,14 @@ class AutopilotSuiteService:
                 )
 
             supported_strategies = {"accessibility_id", "id", "xpath"}
+            available_choices = [
+                choice for choice in observed_prompt.choices
+                if (observed_prompt.prompt_id, choice.key) not in consumed_refs
+                and choice.outcome_status != "unavailable"
+                and any(locator.strategy in supported_strategies for locator in choice.locators)
+            ]
             selected_choice = next(
-                (
-                    choice for choice in observed_prompt.choices
-                    if selected_choice_key and choice.key == selected_choice_key
-                    and choice.outcome_status != "unavailable"
-                    and any(locator.strategy in supported_strategies for locator in choice.locators)
-                ),
+                (choice for choice in available_choices if choice.key == selected_choice_key),
                 None,
             )
             if selected_choice is None:
@@ -767,19 +768,11 @@ class AutopilotSuiteService:
                     "deny" if prompt_kind in {"location_settings", "other"} else "allow"
                 )
                 ordered_choices = sorted(
-                    observed_prompt.choices,
-                    key=lambda choice: (
-                        choice.decision != preferred_decision,
-                        choice.outcome_status == "unavailable",
-                    ),
+                    available_choices,
+                    key=lambda choice: choice.decision != preferred_decision,
                 )
                 selected_choice = next(
-                    (
-                        choice for choice in ordered_choices
-                        if choice.decision in {"allow", "deny"}
-                        and choice.outcome_status != "unavailable"
-                        and any(locator.strategy in supported_strategies for locator in choice.locators)
-                    ),
+                    (choice for choice in ordered_choices if choice.decision in {"allow", "deny"}),
                     None,
                 )
             if selected_choice is None:
@@ -817,6 +810,12 @@ class AutopilotSuiteService:
             })
             setup_case_dir = evidence_dir / "entry-prompt-setup" / f"{attempt + 1:02d}"
             setup_case_dir.mkdir(parents=True, exist_ok=True)
+            consumed_refs.add((observed_prompt.prompt_id, selected_choice.key))
+            choice_evidence = {
+                "prompt_kind": prompt_kind,
+                "choice": selected_choice.key,
+                "decision": selected_choice.decision,
+            }
             try:
                 self._execute_test(
                     driver,
@@ -830,16 +829,17 @@ class AutopilotSuiteService:
                     discovery,
                 )
             except AssertionError as exc:
+                if prompt_kind == "runtime_permission" and prompt_id and len(available_choices) > 1:
+                    live_source = safe_page_source(driver)
+                    if AutopilotDiscoveryService._runtime_prompt_fingerprint(driver, live_source, target_kind) == prompt_id:
+                        # Keep the attempted option in the evidence and try a
+                        # different observed choice on this exact prompt.
+                        setup_choices.append({**choice_evidence, "status": "did_not_advance"})
+                        continue
                 raise ProviderLifecycleUnavailable(
                     "The recorded startup permission choice did not restore the app."
                 ) from exc
-            consumed_refs.add((observed_prompt.prompt_id, selected_choice.key))
-            setup_choices.append({
-                "prompt_kind": prompt_kind,
-                "choice": selected_choice.key,
-                "decision": selected_choice.decision,
-                "status": "passed",
-            })
+            setup_choices.append({**choice_evidence, "status": "passed"})
 
         final_source = safe_page_source(driver)
         final_prompt_kind = AutopilotDiscoveryService._runtime_prompt_kind(
@@ -2369,16 +2369,35 @@ class AutopilotSuiteService:
     ) -> bool:
         if discovery is None or discovery.authenticated_surface_observed:
             return False
+        from app.services.autopilot_discovery import AutopilotDiscoveryService
+
         reason = (discovery.stop_reason or "").casefold()
-        if not any(message in reason for message in (
+        response_stayed_on_form = any(message in reason for message in (
             "sign-in returned to the same screen",
             "sign-in form stayed unchanged after bounded submission",
+        ))
+        explicit_failure = any(message in reason for message in (
             "app rejected the saved uat sign-in details",
             "uat account is locked",
             "app reported a network or service error after sign-in",
-        )):
+        ))
+        if not response_stayed_on_form and not explicit_failure:
             return False
         screens = {screen.screen_id: screen for screen in discovery.screens}
+        observed_sign_in_steps: set[tuple[str, str, str]] = set()
+        if response_stayed_on_form and not explicit_failure:
+            # Cases may stop on an earlier sign-in screen that discovery
+            # reached. Only the exact recorded transition is replayable.
+            form_screens = {
+                screen.screen_id for screen in discovery.screens
+                if (fields := AutopilotDiscoveryService._credential_controls(screen))
+                and all(AutopilotDiscoveryService._credential_hint(field) != "otp" for field in fields)
+            }
+            observed_sign_in_steps = {
+                (edge.from_screen_id, edge.control_id, edge.to_screen_id) for edge in discovery.transitions
+                if edge.action == "tap" and edge.to_screen_id != edge.from_screen_id
+                and edge.from_screen_id in form_screens and edge.to_screen_id in form_screens
+            }
         for step in test.steps:
             if step.action not in {"tap", "click"} or not step.screen_id:
                 continue
@@ -2393,28 +2412,24 @@ class AutopilotSuiteService:
             )
             if not credentials_present:
                 continue
-            control = next(
-                (
-                    item
-                    for item in screen.controls
-                    if (
-                        step.locator_strategy
-                        and step.locator_value
-                        and any(
-                            locator.strategy == step.locator_strategy
-                            and locator.value == step.locator_value
-                            for locator in item.locators
-                        )
+            controls = [
+                item for item in screen.controls
+                if cls._auth_submit_label(item.semantic_label) and (
+                    any(
+                        locator.strategy == step.locator_strategy and locator.value == step.locator_value
+                        for locator in item.locators
                     )
                     or (
                         step.target
                         and cls._normalize_screen_text(item.semantic_label)
                         == cls._normalize_screen_text(step.target)
                     )
-                ),
-                None,
-            )
-            if control and cls._auth_submit_label(control.semantic_label):
+                )
+            ]
+            if controls and not any(
+                (screen.screen_id, control.control_id, step.expected_resulting_screen_id) in observed_sign_in_steps
+                for control in controls
+            ):
                 return True
         return False
 
@@ -3876,17 +3891,20 @@ class AutopilotSuiteService:
                 element.click()
                 deadline = time.monotonic() + 12.0
                 returned_to_app = False
+                same_prompt_visible = False
                 while time.monotonic() < deadline:
                     current_source = safe_page_source(driver)
                     next_prompt_kind = AutopilotDiscoveryService._runtime_prompt_kind(
                         driver, current_source, target_kind
                     )
+                    same_prompt_visible = False
                     if next_prompt_kind:
                         next_prompt_id = AutopilotDiscoveryService._runtime_prompt_fingerprint(
                             driver,
                             current_source,
                             target_kind,
                         )
+                        same_prompt_visible = next_prompt_kind == actual_kind and next_prompt_id == initial_prompt_id
                         if next_prompt_kind != actual_kind or (
                             next_prompt_id and initial_prompt_id and next_prompt_id != initial_prompt_id
                         ):
@@ -3915,6 +3933,10 @@ class AutopilotSuiteService:
                             break
                     time.sleep(0.25)
                 if not returned_to_app:
+                    if same_prompt_visible:
+                        raise AssertionError(
+                            "The choice was tapped and the same prompt remained visible."
+                        )
                     raise AssertionError("The selected prompt choice did not reach the app or a new observed system prompt")
                 prompt_source_id = initial_prompt_id
                 prompt_choice_key = step.value
