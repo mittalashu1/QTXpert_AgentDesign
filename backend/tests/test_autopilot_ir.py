@@ -879,6 +879,26 @@ def test_short_assertion_does_not_match_a_longer_unrelated_control():
     assert compiler._best_control(screen, "Email address", interaction=False) is email
 
 
+def test_exact_date_label_wins_over_similar_observed_dates():
+    compiler = AutopilotIRCompiler()
+    start = _control("from_date", "From Date *", risk="review")
+    populated_start = _control("populated_from_date", "From Date * 15 Jun 2026", risk="review")
+    end = _control("to_date", "To Date *", risk="review")
+    screen = DiscoveredScreen(
+        screen_id="screen-statement",
+        fingerprint="statement-filters",
+        controls=[start, populated_start, end],
+    )
+
+    assert compiler._best_control(screen, "To Date *", interaction=True, allow_full_uat=True) is end
+    assert compiler._best_control(screen, "To Date *", interaction=False) is end
+    assert compiler._best_control(screen, "To Date *", interaction=True) is None
+
+    duplicate = _control("duplicate_date", "To Date *", risk="review")
+    ambiguous = screen.model_copy(update={"controls": [*screen.controls, duplicate]})
+    assert compiler._best_control(ambiguous, "To Date *", interaction=True, allow_full_uat=True) is None
+
+
 
 
 

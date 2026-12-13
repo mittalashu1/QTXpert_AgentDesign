@@ -16,6 +16,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 from urllib.parse import urldefrag, urljoin, urlparse
+from uuid import uuid4
 
 from app.config import Settings
 from app.schemas.autopilot import (
@@ -30,6 +31,7 @@ from app.schemas.autopilot import (
     DiscoveryLocator,
     QTXTestIR,
 )
+from app.services.autopilot_field_probes import visible_copy_issue
 from app.services.autopilot import AutopilotPrototypeService
 from app.services.appium_compat import ProviderLifecycleUnavailable
 from app.services.autopilot_instructions import is_transit, matches_module, route_path, scope_allows_navigation
@@ -483,6 +485,7 @@ class AutopilotWebService:
                 controls = self._ensure_auth_input_semantics(
                     await self._controls(page, modules, in_scope=in_scope, link_targets=page_links)
                 )
+                issues = list(dict.fromkeys([*issues, *(item for control in controls for item in control.ui_issues)]))
                 fingerprint = hashlib.sha256(
                     f"{page.url}|{title}|{','.join(item.control_id for item in controls)}".encode("utf-8")
                 ).hexdigest()
@@ -954,21 +957,25 @@ class AutopilotWebService:
             self._sign_in_fields(screen.controls) for screen in discovery.screens
         ))
         screens = {screen.screen_id: screen for screen in discovery.screens} if discovery else {}
-        signed_in_storage: dict | None = None
+        signed_in_context = None
+        signed_in_page = None
+        sign_in_unavailable = False
+        evidence_root = self.prototype._job_dir(job_id) / "evidence" / "web-suite" / uuid4().hex
         async with self._playwright_context() as (manager, browser):
             for test in tests:
                 test_started = time.perf_counter()
                 status_value = "passed"
                 error = None
                 safe_test_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", test.test_id)[:100]
-                evidence_root = self.prototype._job_dir(job_id) / "evidence" / "web-suite"
                 evidence_dir = evidence_root / safe_test_id
                 evidence_dir.mkdir(parents=True, exist_ok=True)
+                actions: list[dict[str, Any]] = []
                 evidence: dict[str, Any] = {
                     "provider": "playwright",
                     "target_url": target_url,
                     "read_only": True,
                     "evidence_dir": str(evidence_dir),
+                    "actions": actions,
                 }
                 video_requested = self._is_video_case(test)
                 # Keep recordings for non-sensitive synthetic probes.  A case
@@ -983,6 +990,9 @@ class AutopilotWebService:
                 destination = start_url if start_url in eligible_pages and start_url != target_url else None
                 if destination and sign_in_observed:
                     sensitive_case = True
+                share_sign_in = bool(destination and sign_in_observed and test.bucket not in {
+                    "security", "installation", "permissions", "resilience", "integration", "sit", "uat",
+                })
                 if sensitive_case:
                     # Never start a recording for a journey that can contain a
                     # user-provided credential/OTP or other saved sensitive
@@ -993,10 +1003,11 @@ class AutopilotWebService:
                 context = None
                 page = None
                 dialogs: list[str] = []
+                dialog_handler = partial(self._record_dialog, dialogs, self._protected_values(input_values))
+                reused_context = share_sign_in and signed_in_context is not None
+                replaying_sign_in = False
                 try:
                     context_options: dict[str, Any] = {"ignore_https_errors": False}
-                    if destination and signed_in_storage:
-                        context_options["storage_state"] = signed_in_storage
                     if video_requested:
                         video_dir = evidence_dir / "video"
                         video_dir.mkdir(parents=True, exist_ok=True)
@@ -1009,20 +1020,19 @@ class AutopilotWebService:
                                 },
                             }
                         )
-                    try:
-                        context = await browser.new_context(**context_options)
-                    except Exception:
-                        if not video_requested:
-                            raise
-                        # Recording support is provider/version dependent. Fall
-                        # back to the normal read-only context rather than
-                        # failing a functional check solely because video is
-                        # unavailable.
-                        video_status = "unsupported"
-                        context = await browser.new_context(ignore_https_errors=False)
-                    await context.route("**/*", self._safe_route)
-                    page = await context.new_page()
-                    page.on("dialog", partial(self._record_dialog, dialogs, self._protected_values(input_values)))
+                    if reused_context:
+                        context = signed_in_context
+                    else:
+                        try:
+                            context = await browser.new_context(**context_options)
+                        except Exception:
+                            if not video_requested:
+                                raise
+                            video_status = "unsupported"
+                            context = await browser.new_context(ignore_https_errors=False)
+                        await context.route("**/*", self._safe_route)
+                    page = signed_in_page if reused_context else await context.new_page()
+                    page.on("dialog", dialog_handler)
                     navigation_timeout = self.settings.AUTOPILOT_WEB_TIMEOUT_SECONDS * 1000
                     response = await page.goto(
                         destination or target_url,
@@ -1032,13 +1042,21 @@ class AutopilotWebService:
                     if discovery and destination and sign_in_observed:
                         redirected = urldefrag(page.url)[0] != urldefrag(destination)[0]
                         denied = response is not None and response.status in {401, 403}
-                        if redirected or denied or self._sign_in_fields(self._ensure_auth_input_semantics(await self._controls(page))):
+                        on_login = bool(self._sign_in_fields(self._ensure_auth_input_semantics(await self._controls(page))))
+                        if redirected or denied or on_login:
+                            if sign_in_unavailable:
+                                raise ProviderLifecycleUnavailable(
+                                    "An earlier case could not restore sign-in. Review the sign-in status or Test Data."
+                                )
+                            replaying_sign_in = True
                             await page.goto(target_url, wait_until="domcontentloaded", timeout=navigation_timeout)
                             response = await self._open_observed_case_page(
                                 page, target_url, destination, discovery, input_values, destination_screen=first_screen,
                             )
-                            if response is not None and response.status < 400:
-                                signed_in_storage = await context.storage_state()
+                            evidence["sign_in_replayed"] = True
+                            replaying_sign_in = False
+                        elif reused_context:
+                            evidence["authenticated_session_reused"] = True
                     if destination and urldefrag(page.url)[0] != urldefrag(destination)[0]:
                         raise ProviderLifecycleUnavailable("The application redirected away from the observed case page.")
                     status_code = response.status if response is not None else None
@@ -1049,14 +1067,20 @@ class AutopilotWebService:
                         raise AssertionError(dialogs[0])
                     if status_code is not None and status_code >= 400:
                         raise AssertionError(f"Website returned HTTP {status_code}")
+                    actions.append({"action": "navigate", "screen_id": first_screen.screen_id if first_screen else None})
+                    if share_sign_in:
+                        signed_in_context = context
+                        signed_in_page = page
                     for step in test.steps:
                         if step.action in {"launch_app", "inspect_ui", "capture_evidence"}:
                             continue
+                        action = {"action": step.action, "target": step.target, "screen_id": step.screen_id}
                         if step.action == "wait_for_state":
                             await page.wait_for_load_state(
                                 "domcontentloaded",
                                 timeout=min(120000, int(step.timeout_ms or 1000)),
                             )
+                            actions.append(action)
                             continue
                         if step.action == "assert_business_text":
                             try:
@@ -1065,6 +1089,8 @@ class AutopilotWebService:
                                 )
                             except Exception:
                                 raise AssertionError("The business-confirmed text was not visible.") from None
+                            evidence["business_confirmation_visible"] = True
+                            actions.append(action)
                             continue
                         if step.action not in {
                             "tap",
@@ -1087,7 +1113,15 @@ class AutopilotWebService:
                                 if await field.evaluate(
                                     "el => el.getAttribute('aria-invalid') === 'true' || Boolean(el.validationMessage)"
                                 ):
+                                    evidence["field_validation_observed"] = True
+                                    actions.append(action)
                                     continue
+                                if step.assertion and step.assertion.startswith("maxlength:"):
+                                    limit = int(step.assertion.partition(":")[2])
+                                    if len(await field.input_value()) == limit:
+                                        evidence["field_validation_observed"] = True
+                                        actions.append(action)
+                                        continue
                                 raise AssertionError(f"No field-level validation feedback was observed for {step.target}.")
                             # Look for an explicit validation affordance rather
                             # than treating a successful DOM interaction as a
@@ -1104,6 +1138,8 @@ class AutopilotWebService:
                                     raise AssertionError(
                                         f"No validation feedback was visible after exercising {step.target or 'the field'}"
                                     )
+                            evidence["field_validation_observed"] = True
+                            actions.append(action)
                             continue
                         if step.locator_strategy != "css" or not step.locator_value:
                             raise AssertionError("A deterministic CSS locator is required for this journey")
@@ -1144,6 +1180,7 @@ class AutopilotWebService:
                             )
                             if value is None or observed["value"] != value or observed["invalid"]:
                                 raise AssertionError(f"{step.target} did not retain the test input in a valid state.")
+                            evidence["field_validation_observed"] = True
                         elif step.action == "select":
                             option = str(step.value or "").strip()
                             if not option:
@@ -1158,6 +1195,7 @@ class AutopilotWebService:
                             expected_url = str(step.assertion or step.value or "").strip()
                             if expected_url and expected_url not in page.url:
                                 raise AssertionError("The observed URL did not match the grounded expectation")
+                        actions.append(action)
                         if dialogs:
                             raise AssertionError(dialogs[0])
                     # Every executed web case gets its own screenshot and HTML
@@ -1216,6 +1254,7 @@ class AutopilotWebService:
                 except ProviderLifecycleUnavailable as exc:
                     status_value = "blocked"
                     error = str(exc)
+                    sign_in_unavailable = sign_in_unavailable or replaying_sign_in
                 except AssertionError as exc:
                     status_value, error = "failed", str(exc)[:1200]
                 except Exception as exc:
@@ -1223,7 +1262,10 @@ class AutopilotWebService:
                 finally:
                     if dialogs:
                         evidence["browser_dialogs"] = list(dict.fromkeys(dialogs))
-                    if context is not None:
+                    if signed_in_context is not None and context is signed_in_context:
+                        if page is not None:
+                            page.remove_listener("dialog", dialog_handler)
+                    elif context is not None:
                         try:
                             # Playwright finalizes the WebM only when its
                             # context closes. Resolve the path afterwards.
@@ -1314,6 +1356,7 @@ class AutopilotWebService:
                             id => el.ownerDocument.getElementById(id)?.textContent || ""
                         ).join(" ").trim();
                         const label = Array.from(el.labels || [], item => item.textContent || "").join(" ").trim();
+                        const style = getComputedStyle(el);
                         return {
                             tag: el.tagName.toLowerCase(),
                             aria: labelledBy || el.getAttribute("aria-label") || "",
@@ -1321,6 +1364,12 @@ class AutopilotWebService:
                             linkUrl: el.tagName === "A" && el.hasAttribute("href") ? el.href : "",
                             editable: el.isContentEditable || false,
                             readOnly: el.readOnly === true,
+                            constraints: Object.fromEntries(
+                                ["min", "max", "step", "minlength", "maxlength", "required"]
+                                    .filter(key => el.hasAttribute(key)).map(key => [key, el.getAttribute(key)])
+                            ),
+                            clipsText: style.textOverflow === "ellipsis" && el.clientWidth > 0
+                                && el.scrollWidth > el.clientWidth,
                             globalNavigation: Boolean(el.closest('header, nav, [role=navigation], [role=tablist], [role=tab]')),
                         };
                     }"""
@@ -1362,6 +1411,19 @@ class AutopilotWebService:
                 link_url = observed["linkUrl"]
                 role = await element.get_attribute("role")
                 clickable = tag in {"a", "button"} or input_button or role in {"button", "tab"}
+                ui_issues = []
+                copy_issue = visible_copy_issue(text)
+                if copy_issue:
+                    ui_issues.append(copy_issue)
+                if observed.get("clipsText") and text.strip():
+                    ui_issues.append("Visible text is clipped with an ellipsis. Review the layout at this viewport.")
+                if (clickable or input_capable) and not (aria or observed["label"] or text or title):
+                    try:
+                        snapshot = await element.aria_snapshot(timeout=1500)
+                        if snapshot and _NAMED_ROLE.match(snapshot) is None:
+                            ui_issues.append("An interactive control has no accessible name.")
+                    except Exception:
+                        pass
                 if modules and href:
                     if not _scope_allows_link(modules, page.url, link_url, label, inside=in_scope):
                         continue
@@ -1413,6 +1475,10 @@ class AutopilotWebService:
                         enabled=(await element.is_enabled()),
                         input_capable=input_capable,
                         input_type="one-time-code" if one_time_code else input_type or None,
+                        input_constraints={
+                            key: str(value)[:32] for key, value in (observed.get("constraints") or {}).items()
+                        } if input_capable else {},
+                        ui_issues=ui_issues,
                         input_kind=(
                             "credential" if one_time_code else self._runtime_input_kind(
                                 tag,

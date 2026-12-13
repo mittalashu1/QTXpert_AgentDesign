@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
+from fastapi.responses import Response
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,6 +41,8 @@ from app.schemas.autopilot import (
     AutopilotExecutionMode,
     AutopilotInitialInput,
     AutopilotInputSubmission,
+    AutopilotFixtureBatch,
+    AutopilotFixtureEntry,
     AutopilotApplicationMap as AutopilotApplicationMapSchema,
     AutopilotAnalysisRerunRequest,
     AutopilotAutomationBundle,
@@ -68,8 +71,10 @@ from app.schemas.autopilot import (
     AutopilotScopeSource,
     AutopilotTestAuditReport,
     AutopilotSuiteRequest,
+    AutopilotSuiteHistory,
     AutopilotSuiteResult,
     AutopilotSuiteRunStatus,
+    AutopilotSuiteTestResult,
 )
 from app.schemas.execution import AutopilotDefectCreate, DefectJiraDraftOut, DefectOut
 from app.schemas.upload_repository import ReuseUploadedAssetRequest
@@ -96,7 +101,21 @@ from app.services.autopilot_ir import (
     starting_field_for_request,
 )
 from app.services.autopilot_report import build_test_audit_report
+from app.services.autopilot_outcomes import with_execution_evidence
+from app.services.autopilot_test_data_workbook import (
+    MAX_WORKBOOK_BYTES,
+    export_workbook,
+    fixture_submissions,
+    import_workbook,
+    pending_fixture_requests,
+)
 from app.services.autopilot_suite import AutopilotSuiteService
+from app.services.autopilot_suite_history import (
+    get_suite_iteration,
+    list_suite_iterations,
+    queued_suite_iteration,
+    save_suite_iteration,
+)
 from app.services.device_farm import DeviceFarmService
 from app.services.local_autopilot import LocalAndroidTarget
 from app.services.autopilot_workflow import (
@@ -1729,6 +1748,7 @@ def _merge_discovery_snapshot(
             "last_attempt_at": latest.finished_at,
             "last_attempt_screens": latest.screens,
             "local_session_interrupted": latest.local_session_interrupted,
+            "skip_sign_in": latest.skip_sign_in,
         }
     )
 
@@ -2112,14 +2132,21 @@ def _setup_profile(
                 auto_synthetic = (
                     item.category == "test_data"
                     and not item.sensitive
+                    and not item.requires_seeded_value
                     and not decision
                     and not runtime_reference_present
                 )
                 reference_present = runtime_reference_present or auto_synthetic
+                affected_cases = [
+                    test.id for test in analysis.tests
+                    if test.runtime_screen_id == item.screen_id and item.field_label
+                    and any(item.field_label.casefold() in step.casefold() for step in test.steps)
+                ] if item.requires_seeded_value else []
                 runtime_requests.append(
                     item.model_copy(
                         update={
                             "reference_present": reference_present,
+                            "required_for": affected_cases or item.required_for,
                             "status": (
                                 "skipped"
                                 if decision == "skip"
@@ -2182,6 +2209,7 @@ def _setup_profile(
                 auto_synthetic = (
                     item.category == "test_data"
                     and not item.sensitive
+                    and not item.requires_seeded_value
                     and not decision
                     and not runtime_reference_present
                 )
@@ -2479,7 +2507,10 @@ async def _setup_with_input_metadata(
         raw["safe_authentication_approved"] = True
     elif approval_decision == "skip":
         raw["safe_authentication_approved"] = False
-    elif any(item.job_id != job_id for item in bindings.values()):
+    elif any(
+        item.job_id != job_id and item.category == "credential" and item.key != "account_role"
+        for item in bindings.values()
+    ):
         raw["safe_authentication_approved"] = True
     return _setup_profile(job_id, raw, analysis, discovery)
 
@@ -2710,6 +2741,7 @@ async def _resolve_discovery_input_values(
     discovery: Optional[AutopilotDiscoveryResult] = None,
     *,
     consume_otp: bool = True,
+    include_authentication: bool = True,
 ) -> tuple[dict[str, str], set[str]]:
     """Resolve approved checkpoint values for live discovery and mobile replay.
 
@@ -2721,9 +2753,9 @@ async def _resolve_discovery_input_values(
     """
     auth_rejected = _saved_authentication_was_rejected(discovery, setup)
     values, sensitive_keys = await _resolve_suite_input_values(
-        db, settings, record, setup, include_authentication=not auth_rejected,
+        db, settings, record, setup, include_authentication=include_authentication and not auth_rejected,
     )
-    if record is None or setup is None or auth_rejected or not setup.safe_authentication_approved:
+    if not include_authentication or record is None or setup is None or auth_rejected or not setup.safe_authentication_approved:
         return values, sensitive_keys
 
     bindings = bound_input_metadata(setup)
@@ -5251,13 +5283,13 @@ async def list_autopilot_test_data(
     inputs = AutopilotInputRecord
     jobs = AutopilotJob
     rows = await db.execute(
-        select(inputs.id, inputs.label, inputs.category, inputs.updated_at,
+        select(inputs.id, inputs.input_key, inputs.label, inputs.category, inputs.updated_at,
                jobs.filename, jobs.target_kind, jobs.surface_identity)
         .join(jobs, jobs.job_id == inputs.job_id)
         .where(
             inputs.owner_id == user.id, inputs.project_id == project_id,
             jobs.owner_id == user.id, jobs.project_id == project_id,
-            inputs.category.in_(("credential", "test_data")),
+            inputs.category.in_(("credential", "test_data", "acceptance", "integration", "environment")),
             inputs.save_for_reuse.is_(True), inputs.encrypted_value.is_not(None),
             or_(inputs.expires_at.is_(None), inputs.expires_at > datetime.now(timezone.utc)),
         )
@@ -5265,7 +5297,9 @@ async def list_autopilot_test_data(
         .order_by(inputs.surface_key, inputs.input_key, inputs.updated_at.desc(), inputs.id.desc())
     )
     return [AutopilotRepositoryInput(
-        id=row.id, label=row.label, category=row.category, updated_at=row.updated_at,
+        id=row.id, label=row.label,
+        category="credential" if row.category == "credential" and row.input_key != "account_role" else "test_data",
+        updated_at=row.updated_at,
         application=row.surface_identity if row.target_kind == "web" and row.surface_identity else row.filename,
     ) for row in sorted(rows.all(), key=lambda item: item.updated_at, reverse=True)]
 
@@ -5337,9 +5371,95 @@ async def update_autopilot_setup(
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
-    """Persist dependency references without accepting passwords, tokens or OTPs."""
+    """Persist the runner setup and encrypt any submitted checkpoint values."""
+    return await _update_autopilot_setup(job_id, payload, user, settings, db)
+
+
+@router.get("/{job_id}/setup/test-data-workbook")
+async def download_autopilot_fixture_workbook(
+    job_id: str,
+    user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    case_id: Annotated[list[str] | None, Query()] = None,
+    request_key: Annotated[list[str] | None, Query()] = None,
+):
+    setup = await get_autopilot_setup(job_id, user, settings, db)
+    requests = pending_fixture_requests(setup, set(case_id) if case_id is not None else None)
+    if request_key is not None:
+        keys = set(request_key)
+        requests = {key: request for key, request in requests.items() if key in keys}
+    return Response(
+        content=await asyncio.to_thread(export_workbook, job_id, requests),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="autopilot-test-data.xlsx"'},
+    )
+
+
+@router.post("/{job_id}/setup/test-data-workbook", response_model=AutopilotSetupProfile)
+async def upload_autopilot_fixture_workbook(
+    job_id: str,
+    workbook: Annotated[UploadFile, File()],
+    user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+):
+    await _require_owned_job(_service(settings), job_id, user)
+    try:
+        entries = await asyncio.to_thread(
+            import_workbook, await workbook.read(MAX_WORKBOOK_BYTES + 1), job_id
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return await _update_autopilot_setup(job_id, None, user, settings, db, fixture_entries=entries)
+
+
+@router.put("/{job_id}/setup/test-data", response_model=AutopilotSetupProfile)
+async def save_autopilot_fixtures(
+    job_id: str,
+    payload: AutopilotFixtureBatch,
+    user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+):
+    return await _update_autopilot_setup(job_id, None, user, settings, db, fixture_entries=payload.entries)
+
+
+async def _update_autopilot_setup(
+    job_id: str,
+    payload: AutopilotSetupUpdateRequest | None,
+    user: User,
+    settings: Settings,
+    db: AsyncSession,
+    *,
+    fixture_entries: list[AutopilotFixtureEntry] | None = None,
+) -> AutopilotSetupProfile:
     service = _service(settings)
     job = await _require_owned_job(service, job_id, user)
+    record = await _safe_job_record(db, job_id, user.id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Autopilot setup storage is temporarily unavailable.",
+        )
+    try:
+        analysis = await service.load_analysis(job_id)
+    except FileNotFoundError:
+        analysis = None
+    if fixture_entries is not None:
+        await db.refresh(record, with_for_update=True)
+    discovery = _record_discovery(record, job)
+    current_profile = await _setup_with_input_metadata(db, record, job_id, analysis, discovery)
+    if fixture_entries is not None:
+        try:
+            submissions = fixture_submissions(fixture_entries, pending_fixture_requests(current_profile))
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        payload = AutopilotSetupUpdateRequest(
+            **current_profile.model_dump(exclude={"input_submissions"}),
+            input_submissions=submissions,
+        )
+    assert payload is not None
     reference_fields = (
         "credential_reference",
         "environment_url",
@@ -5378,18 +5498,6 @@ async def update_autopilot_setup(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="At most 50 runtime input references may be saved per checkpoint.",
         )
-    record = await _safe_job_record(db, job_id, user.id)
-    if record is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Autopilot setup storage is temporarily unavailable.",
-        )
-    try:
-        analysis = await service.load_analysis(job_id)
-    except FileNotFoundError:
-        analysis = None
-    discovery = _record_discovery(record, job)
-    current_profile = await _setup_with_input_metadata(db, record, job_id, analysis, discovery)
     request_map = {
         item.key: item
         for item in [*(current_profile.input_requests or []), *(current_profile.runtime_input_requests or [])]
@@ -5434,7 +5542,7 @@ async def update_autopilot_setup(
         stored["safe_authentication_approved"] = True
     elif approval_decision == "skip":
         stored["safe_authentication_approved"] = False
-    elif any(decision in {"provide", "reuse"} and request_map[key].category == "credential"
+    elif any(decision in {"provide", "reuse"} and request_map[key].category == "credential" and key != "account_role"
              for key, decision in decisions.items()):
         stored["safe_authentication_approved"] = True
     stored["saved_inputs"] = [item.model_dump(mode="json") for item in saved_inputs]
@@ -5666,7 +5774,12 @@ async def _discover_autopilot_target(
     job = await _require_owned_job(service, job_id, user, owner_id=owner_id)
     record = await _safe_job_record(db, job_id, owner_id)
     stored_setup = getattr(record, "setup_profile", None) or job.get("setup_profile") or {}
-    payload = payload.model_copy(update={"scope_modules": list(stored_setup.get("scope_modules") or [])})
+    stored_modules = list(stored_setup.get("scope_modules") or [])
+    # An owned queued suite can narrow its crawl. A saved intake scope is
+    # retained here so the longer scan never invents a broader target.
+    payload = payload.model_copy(update={
+        "scope_modules": stored_modules or (payload.scope_modules if run_id else []),
+    })
     _ensure_runtime_operation_available(job, record, "start Runtime Discovery", owning_run_id=run_id)
     target_kind = str(job.get("target_kind") or "android")
     continuation = None
@@ -5686,6 +5799,7 @@ async def _discover_autopilot_target(
             or continuation.local_runner_id != payload.local_runner_id
             or continuation.full_uat_exploration != payload.full_uat_exploration
             or continuation.transaction_journey_mapping_requested != payload.include_transaction_journeys
+            or continuation.skip_sign_in != payload.skip_sign_in
         ):
             raise HTTPException(
                 status_code=409,
@@ -5739,6 +5853,7 @@ async def _discover_autopilot_target(
         record,
         setup_for_discovery,
         existing_discovery,
+        **({"include_authentication": False} if payload.skip_sign_in else {}),
     )
     if target_kind == "web":
         web_request = payload.model_copy(update={
@@ -5783,6 +5898,7 @@ async def _discover_autopilot_target(
             record,
             setup_for_discovery,
             existing_discovery,
+            **({"include_authentication": False} if payload.skip_sign_in else {}),
         )
         if target_kind == "ios" and payload.provider == "appium" and not payload.appium_app:
             # A hosted Appium endpoint cannot see a Render-local IPA path. The
@@ -5806,7 +5922,10 @@ async def _discover_autopilot_target(
         current_checkpoint = _record_discovery(record, job)
         if current_checkpoint is None or current_checkpoint.exploration_cursor != continuation.exploration_cursor:
             raise HTTPException(status_code=409, detail="A newer discovery pass was saved. Refresh this run to continue from it.")
-    result = result.model_copy(update={"transaction_journey_mapping_requested": payload.include_transaction_journeys})
+    result = result.model_copy(update={
+        "transaction_journey_mapping_requested": payload.include_transaction_journeys,
+        "skip_sign_in": payload.skip_sign_in,
+    })
     # A transient provider failure (or a session stuck on Android system UI)
     # must not erase a previously successful screen graph. Keep the prior map
     # for reports/execution and expose the failed attempt through the durable
@@ -6015,37 +6134,24 @@ async def _discover_autopilot_target(
     return persisted_discovery
 
 
-def _strip_suite_evidence_paths(result: AutopilotSuiteResult) -> AutopilotSuiteResult:
-    """Remove worker-local evidence paths before a result crosses the API.
+def _strip_suite_case_evidence_paths(test: AutopilotSuiteTestResult) -> AutopilotSuiteTestResult:
+    evidence = dict(test.evidence)
+    for path_key in ("evidence_dir", "screenshot_path", "page_source_path", "video_path"):
+        evidence.pop(path_key, None)
+    observed_prompts = [
+        prompt.model_copy(update={"screenshot_path": None, "page_source_path": None})
+        if prompt.screenshot_path or prompt.page_source_path else prompt
+        for prompt in test.observed_runtime_prompts
+    ]
+    if evidence == test.evidence and observed_prompts == test.observed_runtime_prompts:
+        return test
+    return test.model_copy(update={"evidence": evidence, "observed_runtime_prompts": observed_prompts})
 
-    A database/storage outage must not turn a safe-suite response into a
-    filesystem disclosure.  The durable path is normally replaced by opaque
-    repository asset IDs in ``_persist_suite_evidence``; this fallback keeps
-    degraded responses safe when no job row is available to persist assets.
-    """
-    sanitized = []
-    changed = False
-    for test in result.tests:
-        evidence = dict(test.evidence or {})
-        for path_key in ("evidence_dir", "screenshot_path", "page_source_path", "video_path"):
-            if path_key in evidence:
-                evidence.pop(path_key, None)
-                changed = True
-        observed_prompts = []
-        for prompt in test.observed_runtime_prompts:
-            prompt_update = {}
-            if prompt.screenshot_path:
-                prompt_update["screenshot_path"] = None
-                changed = True
-            if prompt.page_source_path:
-                prompt_update["page_source_path"] = None
-                changed = True
-            observed_prompts.append(prompt.model_copy(update=prompt_update))
-        sanitized.append(test.model_copy(update={
-            "evidence": evidence,
-            "observed_runtime_prompts": observed_prompts,
-        }))
-    return result.model_copy(update={"tests": sanitized}) if changed else result
+
+def _strip_suite_evidence_paths(result: AutopilotSuiteResult) -> AutopilotSuiteResult:
+    """Expose repository asset IDs while removing worker-local paths."""
+    sanitized = [_strip_suite_case_evidence_paths(test) for test in result.tests]
+    return result.model_copy(update={"tests": sanitized}) if sanitized != result.tests else result
 
 
 async def _persist_suite_evidence(
@@ -6072,9 +6178,14 @@ async def _persist_suite_evidence(
     repository_asset_id = job_record.repository_asset_id
     owner_id = owner_id or user.id
     persisted = []
-    total_assets = 0
-    video_assets = 0
+    saved_assets = [
+        asset for test in result.tests for asset in (test.evidence.get("evidence_assets") or [])
+        if isinstance(asset, dict) and asset.get("asset_id")
+    ]
+    total_assets = len(saved_assets)
+    video_assets = sum(asset.get("kind") == "video" for asset in saved_assets)
     max_assets = 120
+    evidence_prefix = f"suite-{result.run_id or result.job_id}"
     for test in result.tests:
         evidence = dict(test.evidence or {})
         raw_directory = evidence.pop("evidence_dir", None)
@@ -6084,7 +6195,7 @@ async def _persist_suite_evidence(
             raw_path = evidence.pop(path_key, None)
             if raw_path:
                 direct_paths.append(Path(str(raw_path)))
-        assets: list[dict[str, str]] = []
+        assets = list(evidence.get("evidence_assets") or [])
         candidates: list[Path] = []
         if directory is not None and directory.is_dir():
             try:
@@ -6122,7 +6233,7 @@ async def _persist_suite_evidence(
                     job_record,
                     settings,
                     str(path),
-                    filename=f"suite-{result.job_id[:8]}-{test.test_id}-prompt-{prompt.prompt_id}-{path.name}",
+                    filename=f"{evidence_prefix}-{test.test_id[:80]}-prompt-{prompt.prompt_id[:40]}-{path.name}",
                     content_type=content_type,
                     repository_asset_id=repository_asset_id,
                     owner_id=owner_id,
@@ -6180,7 +6291,7 @@ async def _persist_suite_evidence(
                 job_record,
                 settings,
                 str(path),
-                filename=f"suite-{result.job_id[:8]}-{test.test_id}-{path.name}",
+                filename=f"{evidence_prefix}-{test.test_id[:100]}-{path.name}",
                 content_type=content_type,
                 repository_asset_id=repository_asset_id,
                 max_bytes=settings.AUTOPILOT_VIDEO_MAX_BYTES if is_video else None,
@@ -6411,22 +6522,19 @@ async def _execute_autopilot_suite(
         if setup.progressive_intake:
             input_values, sensitive_input_keys = await _resolve_discovery_input_values(
                 db, settings, record, setup, discovery, consume_otp=False,
+                **({"include_authentication": False} if payload.skip_sign_in else {}),
             )
         else:
-            input_values, sensitive_input_keys = await _resolve_suite_input_values(db, settings, record, setup)
+            input_values, sensitive_input_keys = await _resolve_suite_input_values(
+                db, settings, record, setup, include_authentication=not payload.skip_sign_in,
+            )
         bundle = AutopilotIRCompiler().compile_bundle(
             analysis,
             discovery,
             setup,
             input_values=input_values,
         )
-        requested_ids = set(payload.test_ids)
-        requested_buckets = set(payload.buckets)
-        selected = [
-            item for item in bundle.tests
-            if (not requested_ids or item.test_id in requested_ids)
-            and (not requested_buckets or item.bucket in requested_buckets)
-        ]
+        selected = AutopilotSuiteService._select_tests(bundle.tests, payload)
         selected.sort(key=lambda item: not (item.readiness == "executable" and item.steps))
         if not payload.run_all_eligible:
             selected = selected[: payload.max_tests]
@@ -6497,13 +6605,16 @@ async def _execute_autopilot_suite(
         if payload.provider == "local_runner":
             input_values, sensitive_input_keys = await _resolve_discovery_input_values(
                 db, settings, record, setup, discovery, consume_otp=False,
+                **({"include_authentication": False} if payload.skip_sign_in else {}),
             )
         else:
-            input_values, sensitive_input_keys = await _resolve_suite_input_values(db, settings, record, setup)
+            input_values, sensitive_input_keys = await _resolve_suite_input_values(
+                db, settings, record, setup, include_authentication=not payload.skip_sign_in,
+            )
         batch_progress = None
         if run_id:
-            async def batch_progress(partial: AutopilotSuiteResult) -> None:
-                await _save_suite_run_progress(job_id, owner_id, run_id, partial)
+            async def batch_progress(partial: AutopilotSuiteResult) -> AutopilotSuiteResult | None:
+                return await _save_suite_run_progress(job_id, owner_id, run_id, partial, settings)
 
         result = await _run_suite_without_db_connection(
             db,
@@ -6517,7 +6628,10 @@ async def _execute_autopilot_suite(
             **({"on_batch_complete": batch_progress} if batch_progress else {}),
             **_local_autopilot_options(record, payload, analysis_for_setup),
         )
-    result = result.model_copy(update={"execution_mode": payload.execution_mode})
+    result = with_execution_evidence(result).model_copy(update={
+        "execution_mode": payload.execution_mode,
+        "run_id": run_id or str(uuid4()),
+    })
     # A remote run can outlive the database server's idle-connection window.
     # Rehydrate the durable row on a fresh transaction before saving evidence.
     record = await _safe_job_record(db, job_id, owner_id)
@@ -6610,6 +6724,7 @@ async def _execute_autopilot_suite(
     if record is not None:
         try:
             record.suite_execution = result.model_dump(mode="json")
+            await save_suite_iteration(db, job_id, result.run_id, "completed", result=result)
             await db.commit()
         except Exception:
             await db.rollback()
@@ -6635,23 +6750,38 @@ async def _execute_autopilot_suite(
 
 
 async def _save_suite_run_progress(
-    job_id: str, owner_id: UUID, run_id: str, result: AutopilotSuiteResult,
-) -> None:
+    job_id: str, owner_id: UUID, run_id: str, result: AutopilotSuiteResult, settings: Settings,
+) -> AutopilotSuiteResult | None:
+    saved = None
+    result = with_execution_evidence(result)
     try:
         async with AsyncSessionLocal() as db:
             record = await _safe_job_record(db, job_id, owner_id)
             current = _suite_run_state(record)
-            if record is None or current is None or current.run_id != run_id:
-                return
-            record.suite_execution = _strip_suite_evidence_paths(result).model_dump(mode="json")
+            if record is None or current is None or current.run_id != run_id or current.status != "running":
+                return None
+            actor = await db.get(User, owner_id)
+            if actor is not None:
+                saved = await _persist_suite_evidence(
+                    db, actor, record, settings, result.model_copy(update={"run_id": run_id}), owner_id=owner_id,
+                )
+                record = await _safe_job_record(db, job_id, owner_id)
+                current = _suite_run_state(record)
+                if record is None or current is None or current.run_id != run_id or current.status != "running":
+                    return saved
+            snapshot = saved or _strip_suite_evidence_paths(result).model_copy(update={"run_id": run_id})
+            record.suite_execution = snapshot.model_dump(mode="json")
+            await save_suite_iteration(db, job_id, run_id, "running", result=snapshot)
             record.suite_run = current.model_copy(update={
                 "completed_cases": result.executed_count,
                 "remaining_cases": result.remaining_count,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }).model_dump(mode="json")
             await db.commit()
+            return saved
     except Exception:
         logger.warning("Autopilot batch progress could not be saved job_id=%s", job_id, exc_info=True)
+        return saved
 
 
 async def _discover_for_queued_suite(
@@ -6659,9 +6789,12 @@ async def _discover_for_queued_suite(
     settings: Settings, db: AsyncSession,
 ) -> tuple[AutopilotSuiteRequest, Optional[AutopilotDiscoveryResult]]:
     """Keep the crawl and execution in the same server operation."""
-    explore_isolated_uat = request.execution_mode == "full_uat" and request.confirm_isolated_uat
+    # Guided discovery maps forms before execution. Older callers retain
+    # their existing full-UAT exploration setting.
+    legacy_exploration = request.include_transaction_submissions is None
+    explore_isolated_uat = legacy_exploration and request.execution_mode == "full_uat" and request.confirm_isolated_uat
     if (
-        request.execution_mode == "functional" and request.run_all_eligible and not request.prompt_only
+        legacy_exploration and request.execution_mode == "functional" and request.run_all_eligible and not request.prompt_only
         and request.target_kind in {"android", "ios"} and settings.AUTOPILOT_FULL_UAT_SANDBOX_VERIFIED
     ):
         try:
@@ -6678,7 +6811,20 @@ async def _discover_for_queued_suite(
         "include_transaction_journeys": request.target_kind != "web" and request.run_all_eligible,
         "full_uat_exploration": explore_isolated_uat,
         "confirm_isolated_uat": explore_isolated_uat,
+        "scope_modules": request.coverage_modules,
     })
+    if not legacy_exploration and not request.coverage_modules:
+        existing_record = await _safe_job_record(db, job_id, owner_id)
+        existing_job = await _service(settings).load_job(job_id)
+        saved = _record_discovery(existing_record, existing_job)
+        if (
+            saved and saved.can_continue and saved.exploration_cursor
+            and saved.provider == discovery_request.provider and saved.device_name == discovery_request.device_name
+            and saved.local_runner_id == discovery_request.local_runner_id and saved.skip_sign_in == request.skip_sign_in
+            and not saved.full_uat_exploration and not saved.observe_only
+            and saved.transaction_journey_mapping_requested == discovery_request.include_transaction_journeys
+        ):
+            discovery_request = discovery_request.model_copy(update={"continuation_token": saved.exploration_cursor})
     cursors: set[str] = set()
     previous = None
     local_recoveries = 0
@@ -6771,6 +6917,7 @@ async def _execute_queued_suite(
             record.suite_run = current.model_copy(update={
                 "status": "running", "updated_at": datetime.now(timezone.utc).isoformat(),
             }).model_dump(mode="json")
+            await save_suite_iteration(db, job_id, run_id, "running")
             await db.commit()
             if request.discover_first:
                 request, discovery_for_replay = await _discover_for_queued_suite(
@@ -6805,6 +6952,9 @@ async def _execute_queued_suite(
             return
         if result is not None:
             record.suite_execution = result.model_dump(mode="json")
+        await save_suite_iteration(
+            db, job_id, run_id, "failed" if error else "completed", result=result, error=error,
+        )
         record.suite_run = current.model_copy(update={
             "status": "failed" if error else "completed",
             "error": error,
@@ -6839,12 +6989,15 @@ async def start_autopilot_suite(
     if current and current.status in {"queued", "running"}:
         return current
     _ensure_runtime_operation_available(job, record, "start case execution")
+    if current and current.status == "failed" and current.error:
+        await save_suite_iteration(db, job_id, current.run_id, "failed", error=current.error)
     await _prepare_runtime_test_data(db, settings, service, record, payload, commit=False)
     run = AutopilotSuiteRunStatus(
         run_id=str(uuid4()), status="queued", updated_at=datetime.now(timezone.utc).isoformat(),
         activity="discovery" if payload.discover_first else "execution",
     )
     record.suite_run = run.model_dump(mode="json")
+    db.add(queued_suite_iteration(job_id, run.run_id, payload))
     await db.commit()
     _ACTIVE_SUITE_RUNS.add(run.run_id)
     execution = AutopilotSuiteRequest.model_validate(payload.model_dump())
@@ -6878,9 +7031,60 @@ async def get_autopilot_suite(
     if record is None or record.suite_execution is None:
         return None
     try:
-        return AutopilotSuiteResult.model_validate(record.suite_execution)
+        result = AutopilotSuiteResult.model_validate(record.suite_execution)
+        if result.run_id is None:
+            # The migration uses the saved report's database ID for its legacy suite.
+            result = result.model_copy(update={"run_id": str(record.id)})
+        return _strip_suite_evidence_paths(result)
     except ValueError:
         return None
+
+
+@router.get("/{job_id}/suite/history", response_model=AutopilotSuiteHistory)
+async def get_autopilot_suite_history(
+    job_id: str,
+    user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    case_id: str | None = Query(default=None, min_length=1, max_length=200),
+):
+    owner_id = user.id
+    await _require_owned_job(_service(settings), job_id, user, owner_id=owner_id)
+    record = await _safe_job_record(db, job_id, owner_id)
+    if record is None:
+        return AutopilotSuiteHistory()
+    history = await list_suite_iterations(db, record, limit=limit, offset=offset, case_id=case_id)
+    current = _suite_run_state(record)
+    for iteration in history.iterations:
+        if iteration.case_result is not None:
+            iteration.case_result = _strip_suite_case_evidence_paths(iteration.case_result)
+        if current and current.status == "failed" and iteration.run_id == current.run_id and iteration.status in {"queued", "running"}:
+            iteration.status = "failed"
+            iteration.error = current.error
+    return history
+
+
+@router.get("/{job_id}/suite/history/{run_id}", response_model=AutopilotSuiteResult | None)
+async def get_autopilot_suite_iteration(
+    job_id: str,
+    run_id: UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+):
+    owner_id = user.id
+    await _require_owned_job(_service(settings), job_id, user, owner_id=owner_id)
+    record = await _safe_job_record(db, job_id, owner_id)
+    iteration = await get_suite_iteration(db, record, str(run_id)) if record is not None else None
+    if iteration is None:
+        raise HTTPException(status_code=404, detail="Autopilot run not found.")
+    if iteration.result is None:
+        return None
+    return _strip_suite_evidence_paths(
+        AutopilotSuiteResult.model_validate({**iteration.result, "run_id": iteration.run_id}),
+    )
 
 
 def _suite_defect_evidence(test: dict) -> list[dict]:

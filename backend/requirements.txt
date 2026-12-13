@@ -39,6 +39,7 @@ httpx==0.28.1
 pypdf==5.1.0
 python-docx==1.1.2
 openpyxl==3.1.5
+defusedxml==0.7.1
 python-pptx==1.0.2
 PyYAML==6.0.3
 xlrd==2.0.1

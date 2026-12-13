@@ -30,6 +30,7 @@ AutopilotTargetKind = Literal["android", "ios", "web"]
 AutopilotProvider = Literal["browserstack", "devicefarm", "appium", "playwright", "local_runner"]
 AutopilotSuiteMode = Literal["functional", "safe_navigation", "full_uat"]
 AutopilotExecutionMode = Literal["functional", "safe_smoke", "safe_navigation", "full_uat"]
+MAX_AUTOPILOT_INPUT_SUBMISSIONS = 250
 
 # The phase is intentionally separate from the legacy ``status`` field.  The
 # latter is a transport/storage status used by older clients, while this
@@ -221,6 +222,7 @@ class AutopilotInputRequest(BaseModel):
     reason: str
     required_for: List[str] = Field(default_factory=list)
     sensitive: bool = False
+    requires_seeded_value: bool = False
     status: AutopilotInputStatus = "pending"
     reference_present: bool = False
     # Runtime discovery may add an exact field/control without ever exposing
@@ -774,7 +776,20 @@ class AutopilotSetupUpdateRequest(BaseModel):
     # Direct values are accepted only for this request and are encrypted by
     # the API before persistence. They are intentionally excluded from all
     # response schemas and job manifests.
-    input_submissions: List[AutopilotInputSubmission] = Field(default_factory=list, max_length=50)
+    input_submissions: List[AutopilotInputSubmission] = Field(
+        default_factory=list, max_length=MAX_AUTOPILOT_INPUT_SUBMISSIONS
+    )
+
+
+class AutopilotFixtureEntry(BaseModel):
+    key: str = Field(min_length=1, max_length=120)
+    value: str = Field(min_length=1, max_length=4000, repr=False)
+
+
+class AutopilotFixtureBatch(BaseModel):
+    entries: List[AutopilotFixtureEntry] = Field(
+        min_length=1, max_length=MAX_AUTOPILOT_INPUT_SUBMISSIONS
+    )
 
 
 class AutopilotSetupProfile(AutopilotSetupUpdateRequest):
@@ -916,6 +931,7 @@ class QTXTestIR(BaseModel):
     # Leading sign-in precondition for compatible in-session replays. The full
     # steps are retained for standalone execution and exports.
     sign_in_setup_count: int = Field(default=0, ge=0)
+    observed_start_screen_id: Optional[str] = None
     assertions: List[str] = Field(default_factory=list)
     appium_python: str = ""
     journey: Optional[str] = None
@@ -956,6 +972,7 @@ class AutopilotExecutionRequest(BaseModel):
         description="Optional app reference for a custom remote Appium provider. Cloud providers upload the APK automatically.",
     )
     no_reset: bool = False
+    skip_sign_in: bool = False
     auto_grant_permissions: bool = True
     browser: Literal["chromium"] = "chromium"
     run_instructions: Any = Field(default=None, repr=False, exclude=True)
@@ -1051,6 +1068,8 @@ class DiscoveredControl(BaseModel):
     input_kind: Optional[str] = None
     input_type: Optional[str] = None
     validation_behavior: Optional[str] = None
+    input_constraints: Dict[str, str] = Field(default_factory=dict)
+    ui_issues: List[str] = Field(default_factory=list)
     observation_ref: Optional[str] = None
     risk: Literal["safe", "review", "blocked"] = "review"
     risk_reason: Optional[str] = None
@@ -1201,6 +1220,7 @@ class AutopilotDiscoveryResult(BaseModel):
     visited_screen_count: int = Field(default=0, ge=0)
     unvisited_edge_count: int = Field(default=0, ge=0)
     transaction_journey_mapping_requested: bool = False
+    skip_sign_in: bool = False
 
 
 class AutopilotSuiteRequest(AutopilotExecutionRequest):
@@ -1221,6 +1241,9 @@ class AutopilotSuiteRequest(AutopilotExecutionRequest):
     # Automated regression can select the entire case set.
     run_all_eligible: bool = False
     discover_first: bool = False
+    coverage_modules: List[str] = Field(default_factory=list, max_length=250)
+    # None preserves the transaction selection used by older clients.
+    include_transaction_submissions: Optional[bool] = None
     # Required for explicit full_uat requests. Functional runs use the server's
     # exact allowlist to determine which verified UAT cases are eligible.
     confirm_isolated_uat: bool = False
@@ -1244,6 +1267,7 @@ class AutopilotSuiteTestResult(BaseModel):
     readiness: Optional[Literal["executable", "discovery_required", "approval_required"]] = None
     dependency: Optional[str] = None
     duration_seconds: float = 0
+    coverage_level: Optional[Literal["reached", "validated", "submitted", "confirmed"]] = None
     error: Optional[str] = None
     evidence: Dict[str, Any] = Field(default_factory=dict)
     # New prompt branches observed while replaying an allow/deny case. The API
@@ -1256,6 +1280,7 @@ class AutopilotSuiteTestResult(BaseModel):
 
 class AutopilotSuiteResult(BaseModel):
     job_id: str
+    run_id: Optional[str] = None
     execution_mode: AutopilotSuiteMode = "safe_navigation"
     status: Literal["passed", "failed", "partial", "blocked"]
     target_kind: AutopilotTargetKind = "android"
@@ -1273,6 +1298,7 @@ class AutopilotSuiteResult(BaseModel):
     skipped_count: int = 0
     promoted_count: int = 0
     bucket_counts: Dict[str, int] = Field(default_factory=dict)
+    execution_counts: Dict[str, int] = Field(default_factory=dict)
     error: Optional[str] = None
     tests: List[AutopilotSuiteTestResult] = Field(default_factory=list)
     # Internal handoff to the API route; excluded from the suite response and
@@ -1281,6 +1307,31 @@ class AutopilotSuiteResult(BaseModel):
     continuation_token: Optional[str] = None
     remaining_count: int = Field(default=0, ge=0)
     unstarted_test_ids: List[str] = Field(default_factory=list, exclude=True)
+
+
+class AutopilotSuiteIterationSummary(BaseModel):
+    run_id: str
+    job_id: str
+    iteration: int
+    status: Literal["queued", "running", "completed", "failed"]
+    outcome: Optional[Literal["passed", "failed", "partial", "blocked"]] = None
+    execution_mode: AutopilotSuiteMode = "functional"
+    provider: AutopilotProvider
+    device_name: str = ""
+    started_at: str
+    finished_at: Optional[str] = None
+    selected_count: int = 0
+    executed_count: int = 0
+    passed_count: int = 0
+    failed_count: int = 0
+    skipped_count: int = 0
+    error: Optional[str] = None
+    case_result: Optional[AutopilotSuiteTestResult] = None
+
+
+class AutopilotSuiteHistory(BaseModel):
+    iterations: List[AutopilotSuiteIterationSummary] = Field(default_factory=list)
+    total: int = 0
 
 
 # ``AutopilotApplicationMap`` is declared before the discovery models so it

@@ -24,6 +24,7 @@ from app.config import Settings
 from app.database.models.autopilot_input import AutopilotInputRecord
 from app.database.models.autopilot_job import AutopilotJob
 from app.schemas.autopilot import (
+    MAX_AUTOPILOT_INPUT_SUBMISSIONS,
     AutopilotInputDecision,
     AutopilotInputRequest,
     AutopilotInputSubmission,
@@ -342,8 +343,10 @@ async def apply_submissions(
 ) -> tuple[dict[str, AutopilotInputDecision], list[AutopilotSavedInput]]:
     """Validate, encrypt and upsert checkpoint decisions for one job surface."""
     submissions = list(submissions)
-    if len(submissions) > 50:
-        raise AutopilotInputStoreError("At most 50 checkpoint inputs can be submitted at once.")
+    if len(submissions) > MAX_AUTOPILOT_INPUT_SUBMISSIONS:
+        raise AutopilotInputStoreError(
+            f"At most {MAX_AUTOPILOT_INPUT_SUBMISSIONS} checkpoint inputs can be submitted at once."
+        )
     scope = _scope_key(job)
     if not submissions:
         return {}, await list_metadata(db, job.owner_id, job.project_id, scope, job_id=job.job_id)

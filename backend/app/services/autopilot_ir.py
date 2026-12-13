@@ -29,6 +29,7 @@ from app.schemas.autopilot import (
     QTXIRStep,
     QTXTestIR,
 )
+from app.services.autopilot_field_probes import field_probe_value, max_text_length
 
 
 _AUTH_SUBMIT_TERMS = (
@@ -865,6 +866,7 @@ class AutopilotIRCompiler:
                 self._sign_in_setup_count(test, ir_steps, discovery)
                 if analysis.target_kind == "android" and resolved_steps else 0
             ),
+            observed_start_screen_id=test.runtime_screen_id,
             assertions=list(test.expected),
             journey=test.journey,
             page_label=test.page_label,
@@ -971,20 +973,13 @@ class AutopilotIRCompiler:
         test: AutopilotTest,
         setup: Optional[AutopilotSetupProfile],
     ) -> list[str]:
-        def has_value(field: str, category: Optional[str] = None) -> bool:
+        def has_value(field: str) -> bool:
             if setup is None:
                 return False
             if str(getattr(setup, field, "") or "").strip():
                 return True
             decisions = getattr(setup, "input_decisions", {}) or {}
-            accepted = {"provide", "reuse", "random"}
-            if decisions.get(field) in accepted:
-                return True
-            if category:
-                for request in [*(getattr(setup, "input_requests", []) or []), *(getattr(setup, "runtime_input_requests", []) or [])]:
-                    if request.category == category and decisions.get(request.key) in accepted:
-                        return True
-            return False
+            return decisions.get(field) in {"provide", "reuse"}
 
         missing: list[str] = []
         if test.requires_auth:
@@ -1019,7 +1014,7 @@ class AutopilotIRCompiler:
         # business journeys still set ``autonomous_candidate`` to False and
         # retain the strict setup gate.
         if test.requires_test_data and not test.autonomous_candidate:
-            if not has_value("test_data_reference", "test_data"):
+            if not has_value("test_data_reference"):
                 missing.append("synthetic test-data reference")
             if not has_value("reset_hook_reference"):
                 missing.append("reset/cleanup reference")
@@ -1187,6 +1182,17 @@ class AutopilotIRCompiler:
             step = re.sub(r"^\s*\d+[.)-]?\s*", "", raw_step.strip())
             if not step:
                 continue
+            if test.synthetic_data_strategy == "required_field_probe" and step.startswith("Clear "):
+                control = self._best_input_control(current, step.removeprefix("Clear "))
+                locator = self._best_locator(control, interaction=False) if control else None
+                if not control or "required" not in control.input_constraints or not locator:
+                    return None, "The required field needs a verified constraint and locator."
+                resolved.append(QTXIRStep(
+                    action="clear", description=raw_step, target=control.semantic_label, screen_id=current.screen_id,
+                    locator_strategy=locator.strategy, locator_value=locator.value, locator_confidence=locator.confidence,
+                    locator_fallbacks=self._locator_fallbacks(control, locator, interaction=False),
+                ))
+                continue
             if self._INPUT_RE.match(step):
                 phrase = self._input_phrase(step)
                 control = self._best_input_control(current, phrase)
@@ -1200,8 +1206,10 @@ class AutopilotIRCompiler:
                     return None, f"No deterministic input locator is strong enough for: {control.semantic_label}"
                 field_type = control.input_kind or "text"
                 input_key = self._runtime_input_key(current.screen_id, control.control_id, field_type)
-                use_invalid_probe = field_type != "credential" and test.synthetic_data_strategy == "invalid_field_probe"
-                value = None if use_invalid_probe else (input_values or {}).get(input_key)
+                strategy = test.synthetic_data_strategy
+                use_invalid_probe = field_type != "credential" and strategy in {"invalid_field_probe", "invalid_upper_probe"}
+                upper_bound = strategy in {"valid_upper_probe", "invalid_upper_probe"}
+                value = None if use_invalid_probe or upper_bound else (input_values or {}).get(input_key)
                 synthetic = False
                 if value is None or not str(value).strip():
                     # A first-pass candidate never fabricates credentials or
@@ -1209,8 +1217,9 @@ class AutopilotIRCompiler:
                     # type-aware value lets Autopilot probe the form without
                     # waiting for a user to supply every field up front.
                     if test.autonomous_candidate:
-                        value = self._synthetic_input_value(
+                        value = field_probe_value(
                             control,
+                            upper=upper_bound,
                             invalid=(
                                 test.bucket in {"functional_negative", "ui_negative"}
                                 or "invalid" in raw_step.lower()
@@ -1218,11 +1227,16 @@ class AutopilotIRCompiler:
                             ),
                         )
                         synthetic = value is not None
-                    if value is None or not str(value).strip():
+                if value is None or not str(value).strip():
+                    if use_invalid_probe:
                         return None, (
-                            f"Input value is not available for {control.semantic_label} ({input_key}). "
-                            "Complete the field-level checkpoint or choose Skip."
+                            f"No observable format, boundary or invalid fixture is available for "
+                            f"{control.semantic_label}. Record the expected validation before running this probe."
                         )
+                    return None, (
+                        f"Input value is not available for {control.semantic_label} ({input_key}). "
+                        "Complete the field-level checkpoint or choose Skip."
+                    )
                 resolved.append(
                     QTXIRStep(
                         action="fill",
@@ -1406,16 +1420,21 @@ class AutopilotIRCompiler:
             assert_match = self._ASSERT_RE.match(step)
             if assert_match:
                 assertion_phrase = assert_match.group(1)
-                if discovery.target_kind == "web" and resolved and resolved[-1].action == "fill":
+                if resolved and resolved[-1].action in {"clear", "fill"}:
                     prior_input = resolved[-1]
-                    if test.synthetic_data_strategy == "valid_field_probe" and assertion_phrase.endswith(" is accepted"):
+                    if test.synthetic_data_strategy in {"valid_field_probe", "valid_upper_probe"} and assertion_phrase.endswith(" is accepted"):
                         resolved.append(prior_input.model_copy(update={"action": "assert_value", "description": raw_step}))
                         assertion_count += 1
                         continue
-                    if test.synthetic_data_strategy == "invalid_field_probe" and assertion_phrase == "validation feedback":
+                    if test.synthetic_data_strategy in {"invalid_field_probe", "invalid_upper_probe", "required_field_probe"} and assertion_phrase == "validation feedback":
+                        input_control = self._best_input_control(current, prior_input.target or "")
+                        limit = max_text_length(input_control) if input_control else None
                         resolved.append(prior_input.model_copy(update={
                             "action": "assert_validation_feedback", "description": raw_step,
                             "value": None, "input_key": None,
+                            "assertion": f"maxlength:{limit}" if (
+                                limit is not None and prior_input.value and len(prior_input.value) > limit
+                            ) else None,
                         }))
                         assertion_count += 1
                         continue
@@ -1570,53 +1589,6 @@ class AutopilotIRCompiler:
         return credentialish
 
     @staticmethod
-    def _synthetic_input_value(control: DiscoveredControl, *, invalid: bool = False) -> Optional[str]:
-        """Return a deterministic, non-secret value for an observed field.
-
-        The value is intentionally local and generic. Credential and OTP
-        controls return ``None`` so the first pass can never guess a secret or
-        accidentally authenticate as a real user. Invalid variants are useful
-        for checking whether the product exposes a clear validation message.
-        """
-
-        label = " ".join(
-            [
-                control.semantic_label or "",
-                control.text or "",
-                control.content_description or "",
-                control.resource_id.rsplit("/", 1)[-1] if control.resource_id else "",
-                control.input_kind or "",
-            ]
-        ).lower().replace("_", " ").replace("-", " ")
-        if control.input_kind == "credential":
-            return None
-        if any(term in label for term in ("password", "passcode", "secret", "otp", "one time", "mfa", "verification code")):
-            return None
-        if invalid:
-            if any(term in label for term in ("email", "e mail")):
-                return "not-an-email"
-            if any(term in label for term in ("phone", "mobile", "telephone")):
-                return "not-a-phone"
-            if any(term in label for term in ("amount", "number", "quantity", "count", "age")):
-                return "-1"
-            if any(term in label for term in ("date", "dob")):
-                return "not-a-date"
-            return "!invalid!"
-        if any(term in label for term in ("email", "e mail")):
-            return "qtxpert+autopilot@example.test"
-        if any(term in label for term in ("phone", "mobile", "telephone")):
-            return "0500000000"
-        if any(term in label for term in ("amount", "number", "quantity", "count", "age")):
-            return "1"
-        if any(term in label for term in ("date", "dob")):
-            return "2030-01-01"
-        if any(term in label for term in ("address", "street", "city", "country", "postal", "zip")):
-            return "12 Example Street, Dubai"
-        if control.input_kind == "credential":
-            return None
-        return "QTXpert synthetic test"
-
-    @staticmethod
     def _runtime_input_key(screen_id: str, control_id: str, field_type: str) -> str:
         """Build the same stable key exposed by Runtime Discovery."""
         raw_key = f"{screen_id}:{control_id}:{field_type or 'text'}"
@@ -1722,6 +1694,19 @@ class AutopilotIRCompiler:
                 candidates.append((score, control))
         if not candidates:
             return None
+        # Keep meaningful words such as "to" when distinguishing observed
+        # labels. Fuzzy normalization turns "To Date" into "date".
+        literal = " ".join(phrase.casefold().split())
+        exact = [
+            control
+            for _, control in candidates
+            if any(
+                " ".join(label.casefold().split()) == literal
+                for label in (control.semantic_label, control.text, control.content_description)
+            )
+        ]
+        if exact:
+            return exact[0] if len(exact) == 1 else None
         candidates.sort(key=lambda item: (-item[0], -max(locator.confidence for locator in item[1].locators)))
         if len(candidates) > 1 and candidates[0][0] - candidates[1][0] < 0.08:
             return None
