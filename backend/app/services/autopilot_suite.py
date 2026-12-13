@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Lock
 from typing import Any, Awaitable, Callable, Dict
+from uuid import uuid4
 
 from app.config import Settings
 from app.schemas.autopilot import (
@@ -44,6 +45,8 @@ from app.services.appium_compat import (
 )
 from app.services.local_autopilot import LocalAndroidTarget, LocalAutopilotTransport, LocalDeviceUnavailable
 from app.services.autopilot_ir import AutopilotIRCompiler
+from app.services.autopilot_field_probes import validation_messages
+from app.services.autopilot_instructions import matches_module
 
 
 _LOGGER = logging.getLogger("qtxpert")
@@ -74,6 +77,7 @@ class AutopilotSuiteService:
         "assert_business_text",
         "assert_screen_changed",
         "assert_validation_feedback",
+        "assert_value",
     }
     # Record only user-journey coverage.  Installation, discovery, security
     # and performance checks keep their lighter screenshot/XML evidence.
@@ -128,6 +132,7 @@ class AutopilotSuiteService:
     ) -> bool:
         return (
             not request.prompt_only
+            and request.include_transaction_submissions is not False
             and (
                 (request.execution_mode == "functional" and request.run_all_eligible)
                 or (request.execution_mode == "full_uat" and request.confirm_isolated_uat)
@@ -147,7 +152,7 @@ class AutopilotSuiteService:
         sensitive_input_keys: set[str] | None = None,
         *,
         local_target: LocalAndroidTarget | None = None,
-        on_batch_complete: Callable[[AutopilotSuiteResult], Awaitable[None]] | None = None,
+        on_batch_complete: Callable[[AutopilotSuiteResult], Awaitable[AutopilotSuiteResult | None]] | None = None,
     ) -> AutopilotSuiteResult:
         """Finish the selected regression in bounded device sessions."""
         started = time.perf_counter()
@@ -167,7 +172,9 @@ class AutopilotSuiteService:
                     "duration_seconds": round(time.perf_counter() - started, 2),
                 })
             if on_batch_complete is not None:
-                await on_batch_complete(combined)
+                saved = await on_batch_complete(combined)
+                if saved is not None:
+                    combined = saved
             previous_pending = pending
             batch_request = request.model_copy(update={"test_ids": result.unstarted_test_ids})
 
@@ -907,6 +914,10 @@ class AutopilotSuiteService:
             # confirmation buckets, so a caller's originating bucket must not
             # discard sibling affirmative/negative branches.
             and (request.prompt_only or not requested_buckets or test.bucket in requested_buckets)
+            and (
+                not request.coverage_modules or test.runtime_prompt_id is not None
+                or matches_module(request.coverage_modules, test.journey, test.page_label)
+            )
         ]
 
     @staticmethod
@@ -1444,7 +1455,7 @@ class AutopilotSuiteService:
         if browserstack_options:
             capabilities["bstack:options"] = browserstack_options
 
-        evidence_root = self.prototype._job_dir(job_id) / "evidence" / "suite"
+        evidence_root = self.prototype._job_dir(job_id) / "evidence" / "suite" / uuid4().hex
         evidence_root.mkdir(parents=True, exist_ok=True)
         def create_driver():
             if is_ios:
@@ -1589,6 +1600,8 @@ class AutopilotSuiteService:
                 if first_shared is not None:
                     tail = execution_tests[first_shared:]
                     execution_tests[first_shared:] = sorted(tail, key=lambda item: not item.sign_in_setup_count)
+                if discovery.authenticated_surface_observed:
+                    execution_tests = self._group_screen_checks(execution_tests)
             session_verified = False
             session_timed_out = False
             prompt_case_count = 0
@@ -1608,11 +1621,14 @@ class AutopilotSuiteService:
                 evidence_dir = evidence_root / self._safe_name(test.test_id)
                 evidence_dir.mkdir(parents=True, exist_ok=True)
                 evidence: Dict[str, Any] = {}
+                case_actions: list[dict[str, Any]] = []
                 setup_prompt_choices: list[dict[str, str]] = []
                 video_requested = self._is_video_case(test)
                 video_started = False
                 video_status: str | None = None
                 reused_sign_in = False
+                application_reset = False
+                fresh_browserstack_session = False
                 session_navigation: list[dict[str, str]] | None = None
                 sensitive_touched = self._test_touches_sensitive_input(
                     test,
@@ -1738,7 +1754,12 @@ class AutopilotSuiteService:
                     )
                     case_entry_source = safe_page_source(driver)
                     current_prompt_kind = AutopilotDiscoveryService._runtime_prompt_kind(driver, case_entry_source, request.target_kind)
-                    if share_sign_in and session_verified and test.sign_in_setup_count and not current_prompt_kind:
+                    grouped_entry = (
+                        self._session_group_entry(test)
+                        if share_sign_in and discovery.authenticated_surface_observed else None
+                    )
+                    can_reuse = (session_verified and test.sign_in_setup_count) or grouped_entry is not None
+                    if share_sign_in and can_reuse and not current_prompt_kind:
                         session_timed_out = session_timed_out or AutopilotDiscoveryService._is_session_timeout_controls(
                             AutopilotDiscoveryService.parse_controls(case_entry_source)
                         )
@@ -1751,6 +1772,7 @@ class AutopilotSuiteService:
                     if has_prompt_step and reset_for_prompts and (
                         prompt_case_count > 0 or current_prompt_kind != expected_prompt_kind
                     ) and not is_browserstack:
+                        application_reset = True
                         if is_device_farm:
                             # Keep the current Appium session alive. Remote-access
                             # endpoints may not accept a second Appium session after
@@ -1813,6 +1835,7 @@ class AutopilotSuiteService:
                             preserve_known_system_prompt=has_prompt_step or bool(local_entry_prompt_ids),
                             use_provider_reset=not is_device_farm and not (has_prompt_step and preserves_app_confirmation_data),
                         )
+                        application_reset = True
                     if has_prompt_step:
                         prompt_case_count += 1
                     case_source = safe_page_source(driver)
@@ -1854,7 +1877,7 @@ class AutopilotSuiteService:
                     if reused_sign_in:
                         setup_navigation = session_navigation or []
                         case_to_execute = test.model_copy(update={
-                            "steps": test.steps[test.sign_in_setup_count:],
+                            "steps": test.steps[self._screen_setup_count(test):],
                             "sign_in_setup_count": 0,
                         })
                     else:
@@ -1888,6 +1911,7 @@ class AutopilotSuiteService:
                         ),
                         allow_recorded_confirmations=full_uat_run,
                         reused_sign_in=reused_sign_in,
+                        action_trace=case_actions,
                     )
                     if setup_prompt_choices:
                         evidence["setup_prompt_choices"] = setup_prompt_choices
@@ -1905,12 +1929,15 @@ class AutopilotSuiteService:
                         error = None
                     status = "blocked" if error else "passed"
                     dependency = error if evidence.get("session_timed_out") else test.dependency
-                    if share_sign_in and evidence.get("signed_in_screen_id"):
+                    sign_in_verified = evidence.get("signed_in_screen_id") or any(
+                        hop.get("authentication_replayed") == "true" for hop in setup_navigation
+                    )
+                    if share_sign_in and sign_in_verified:
                         if session_timed_out and not evidence.get("session_timed_out"):
                             evidence["sign_in_recovered_after_timeout"] = True
                             session_timed_out = False
                     session_verified = bool(
-                        share_sign_in and status == "passed" and (reused_sign_in or evidence.get("signed_in_screen_id"))
+                        share_sign_in and status == "passed" and (reused_sign_in or sign_in_verified)
                     )
                 except (ProviderLifecycleUnavailable, LocalDeviceUnavailable) as exc:
                     session_verified = False
@@ -1938,7 +1965,9 @@ class AutopilotSuiteService:
                     error = blocked_reason
                     dependency = blocked_reason
                 except Exception as exc:
-                    session_verified = False
+                    # Keep an authenticated assertion failure recoverable. The
+                    # next case must still verify its own observed entry.
+                    session_verified = reused_sign_in and isinstance(exc, AssertionError)
                     evidence = (
                         {"target_package": package, "target_surface_verified": False}
                         if driver is None
@@ -1961,8 +1990,12 @@ class AutopilotSuiteService:
                         except Exception:
                             pass
                 finally:
+                    if case_actions:
+                        evidence.setdefault("actions", case_actions)
                     if reused_sign_in:
                         evidence["authenticated_session_reused"] = True
+                    if application_reset or fresh_browserstack_session:
+                        evidence["application_reset"] = True
                     if video_requested:
                         if video_started:
                             video_path, stopped_status = self._stop_video_recording(
@@ -2765,6 +2798,57 @@ class AutopilotSuiteService:
             source = safe_page_source(driver)
         raise ProviderLifecycleUnavailable("Login did not reach the expected signed-in tab within 30 seconds.")
 
+    @staticmethod
+    def _screen_setup_count(test: QTXTestIR) -> int:
+        """Skip a recorded route only once the case's own screen is reverified."""
+        prefix = test.sign_in_setup_count
+        if not test.observed_start_screen_id:
+            return prefix
+        for index, step in enumerate(test.steps[prefix:], start=prefix):
+            if step.screen_id == test.observed_start_screen_id and step.action != "launch_app":
+                return index
+            if step.action not in {"launch_app", "tap", "click", "scroll", "wait_for_state"}:
+                break
+            if not step.safe_for_autopilot:
+                break
+        return prefix
+
+    @classmethod
+    def _session_group_entry(cls, test: QTXTestIR) -> QTXIRStep | None:
+        """Locate the starting screen for a compatible in-session check."""
+        if test.bucket in {"installation", "permissions", "security", "resilience", "compatibility", "uat", "integration", "sit"}:
+            return None
+        steps = test.steps[test.sign_in_setup_count:]
+        isolated_actions = {"prompt_choice", "reset", "reset_state", "background_app", "restore_app", "fill", "clear", "select"}
+        if any(
+            step.action in isolated_actions or not step.safe_for_autopilot
+            or (step.action in {"tap", "click", "press"} and bool(re.search(
+                r"^(?:sign[ -]?(?:in|out)|log[ -]?(?:in|out)|delete|submit|confirm|save|pay now|send now)\b",
+                step.target or "", re.I,
+            )))
+            for step in steps
+        ):
+            return None
+        return next((step for step in test.steps[cls._screen_setup_count(test):] if step.screen_id), None)
+
+    @classmethod
+    def _group_screen_checks(cls, tests: list[QTXTestIR]) -> list[QTXTestIR]:
+        """Keep isolation boundaries and run adjacent compatible cases by entry screen."""
+        grouped: list[QTXTestIR] = []
+        by_screen: dict[str, list[QTXTestIR]] = {}
+        for test in tests:
+            entry = cls._session_group_entry(test)
+            if entry is not None:
+                by_screen.setdefault(entry.screen_id, []).append(test)
+                continue
+            for checks in by_screen.values():
+                grouped.extend(checks)
+            by_screen.clear()
+            grouped.append(test)
+        for checks in by_screen.values():
+            grouped.extend(checks)
+        return grouped
+
     def _restore_signed_in_entry(
         self, driver, test: QTXTestIR, discovery: AutopilotDiscoveryResult, package: str,
     ) -> list[dict[str, str]] | None:
@@ -2772,16 +2856,17 @@ class AutopilotSuiteService:
         from appium.webdriver.common.appiumby import AppiumBy
         from app.services.autopilot_discovery import AutopilotDiscoveryService
 
-        steps = test.steps[test.sign_in_setup_count:]
-        if not steps:
+        steps = test.steps[self._screen_setup_count(test):]
+        if not steps or self._session_group_entry(test) is None:
             return None
         screens = {screen.screen_id: screen for screen in discovery.screens}
-        entry = screens.get(steps[0].screen_id or "")
-        expected_tabs = AutopilotDiscoveryService._active_tab_labels(entry.controls) if entry else ()
-        if len(expected_tabs) != 1:
+        entry_step = next(step for step in steps if step.screen_id)
+        entry = screens.get(entry_step.screen_id)
+        if entry is None or self._screen_has_credential_fields(entry):
             return None
+        expected_tabs = AutopilotDiscoveryService._active_tab_labels(entry.controls) if entry else ()
         locator_map = {"accessibility_id": AppiumBy.ACCESSIBILITY_ID, "id": AppiumBy.ID, "xpath": AppiumBy.XPATH}
-        tab_label = expected_tabs[0]
+        tab_label = expected_tabs[0] if len(expected_tabs) == 1 else ""
         navigation: list[dict[str, str]] = []
         visited: set[str] = set()
 
@@ -2791,12 +2876,21 @@ class AutopilotSuiteService:
             if not ready or AutopilotDiscoveryService._runtime_prompt_kind(driver, source, "android"):
                 return None
             controls = AutopilotDiscoveryService.parse_controls(source)
+            if AutopilotDiscoveryService._is_session_timeout_controls(controls):
+                return None
             live_tabs = AutopilotDiscoveryService._active_tab_labels(controls)
-            if live_tabs == expected_tabs:
-                if steps[0].locator_value:
-                    return navigation if self._step_locator_available(driver, steps[0], locator_map) else None
-                current = self._identify_discovered_screen(driver, discovery, package)
-                return navigation if self._screens_equivalent(current, entry) else None
+            if len(expected_tabs) == 1 and live_tabs == expected_tabs and test.sign_in_setup_count and entry_step.locator_value:
+                if self._step_locator_available(driver, entry_step, locator_map):
+                    return navigation
+            current = self._identify_discovered_screen(driver, discovery, package)
+            if current is not None and (
+                current.screen_id == entry.screen_id or self._screens_equivalent(current, entry)
+            ):
+                return navigation if (
+                    not entry_step.locator_value or self._step_locator_available(driver, entry_step, locator_map)
+                ) else None
+            if len(expected_tabs) != 1:
+                return None
 
             # Use the same observed tab control on a sibling tab. Subpages
             # without that control may return along a recorded Back edge.
@@ -2818,7 +2912,6 @@ class AutopilotSuiteService:
                 navigation.append({"to_screen": entry.screen_id, "control": matching_tabs[0].semantic_label})
                 continue
 
-            current = self._identify_discovered_screen(driver, discovery, package)
             if current is None or current.screen_id in visited or self._screen_has_credential_fields(current):
                 return None
             back_targets = {
@@ -3724,6 +3817,7 @@ class AutopilotSuiteService:
         sensitive_context: bool = False,
         allow_recorded_confirmations: bool = False,
         reused_sign_in: bool = False,
+        action_trace: list[dict[str, Any]] | None = None,
     ) -> Dict[str, Any]:
         from appium.webdriver.common.appiumby import AppiumBy
         from app.services.autopilot_discovery import AutopilotDiscoveryService
@@ -3733,7 +3827,7 @@ class AutopilotSuiteService:
             "id": AppiumBy.ID,
             "xpath": AppiumBy.XPATH,
         }
-        actions: list[dict[str, Any]] = []
+        actions = action_trace if action_trace is not None else []
         observed_runtime_prompts: list[RuntimePromptObservation] = []
         input_values = input_values or {}
         sensitive_input_keys = sensitive_input_keys or set()
@@ -3746,6 +3840,7 @@ class AutopilotSuiteService:
         previous_surface_fingerprint: str | None = None
         signed_in_screen_id: str | None = None
         session_timed_out = False
+        prior_validation: set[str] = set()
 
         def capture_runtime_prompt(
             source: str,
@@ -3825,6 +3920,7 @@ class AutopilotSuiteService:
             resulting_screen_id: str | None = None
             resulting_surface: dict[str, str] | None = None
             prompt_source_id: str | None = None
+            transaction_submission_attempted = False
             prompt_choice_key: str | None = None
             stop_after_observed_prompt = False
             if step.action == "launch_app":
@@ -4060,7 +4156,7 @@ class AutopilotSuiteService:
                         raise
                 if step.action in {"tap", "click"}:
                     prior_auth_feedback = None
-                    if allow_recorded_confirmations and AutopilotDiscoveryService._is_auth_entry_control(step.target or ""):
+                    if AutopilotDiscoveryService._is_auth_entry_control(step.target or ""):
                         prior_auth_feedback = AutopilotDiscoveryService._auth_feedback_code(safe_page_source(driver))
                     if not native_back:
                         if not element.is_enabled():
@@ -4080,8 +4176,18 @@ class AutopilotSuiteService:
                                     driver, auth_submit, element, target_kind,
                                     password_follow_up=self._is_observed_password_follow_up(discovery, origin),
                                 )
+                                actions.append({
+                                    "action": "sign_in_submitted", "target": step.target, "screen_id": step.screen_id,
+                                })
                             else:
                                 element.click()
+                                transaction_submission_attempted = bool(
+                                    allow_recorded_confirmations and test.requires_test_data
+                                    and not test.autonomous_candidate and re.fullmatch(
+                                        r"(?:pay now|(?:confirm|submit) (?:payment|transfer|transaction|purchase|order))",
+                                        str(step.target or "").strip(), re.I,
+                                    )
+                                )
                         except Exception:
                             # A control can resolve from a snapshot and still
                             # disappear before Appium dispatches the click.
@@ -4098,7 +4204,7 @@ class AutopilotSuiteService:
                     prompt_kind = AutopilotDiscoveryService._runtime_prompt_kind(
                         driver, post_action_source, target_kind
                     )
-                    if allow_recorded_confirmations and discovery and not prompt_choice_follows(index, "app_confirmation"):
+                    if discovery and not prompt_choice_follows(index, "app_confirmation"):
                         destination = test.steps[index].screen_id if index < len(test.steps) else None
                         transitions = [
                             item for item in discovery.transitions
@@ -4120,7 +4226,7 @@ class AutopilotSuiteService:
                                     for item in actions
                                 ):
                                     signed_in_screen_id = destination
-                            elif prompt_kind == "app_confirmation":
+                            elif allow_recorded_confirmations and prompt_kind == "app_confirmation":
                                 prompt_choice_key = self._replay_transition_confirmation(
                                     driver, discovery, transition, post_action_source, target_kind, locator_map,
                                 )
@@ -4188,6 +4294,8 @@ class AutopilotSuiteService:
             elif step.action == "reset":
                 self._reset_to_application(driver, package, launch_activity)
             elif step.action == "fill":
+                if test.synthetic_data_strategy in {"valid_field_probe", "invalid_field_probe", "valid_upper_probe", "invalid_upper_probe"}:
+                    prior_validation = self._validation_messages(safe_page_source(driver))
                 input_key = step.input_key
                 # Synthetic values are embedded only for non-sensitive
                 # evidence-scoped probes.  Runtime fields (including the
@@ -4234,6 +4342,15 @@ class AutopilotSuiteService:
                     # suite result, logs or report.
                     detail = f" for {hint}" if hint else ""
                     raise AssertionError(f"Encrypted runtime input could not be entered{detail}") from None
+            elif step.action == "assert_value":
+                element = self._find_semantic_element(driver, step, locator_map)
+                value = step.value if step.value is not None else input_values.get(step.input_key or "")
+                actual = element.get_attribute("value" if target_kind == "ios" else "text")
+                if actual is None:
+                    raise ProviderLifecycleUnavailable(f"The device did not expose the value state for {step.target}.")
+                if actual != value or self._validation_messages(safe_page_source(driver)) - prior_validation:
+                    raise AssertionError(f"{step.target} did not retain the test input in a valid state.")
+                mechanism = "observed_valid_field_value"
             elif step.action == "assert_validation_feedback":
                 # Validation is deliberately evidence-led.  The runner does
                 # not infer a pass from the fact that a field accepted a
@@ -4243,17 +4360,18 @@ class AutopilotSuiteService:
                 # visible to the user instead of silently blocking the case.
                 source = AutopilotDiscoveryService._redact_page_source(safe_page_source(driver))
                 nodes = [node for node in ET.fromstring(source).iter() if node.get("displayed") != "false"]
-                feedback = " ".join(
-                    value for node in nodes for attribute in ("text", "content-desc", "label")
-                    if (value := node.get(attribute))
-                )
                 explicit_invalid_state = any(node.get("aria-invalid") == "true" for node in nodes)
-                if not explicit_invalid_state and not re.search(
-                    r"\b(?:invalid|required|error|incorrect|warning|not valid|cannot be|must be)\b", feedback, re.I,
-                ):
+                feedback = self._validation_messages(source) - prior_validation
+                length_enforced = False
+                if step.assertion and step.assertion.startswith("maxlength:"):
+                    element = self._find_semantic_element(driver, step, locator_map)
+                    actual = element.get_attribute("value" if target_kind == "ios" else "text")
+                    length_enforced = actual is not None and len(actual) == int(step.assertion.partition(":")[2])
+                if not (explicit_invalid_state or feedback or length_enforced):
                     raise AssertionError(
                         f"No validation feedback was visible after exercising {step.target or 'the field'}"
                     )
+                mechanism = "observed_length_limit" if length_enforced else "observed_validation_feedback"
             elif step.action == "capture_evidence":
                 if sensitive_input_touched:
                     # Do not persist a screenshot or hierarchy after a
@@ -4314,6 +4432,8 @@ class AutopilotSuiteService:
                 action_evidence["resulting_surface"] = resulting_surface
             if mechanism:
                 action_evidence["mechanism"] = mechanism
+            if transaction_submission_attempted:
+                action_evidence["transaction_submission_attempted"] = True
             actions.append(action_evidence)
             if stop_after_observed_prompt:
                 break
@@ -4328,13 +4448,31 @@ class AutopilotSuiteService:
             "activity": identity["activity"],
             "identity_source": identity["identity_source"],
             "actions": actions,
-            "unfinished_assertions": sum(step.action.startswith("assert_") for step in test.steps[len(actions):]),
+            "unfinished_assertions": sum(
+                step.action.startswith("assert_")
+                for step in test.steps[sum(action["action"] != "sign_in_submitted" for action in actions):]
+            ),
             "evidence_dir": str(evidence_dir),
             "sensitive_input_evidence_suppressed": sensitive_input_touched,
             "observed_runtime_prompts": observed_runtime_prompts,
             "signed_in_screen_id": signed_in_screen_id,
             "session_timed_out": session_timed_out,
         }
+
+    @staticmethod
+    def _validation_messages(source: str) -> set[str]:
+        from app.services.autopilot_discovery import AutopilotDiscoveryService
+
+        try:
+            root = ET.fromstring(AutopilotDiscoveryService._redact_page_source(source))
+        except ET.ParseError:
+            return set()
+        return validation_messages([
+            value for node in root.iter()
+            if node.get("displayed") != "false" and node.get("visible") != "false"
+            for attribute in ("text", "content-desc", "label")
+            if (value := node.get(attribute))
+        ])
 
     @staticmethod
     def _find_semantic_element(driver, step: QTXIRStep, locator_map: Dict[str, str]):

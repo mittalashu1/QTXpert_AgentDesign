@@ -1,22 +1,34 @@
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 from fastapi import BackgroundTasks
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 
 from app.api.routes import autopilot
 from app.api.routes.autopilot import _run_suite_without_db_connection, _run_without_db_connection
 from app.config import Settings
 from app.database.models.autopilot_job import AutopilotJob
+from app.database.models.autopilot_suite_iteration import AutopilotSuiteIteration
+from app.schemas.autopilot import AutopilotDiscoveryResult, AutopilotSuiteRequest, AutopilotSuiteResult, DiscoveredScreen
 from app.services.autopilot_input_store import _fernet
-from app.schemas.autopilot import AutopilotDiscoveryResult, AutopilotSuiteRequest, DiscoveredScreen
+from app.services.autopilot_suite_history import (
+    get_suite_iteration,
+    list_suite_iterations,
+    queued_suite_iteration,
+    save_suite_iteration,
+)
 
 
 @pytest.mark.asyncio
 async def test_start_suite_queues_once_and_returns_before_device_execution(monkeypatch):
     record = SimpleNamespace(suite_run=None, suite_execution=None)
-    db = SimpleNamespace(scalar=AsyncMock(return_value=record), commit=AsyncMock())
+    iterations = []
+    db = SimpleNamespace(scalar=AsyncMock(return_value=record), commit=AsyncMock(), add=iterations.append)
     background = BackgroundTasks()
     user = SimpleNamespace(id=uuid4())
     request = AutopilotSuiteRequest(run_all_eligible=True)
@@ -30,6 +42,7 @@ async def test_start_suite_queues_once_and_returns_before_device_execution(monke
         assert first.status == "queued"
         assert second.run_id == first.run_id
         assert record.suite_run["run_id"] == first.run_id
+        assert [(row.run_id, row.status) for row in iterations] == [(first.run_id, "queued")]
         assert len(background.tasks) == 1
         db.commit.assert_awaited_once()
     finally:
@@ -63,13 +76,148 @@ async def test_queued_discovery_saves_sign_in_from_run_instructions(monkeypatch)
     )
     try:
         assert run.activity == "discovery"
-        assert len(rows) == 1 and rows[0].save_for_reuse is True
-        assert password.encode() in _fernet(settings).decrypt(rows[0].encrypted_value.encode())
+        saved_inputs = [row for row in rows if isinstance(row, autopilot.AutopilotInputRecord)]
+        iterations = [row for row in rows if isinstance(row, AutopilotSuiteIteration)]
+        assert len(saved_inputs) == 1 and saved_inputs[0].save_for_reuse is True
+        assert len(iterations) == 1 and iterations[0].run_id == run.run_id
+        assert password.encode() in _fernet(settings).decrypt(saved_inputs[0].encrypted_value.encode())
+        assert password not in str(iterations[0].summary)
         assert password not in str(record.setup_profile)
         assert background.tasks[0].args[-2].run_instructions is None
         db.commit.assert_awaited_once()
     finally:
         autopilot._ACTIVE_SUITE_RUNS.discard(run.run_id)
+
+
+@pytest.mark.asyncio
+async def test_suite_iterations_keep_case_outcomes_and_evidence_across_report_versions():
+    engine = create_engine("sqlite://")
+    AutopilotJob.__table__.create(engine)
+    AutopilotSuiteIteration.__table__.create(engine)
+    owner, project = uuid4(), uuid4()
+    when = datetime(2026, 12, 13, tzinfo=timezone.utc)
+    with Session(engine, expire_on_commit=False) as session:
+        db = SimpleNamespace(
+            add=session.add, get=AsyncMock(side_effect=session.get),
+            scalar=AsyncMock(side_effect=session.scalar), execute=AsyncMock(side_effect=session.execute),
+        )
+        build = AutopilotJob(job_id="build", owner_id=owner, project_id=project, surface_key="same", filename="uat.apk")
+        rerun = AutopilotJob(job_id="rerun", owner_id=owner, project_id=project, surface_key="same", filename="uat.apk")
+        other = AutopilotJob(
+            job_id="other", owner_id=owner, project_id=uuid4(), surface_key="same", filename="uat.apk",
+        )
+        other_owner = AutopilotJob(
+            job_id="other-owner", owner_id=uuid4(), project_id=project, surface_key="same", filename="uat.apk",
+        )
+        session.add_all([build, rerun, other, other_owner])
+        session.commit()
+        recorded = []
+        for index, (job, test_id, outcome) in enumerate([
+            (build, "bill-payment", "failed"),
+            (build, "bill-payment", "blocked"),
+            (rerun, "bill-payment", "passed"),
+            (rerun, "account-view", "passed"),
+            (other, "bill-payment", "passed"),
+            (other_owner, "bill-payment", "passed"),
+        ]):
+            run_id = str(uuid4())
+            stamp = when + timedelta(minutes=index)
+            iteration = queued_suite_iteration(job.job_id, run_id, AutopilotSuiteRequest(provider="appium"))
+            iteration.started_at = stamp
+            session.add(iteration)
+            session.flush()
+            asset_id = str(uuid4())
+            result = AutopilotSuiteResult(
+                job_id=job.job_id, run_id=run_id, provider="appium", device_name="Test phone",
+                status=outcome, started_at=stamp.isoformat(), finished_at=stamp.isoformat(), duration_seconds=0,
+                selected_count=1, executed_count=1, tests=[{
+                    "test_id": test_id, "title": "Bill Payments", "status": outcome,
+                    "evidence": {"evidence_assets": [{"asset_id": asset_id, "kind": "screenshot"}]},
+                }],
+            )
+            await save_suite_iteration(db, job.job_id, run_id, "completed", result=result)
+            recorded.append((result, asset_id))
+            session.commit()
+
+        first, first_asset = recorded[0]
+        await save_suite_iteration(
+            db, build.job_id, first.run_id, "running",
+            result=first.model_copy(update={"status": "partial", "tests": []}),
+        )
+        history = await list_suite_iterations(db, rerun, limit=20, offset=0, case_id="bill-payment")
+
+        assert history.total == 4
+        assert [item.iteration for item in history.iterations] == [4, 3, 2, 1]
+        assert [item.case_result.status if item.case_result else None for item in history.iterations] == [
+            None, "passed", "blocked", "failed",
+        ]
+        assert history.iterations[-1].case_result.evidence["evidence_assets"][0]["asset_id"] == first_asset
+        detail = await get_suite_iteration(db, rerun, first.run_id)
+        assert detail.status == "completed"
+        assert detail.result["tests"][0]["status"] == "failed"
+        assert await get_suite_iteration(db, rerun, recorded[-1][0].run_id) is None
+        assert await get_suite_iteration(db, rerun, recorded[-2][0].run_id) is None
+        later_page = await list_suite_iterations(db, rerun, limit=2, offset=2)
+        assert later_page.total == 4
+        assert [item.iteration for item in later_page.iterations] == [2, 1]
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_progress_commits_evidence_before_an_interrupted_run_finishes(monkeypatch, tmp_path):
+    engine = create_engine("sqlite://")
+    AutopilotJob.__table__.create(engine)
+    AutopilotSuiteIteration.__table__.create(engine)
+    owner_id, run_id, asset_id = uuid4(), str(uuid4()), uuid4()
+    now = datetime.now(timezone.utc).isoformat()
+    stage = tmp_path / "completed-case"
+    stage.mkdir()
+    (stage / "failure.png").write_bytes(b"fixture")
+    with Session(engine, expire_on_commit=False) as session:
+        record = AutopilotJob(
+            job_id="job", owner_id=owner_id, filename="uat.apk",
+            suite_run={"run_id": run_id, "status": "running", "updated_at": now},
+        )
+        session.add(record)
+        session.flush()
+        session.add(queued_suite_iteration(record.job_id, run_id, AutopilotSuiteRequest()))
+        session.commit()
+        actor = SimpleNamespace(id=owner_id)
+        db = SimpleNamespace(
+            add=session.add,
+            get=AsyncMock(side_effect=lambda model, key: actor if model is autopilot.User else session.get(model, key)),
+            scalar=AsyncMock(side_effect=session.scalar),
+            commit=AsyncMock(side_effect=session.commit),
+        )
+
+        @asynccontextmanager
+        async def session_factory():
+            yield db
+
+        persist_asset = AsyncMock(return_value=asset_id)
+        monkeypatch.setattr(autopilot, "AsyncSessionLocal", session_factory)
+        monkeypatch.setattr(autopilot, "_persist_evidence_asset", persist_asset)
+        partial = AutopilotSuiteResult(
+            job_id="job", provider="appium", device_name="Test phone", status="partial",
+            started_at=now, finished_at=now, duration_seconds=1, selected_count=2, executed_count=1,
+            remaining_count=1, failed_count=1, tests=[{
+                "test_id": "bill-payment", "title": "Bill Payments", "status": "failed",
+                "evidence": {"evidence_dir": str(stage)},
+            }],
+        )
+        saved = await autopilot._save_suite_run_progress("job", owner_id, run_id, partial, Settings())
+        assert saved.run_id == run_id
+        assert run_id in persist_asset.await_args.kwargs["filename"]
+        assert saved.tests[0].evidence["evidence_assets"][0]["asset_id"] == str(asset_id)
+        assert "evidence_dir" not in record.suite_execution["tests"][0]["evidence"]
+
+        await save_suite_iteration(db, "job", run_id, "failed", error="The phone disconnected.")
+        detail = await get_suite_iteration(db, record, run_id)
+        assert detail.status == "failed"
+        assert detail.summary["error"] == "The phone disconnected."
+        assert detail.result["executed_count"] == 1
+        assert detail.result["tests"][0]["evidence"]["evidence_assets"][0]["asset_id"] == str(asset_id)
+    engine.dispose()
 
 
 @pytest.mark.asyncio

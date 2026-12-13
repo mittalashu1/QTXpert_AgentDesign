@@ -670,7 +670,7 @@ def safe_navigate_back(driver: Any, *, target_kind: str = "android") -> str:
 
 def enter_observed_text(
     driver: Any, element: Any, value: str, *, target_kind: str = "android", verify_text: bool = False,
-    prefer_element_entry: bool = False,
+    prefer_element_entry: bool = False, verify_masked_length: bool = False,
 ) -> Optional[bool]:
     """Replace one observed field, restoring focus after clear and checking delivery.
 
@@ -684,11 +684,22 @@ def enter_observed_text(
         element.click()
 
     def confirmation() -> Optional[bool]:
-        if not verify_text:
+        if not (verify_text or verify_masked_length):
             return None
         try:
             actual = element.get_attribute("text")
-            return str(actual) == value if actual is not None else None
+            if actual is None:
+                return None
+            text = str(actual)
+            if verify_masked_length and not text:
+                return None
+            if verify_masked_length and text and set(text) <= {"*", "•", "●", "·"}:
+                return len(text) == len(value)
+            if verify_masked_length and text and text.casefold() != value.casefold():
+                # A hint or an opaque provider value cannot establish how
+                # many characters were received by the secure control.
+                return None
+            return text == value
         except Exception:
             return None
 

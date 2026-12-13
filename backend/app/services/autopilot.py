@@ -72,6 +72,7 @@ from app.services.appium_compat import (
 from app.services.autopilot_context import default_context, get_profile, sanitize_target_url
 from app.services.autopilot_labels import input_probe_guidance, observed_journey_label, observed_page_label
 from app.services.autopilot_ir import OPEN_OBSERVED_WEB_PAGE, is_blocking_input_request
+from app.services.autopilot_field_probes import field_probe_value
 from app.services.autopilot_research import AutopilotResearchService
 from app.services.browserstack_errors import upload_error_message
 from app.services.autopilot_scope import (
@@ -3647,6 +3648,34 @@ class AutopilotPrototypeService:
                         data_probes=input_probe_guidance(label, control.input_kind),
                     )
                 )
+                if input_candidate and "max" in control.input_constraints and field_probe_value(control, upper=True) is not None:
+                    template = queues["functional_positive"][-1]
+                    for invalid in (False, True):
+                        kind = "above the maximum" if invalid else "at the upper boundary"
+                        queues["functional_negative" if invalid else "functional_positive"].append(
+                            template.model_copy(update={
+                                "id": cls._runtime_case_id("INPUT-ABOVE-MAX" if invalid else "INPUT-MAX", screen.screen_id, control.control_id),
+                                "bucket": "functional_negative" if invalid else "functional_positive",
+                                "title": f"{journey_label} — Check {label} {kind}",
+                                "objective": f"Verify the observed upper boundary for {label}.",
+                                "steps": [*input_navigation, f"Enter {'an invalid' if invalid else 'a valid'} value into {label}",
+                                          "Verify validation feedback" if invalid else f"Verify {label} is accepted"],
+                                "expected": [f"{label} exposes a validation result {kind}."],
+                                "synthetic_data_strategy": "invalid_upper_probe" if invalid else "valid_upper_probe",
+                            })
+                        )
+                if input_candidate and "required" in control.input_constraints and field_probe_value(control) is not None:
+                    queues["functional_negative"].append(
+                        queues["functional_positive"][-1].model_copy(update={
+                            "id": cls._runtime_case_id("INPUT-EMPTY", screen.screen_id, control.control_id),
+                            "bucket": "functional_negative",
+                            "title": f"{journey_label} — Check required {label} when empty",
+                            "objective": f"Verify the observed required-field rule for {label}.",
+                            "steps": [*input_navigation, f"Clear {label}", "Verify validation feedback"],
+                            "expected": [f"An empty {label} exposes required-field validation."],
+                            "synthetic_data_strategy": "required_field_probe",
+                        })
+                    )
                 if not input_is_sensitive:
                     queues["functional_negative"].append(
                         AutopilotTest(
@@ -3655,7 +3684,7 @@ class AutopilotPrototypeService:
                             bucket="functional_negative",
                             title=f"{journey_label} — Functional negative: reject invalid {label} on {screen_label}",
                             priority="high",
-                            objective="Verify invalid, empty and boundary values for an observed input are rejected safely.",
+                            objective="Verify that a known invalid or out-of-range value exposes a field validation state.",
                             steps=[*input_navigation, f"Enter an invalid value into {label}", "Verify validation feedback"],
                             expected=[f"Invalid input for {label} is rejected with specific feedback and no state corruption"],
                             requires_test_data=True,

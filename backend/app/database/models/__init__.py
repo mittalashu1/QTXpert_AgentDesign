@@ -24,6 +24,7 @@ from app.database.models.cost_center import CostCenterSnapshot  # noqa: F401
 from app.database.models.uploaded_asset import UploadedAsset, UploadedAssetChunk  # noqa: F401
 from app.database.models.autopilot_job import AutopilotJob  # noqa: F401
 from app.database.models.autopilot_execution import AutopilotExecution  # noqa: F401
+from app.database.models.autopilot_suite_iteration import AutopilotSuiteIteration  # noqa: F401
 from app.database.models.autopilot_input import AutopilotInputRecord  # noqa: F401
 from app.database.models.autopilot_plan import AutopilotPlan  # noqa: F401
 from app.database.models.autopilot_application_map import AutopilotApplicationMap  # noqa: F401
@@ -44,7 +45,7 @@ __all__ = [
     "ApiConfiguration", "AuditLog", "ExecutionRun", "ExecutionResult", "ExecutionStatus", "ResultStatus",
     "ExecutionPlan", "ExecutionPlanCase",
     "Defect", "DefectStatus", "LLMUsageEvent", "CostCenterSnapshot", "UploadedAsset", "UploadedAssetChunk", "AutopilotJob", "AutopilotExecution", "AutopilotInputRecord", "AutopilotPlan", "AutopilotApplicationMap", "AutopilotContextSource",
-    "DocumentAnalysisRun", "DocumentFinding",
+    "AutopilotSuiteIteration", "DocumentAnalysisRun", "DocumentFinding",
     "IntegrationConnection", "IntegrationUserPreference", "LocalDeviceRunner", "LocalRunnerJob",
 ]
 

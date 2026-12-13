@@ -31,6 +31,7 @@ from app.schemas.autopilot import (
     RuntimePromptChoice,
     RuntimePromptObservation,
 )
+from app.services.autopilot_field_probes import requires_seeded_value, visible_copy_issue
 from app.services.autopilot import AutopilotPrototypeService
 from app.services.appium_compat import (
     AndroidDeviceDisconnected,
@@ -719,6 +720,7 @@ class AutopilotDiscoveryService:
                 credential = sensitive and not separate_form
                 category = "credential" if credential else "test_data"
                 display_label = control.semantic_label or f"{field_type} field"
+                seeded = not sensitive and requires_seeded_value(display_label)
                 input_hint = cls._input_hint({}, display_label)
                 normalized_label = re.sub(r"[_-]+", " ", display_label).strip()
                 normalized_label = re.sub(r"\s+", " ", normalized_label)
@@ -751,6 +753,9 @@ class AutopilotDiscoveryService:
                 elif sensitive:
                     question = f"What dedicated UAT value should this test use for {friendly_label}?"
                     placeholder = "Enter a dedicated value for this test journey"
+                elif seeded:
+                    question = f"What seeded UAT value should the test use for {friendly_label}?"
+                    placeholder = "Enter the known test reference"
                 elif any(term in lower_label for term in ("address", "street", "city", "country", "postal", "zip")):
                     question = f"What synthetic {friendly_label.lower()} should the test enter?"
                     placeholder = "e.g., 12 Example Street, Dubai"
@@ -783,7 +788,10 @@ class AutopilotDiscoveryService:
                 # so mark them as an automatic random candidate.  Credentials
                 # and OTPs remain pending and are the only fields that can
                 # pause the first authenticated journey.
-                autonomous_status = "pending" if sensitive else "random"
+                if seeded:
+                    reason = "Valid lookup needs a known UAT record for this field."
+                    format_hint = "Use the reference from the seeded test account or fixture."
+                autonomous_status = "pending" if sensitive or seeded else "random"
                 requests.append(
                     AutopilotInputRequest(
                         key=key,
@@ -792,8 +800,9 @@ class AutopilotDiscoveryService:
                         reason=reason,
                         required_for=[f"{screen.screen_id}: {display_label}"],
                         sensitive=sensitive,
+                        requires_seeded_value=seeded,
                         status=autonomous_status,
-                        reference_present=not sensitive,
+                        reference_present=not sensitive and not seeded,
                         source="runtime",
                         screen_id=screen.screen_id,
                         control_id=control.control_id,
@@ -1169,6 +1178,14 @@ class AutopilotDiscoveryService:
             if control_id in seen:
                 continue
             seen.add(control_id)
+            ui_issues = []
+            copy_issue = visible_copy_issue(visible_text) if not input_capable else None
+            if copy_issue:
+                ui_issues.append(copy_issue)
+            if clickable and enabled and class_name in {"android.widget.ImageButton", "XCUIElementTypeButton"} and not (
+                visible_text or attrs.get("content-desc") or attrs.get("label") or attrs.get("name")
+            ):
+                ui_issues.append("An interactive button has no visible or accessible name.")
             controls.append(
                 DiscoveredControl(
                     control_id=control_id,
@@ -1185,6 +1202,11 @@ class AutopilotDiscoveryService:
                     scrollable=scrollable,
                     input_capable=input_capable,
                     input_kind=input_kind,
+                    input_type=attrs.get("input-type") or None,
+                    input_constraints={
+                        "maxlength": attrs["max-text-length"]
+                    } if input_capable and attrs.get("max-text-length", "").isdigit() else {},
+                    ui_issues=ui_issues,
                     risk=risk,
                     risk_reason=reason,
                     locators=locators,
@@ -1844,14 +1866,23 @@ class AutopilotDiscoveryService:
     def _submit_observed_auth(
         driver: Any, control: DiscoveredControl, element: Any, target_kind: str, *, password_follow_up: bool = False,
     ) -> bool:
-        """Use a direct touch on the enabled Android password re-entry button."""
+        """Activate the current enabled semantic button even when native clickability is absent."""
         element_id = getattr(element, "id", None)
+        bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", control.bounds)
         if (
-            password_follow_up and target_kind == "android"
-            and control.class_name == "android.widget.Button" and control.enabled and not control.clickable and element_id
+            target_kind == "android" and control.class_name == "android.widget.Button"
+            and control.enabled and not control.clickable and (bounds or password_follow_up and element_id)
         ):
+            gesture = {"elementId": element_id}
+            if bounds:
+                left, top, right, bottom = map(int, bounds.groups())
+                if right > left and bottom > top:
+                    gesture = {"x": (left + right) // 2, "y": (top + bottom) // 2}
+            if not any(gesture.values()):
+                element.click()
+                return False
             try:
-                driver.execute_script("mobile: clickGesture", {"elementId": element_id})
+                driver.execute_script("mobile: clickGesture", gesture)
             except AndroidDeviceDisconnected:
                 raise
             except Exception as exc:
@@ -2842,6 +2873,9 @@ class AutopilotDiscoveryService:
                     existing.page_label, existing.journey = heading, heading_module
                 if issue and issue not in existing.observed_issues:
                     existing.observed_issues.append(issue)
+                existing.observed_issues = list(dict.fromkeys([
+                    *existing.observed_issues, *(item for control in controls for item in control.ui_issues),
+                ]))
                 # Keep one canonical replay root for a volatile-but-equivalent
                 # state while retaining the union of safe controls observed on
                 # both provider frames.
@@ -2886,7 +2920,9 @@ class AutopilotDiscoveryService:
             screen = DiscoveredScreen(
                 screen_id=screen_id,
                 in_requested_scope=in_scope,
-                observed_issues=[issue] if issue else [],
+                observed_issues=list(dict.fromkeys([
+                    *([issue] if issue else []), *(item for control in controls for item in control.ui_issues),
+                ])),
                 fingerprint=fp,
                 package_name=package_name,
                 activity_name=activity_name,
@@ -3218,9 +3254,15 @@ class AutopilotDiscoveryService:
                                 # generic keyboard extension may silently
                                 # alter punctuation while still enabling Login.
                                 prefer_element_entry=hint in {"password", "otp"},
+                                verify_masked_length=hint == "password" and not is_ios,
                             )
                             if confirmed is not None:
                                 entry_confirmations.append(confirmed)
+                        if False in entry_confirmations:
+                            return screen, True, (
+                                "The device did not confirm delivery of the saved sign-in input. "
+                                "No sign-in request was sent."
+                            )
                         submit = self._refresh_auth_submit(driver, screen, package_hint, activity_hint)
                         if submit is None and not is_ios:
                             # Secure fields intentionally cannot be read back.
