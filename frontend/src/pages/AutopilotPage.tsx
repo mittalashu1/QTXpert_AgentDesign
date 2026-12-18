@@ -862,6 +862,19 @@ const coverageLevelLabel = {
   confirmed: "Expected confirmation visible",
 } as const;
 
+function suiteVideoNote(value: unknown) {
+  switch (value) {
+    case "unsupported": return "Video is unavailable on this runner.";
+    case "suppressed_sensitive_input": return "Video was withheld while entering sensitive data.";
+    case "too_large":
+    case "not_persisted_limit": return "Video exceeded the evidence storage limit.";
+    case "captured":
+    case undefined:
+    case null: return "";
+    default: return "Video evidence is unavailable.";
+  }
+}
+
 function SuiteExecutionResults({
   jobId, suite, progress, visible, defects, onDownload, onLogDefect, onRetry, retryDisabled,
 }: {
@@ -976,8 +989,8 @@ function SuiteExecutionResults({
           </TableRow></TableHead>
           <TableBody>{result.tests.map((test) => {
             const assets = suiteEvidenceAssets(test);
-            const videoStatus = typeof test.evidence?.video_status === "string"
-              ? test.evidence.video_status.replaceAll("_", " ") : "";
+            const videoNote = suiteVideoNote(test.evidence?.video_status);
+            const issue = test.status === "passed" ? "" : test.error || test.dependency;
             const logged = defects.some((defect) => defect.autopilot_test_id === test.test_id);
             return <TableRow key={test.test_id}>
               <TableCell>
@@ -989,9 +1002,7 @@ function SuiteExecutionResults({
               <TableCell><Chip size="small" label={test.status} variant="outlined"
                 color={test.status === "passed" ? "success" : test.status === "failed" ? "error" : "warning"} /></TableCell>
               <TableCell>
-                {(test.status !== "passed" || videoStatus) && <Typography variant="caption" color={test.error ? "error" : "text.secondary"}>
-                  {(test.status !== "passed" && (test.error || test.dependency)) || videoStatus}
-                </Typography>}
+                {issue && <Typography variant="caption" color={test.error ? "error" : "text.secondary"}>{issue}</Typography>}
                 {test.coverage_level && <Typography variant="caption" display="block" color="text.secondary">
                   {coverageLevelLabel[test.coverage_level]}
                 </Typography>}
@@ -1001,6 +1012,7 @@ function SuiteExecutionResults({
                     {evidenceAssetLabel(asset.kind)}
                   </Button>)}
                 </Stack>}
+                {videoNote && <Typography variant="caption" display="block" color="text.secondary">{videoNote}</Typography>}
               </TableCell>
               <TableCell align="right">
                 {iterations.length > 0 && <Button size="small" onClick={() => {
@@ -3032,6 +3044,7 @@ export default function AutopilotPage() {
           <Typography variant="body2" color="text.secondary">
             {suiteActive && suiteProgress?.activity === "execution" && suiteProgress.cases_checked
               ? `${suiteProgress.cases_checked} cases checked · Evidence saves as each batch finishes`
+              : suiteActive ? targetName
               : discovery ? `${discovery.screen_count} screens observed`
               : busy && !discoveryBusy && !suiteProgress ? `${analysisStage.replaceAll("_", " ")} · ${Math.min(99, analysisProgress)}%`
               : targetName}
@@ -3047,6 +3060,9 @@ export default function AutopilotPage() {
             <Typography id="autopilot-review-title" variant="h6" fontWeight={800}>
               {observedCheckpoint ? "Continue discovery" : planReady ? "Review test run" : "Discover application"}
             </Typography>
+            {activeTargetKind !== "web" && (analysis.version_name || analysis.version_code) && <Typography variant="body2" color="text.secondary">
+              {[analysis.version_name && `Version ${analysis.version_name}`, analysis.version_code && `build ${analysis.version_code}`].filter(Boolean).join(" · ")}
+            </Typography>}
             {discovery && <Typography variant="body2" color="text.secondary">
               {discovery.screen_count} screens observed{observedModules.length ? ` · ${observedModules.length} modules` : ""}
               {discovery.authenticated_surface_observed ? " · Signed in" : discovery.skip_sign_in ? " · Continued without sign-in" : ""}
@@ -3080,7 +3096,7 @@ export default function AutopilotPage() {
           {runScope === "repeat" && repeatSelection && <Typography variant="body2" color="text.secondary">
             {previousRun ? `Iteration ${previousRun.iteration} · ` : ""}
             {previousRun?.selection ? repeatSelection.coverage_modules.join(", ") || "Same case selection"
-              : `${repeatSelection.test_ids.length} recorded cases`}
+              : `${repeatSelection.test_ids.length} recorded ${repeatSelection.test_ids.length === 1 ? "case" : "cases"}`}
             {repeatSelection.include_transaction_submissions && showTransactions ? " · Includes verified UAT submissions" : ""}
           </Typography>}
           {runScope === "modules" && <FormControl fullWidth size="small">
