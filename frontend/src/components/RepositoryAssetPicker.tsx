@@ -32,6 +32,7 @@ export interface RepositoryAssetPickerProps extends RepositoryAssetQueryOptions 
   emptyLabel?: string;
   noAssetsMessage?: string;
   helperText?: string;
+  showSelectedDetails?: boolean;
   disabled?: boolean;
   onOpenRepository?: () => void;
 }
@@ -59,6 +60,7 @@ export default function RepositoryAssetPicker({
   emptyLabel = "Upload a new file",
   noAssetsMessage = "No matching files are stored in this project yet. Upload a new file or open the repository.",
   helperText = "Select a reusable file already stored for this project.",
+  showSelectedDetails = true,
   disabled = false,
   onOpenRepository,
 }: RepositoryAssetPickerProps) {
@@ -118,13 +120,13 @@ export default function RepositoryAssetPicker({
         </Select>
         {helperText && <FormHelperText>{helperText}</FormHelperText>}
       </FormControl>
-      <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+      {(loading || onOpenRepository) && <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
         {loading && <Stack direction="row" spacing={0.75} alignItems="center"><CircularProgress size={14} /><Typography variant="caption" color="text.secondary">Checking project repository…</Typography></Stack>}
         {onOpenRepository && <Button size="small" startIcon={<FolderOutlinedIcon />} onClick={onOpenRepository} disabled={disabled}>Open repository</Button>}
-      </Stack>
+      </Stack>}
       {hasError && <Alert severity="warning">The project repository could not be loaded. You can retry this page or upload a new file.</Alert>}
       {!loading && !hasError && !options.length && <Typography variant="caption" color="text.secondary">{noAssetsMessage}</Typography>}
-      {selectedAsset && <Typography variant="caption" color="text.secondary">Using repository asset · {selectedAsset.extension.toUpperCase()} · uploaded {repositoryAssetDate(selectedAsset.created_at)}</Typography>}
+      {showSelectedDetails && selectedAsset && <Typography variant="caption" color="text.secondary">Using repository asset · {selectedAsset.extension.toUpperCase()} · uploaded {repositoryAssetDate(selectedAsset.created_at)}</Typography>}
     </Stack>
   );
 }

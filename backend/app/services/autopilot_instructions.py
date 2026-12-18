@@ -131,6 +131,9 @@ def parse_run_instructions(
                     raise ValueError("For a named input, enter its label and value, for example “Test data: Search term = Sample”.")
                 add_input(assignment["label"], assignment["value"], authentication=is_auth)
         elif login:
+            if not login["value"].strip():
+                # The editor includes optional, empty sign-in fields.
+                continue
             for entry in _LOGIN_SPLIT.split(text):
                 pair = _LOGIN_VALUE.fullmatch(entry)
                 if pair is None:
