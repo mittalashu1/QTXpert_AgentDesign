@@ -690,6 +690,7 @@ class AutopilotSuiteService:
         input_values: Dict[str, str] | None = None,
         sensitive_input_keys: set[str] | None = None,
         launch_activity: str | None = None,
+        require_exact_prompt: bool = False,
     ) -> list[dict[str, str]]:
         """Replay observed app-entry prompt choices to reach an app checkpoint.
 
@@ -738,7 +739,7 @@ class AutopilotSuiteService:
                 ),
                 None,
             )
-            if matching_ref is None:
+            if matching_ref is None and not require_exact_prompt:
                 matching_ref = next(
                     (
                         reference for reference in entry_refs
@@ -761,7 +762,7 @@ class AutopilotSuiteService:
                 observed_prompt = prompts_by_id.get(reference_id)
             if observed_prompt is None:
                 observed_prompt = prompts_by_id.get(prompt_id)
-            if observed_prompt is None:
+            if observed_prompt is None and not require_exact_prompt:
                 observed_prompt = next(
                     (item for item in discovery.runtime_prompts if item.kind == prompt_kind),
                     None,
@@ -817,8 +818,8 @@ class AutopilotSuiteService:
                 locator_fallbacks=locators[1:],
                 observation_ref=observed_prompt.observation_ref,
                 assertion=selected_choice.decision,
-                expected_resulting_prompt_id=selected_choice.resulting_prompt_id,
-                expected_resulting_screen_id=selected_choice.resulting_screen_id,
+                expected_resulting_prompt_id=None if require_exact_prompt else selected_choice.resulting_prompt_id,
+                expected_resulting_screen_id=None if require_exact_prompt else selected_choice.resulting_screen_id,
             )
             setup_test = test.model_copy(update={
                 "test_id": f"QT-SETUP-ENTRY-PROMPT-{attempt + 1}",
@@ -877,7 +878,7 @@ class AutopilotSuiteService:
         )
         if not target_ready:
             raise ProviderLifecycleUnavailable(
-                "The observed startup prompt path did not return to the uploaded app before its confirmation case: "
+                "The observed startup prompt path did not return to the uploaded app before the case: "
                 f"{target_reason}"
             )
         return setup_choices
@@ -1373,6 +1374,13 @@ class AutopilotSuiteService:
             {ref.prompt_id for ref in (discovery.entry_prompt_path or [])}
             if is_local_android and discovery is not None else set()
         )
+        # A permission variant can reopen a recorded prompt later, even when
+        # the original discovery reached the app with permissions granted.
+        local_replayable_prompt_ids = local_entry_prompt_ids | (
+            {prompt.prompt_id for prompt in discovery.runtime_prompts
+             if prompt.kind in {"runtime_permission", "location_settings"}}
+            if is_local_android and discovery is not None else set()
+        )
         local_native_cases = {
             test.test_id: choice for test in tests
             if is_local_android and (choice := self._native_prompt_case_choice(test)) is not None
@@ -1544,7 +1552,7 @@ class AutopilotSuiteService:
                     # observed entry path can be replayed before the app case.
                     preserve_known_system_prompt=(
                         initial_prompt_test_index is not None
-                        or has_app_confirmation_cases or bool(local_entry_prompt_ids)
+                        or has_app_confirmation_cases or bool(local_replayable_prompt_ids)
                         or (is_local_android and has_native_prompt_cases)
                     ),
                 )
@@ -1845,23 +1853,28 @@ class AutopilotSuiteService:
                             driver,
                             package,
                             activity_hint,
-                            preserve_known_system_prompt=has_prompt_step or bool(local_entry_prompt_ids),
-                            use_provider_reset=not is_device_farm and not (has_prompt_step and preserves_app_confirmation_data),
+                            preserve_known_system_prompt=has_prompt_step or bool(local_replayable_prompt_ids),
+                            use_provider_reset=(
+                                not is_device_farm
+                                and not (has_prompt_step and preserves_app_confirmation_data)
+                                and not (is_local_android and has_discovery_screen and not has_prompt_step)
+                            ),
                         )
                         application_reset = True
                     if has_prompt_step:
                         prompt_case_count += 1
                     case_source = safe_page_source(driver)
-                    if local_entry_prompt_ids and not has_prompt_step:
+                    if local_replayable_prompt_ids and not has_prompt_step:
                         entry_prompt_id = AutopilotDiscoveryService._runtime_prompt_fingerprint(
                             driver, case_source, request.target_kind,
                         )
-                        if entry_prompt_id in local_entry_prompt_ids:
+                        if entry_prompt_id in local_replayable_prompt_ids:
                             setup_prompt_choices.extend(self._replay_observed_entry_prompt_path(
                                 driver, test, discovery, package, request.target_kind, evidence_dir,
                                 input_values=input_values,
                                 sensitive_input_keys=sensitive_input_keys,
                                 launch_activity=activity_hint,
+                                require_exact_prompt=True,
                             ))
                             case_source = safe_page_source(driver)
                     if video_requested and reused_sign_in:

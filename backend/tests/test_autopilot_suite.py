@@ -2919,6 +2919,67 @@ def test_paired_suite_reuses_verified_app_state_without_native_prompt_cases(tmp_
     assert [result.status for result in results] == ["passed"]
 
 
+@pytest.mark.parametrize("observed", [True, False])
+def test_paired_suite_resumes_only_an_observed_permission_prompt(tmp_path, monkeypatch, observed):
+    from appium import webdriver
+
+    driver = _Driver()
+    controller = "com.google.android.permissioncontroller"
+    driver.current_package = controller
+    driver.current_activity = "com.android.permissioncontroller.permission.ui.GrantPermissionsActivity"
+    driver.page_source = (
+        f'<hierarchy><node package="{controller}" text="Allow Demo to send you notifications?" />'
+        f'<node package="{controller}" text="Allow" resource-id="{controller}:id/permission_allow_button" />'
+        f'<node package="{controller}" text="Don\'t allow" /></hierarchy>'
+    )
+    prompt_id = AutopilotDiscoveryService._runtime_prompt_fingerprint(driver, driver.page_source)
+    assert prompt_id
+    discovery = AutopilotDiscoveryResult(
+        job_id="notification-recovery", status="completed", provider="local_runner",
+        started_at="2026-12-18T10:00:00Z", finished_at="2026-12-18T10:00:01Z",
+        duration_seconds=1, device_name="USB phone", target_ready=True,
+        runtime_prompts=[RuntimePromptObservation(
+            prompt_id=prompt_id if observed else "different-permission",
+            kind="runtime_permission",
+            choices=[RuntimePromptChoice(
+                key="allow", label="Allow", decision="allow", outcome_status="observed",
+                locators=[DiscoveryLocator(
+                    strategy="id", value=f"{controller}:id/permission_allow_button", confidence=0.99,
+                )],
+            )],
+        )],
+    )
+    monkeypatch.setattr(webdriver, "Remote", lambda *_args, **_kwargs: driver)
+    monkeypatch.setattr("app.services.autopilot_suite.time.sleep", lambda _seconds: None)
+    service = AutopilotSuiteService(Settings(), prototype=SimpleNamespace(_job_dir=lambda _job_id: tmp_path))
+    executed = []
+
+    def execute(_driver, test, *_args, **_kwargs):
+        executed.append(test.test_id)
+        if test.runtime_prompt_id:
+            assert test.runtime_prompt_id == prompt_id
+            driver.current_package = "com.qtx.demo"
+            driver.current_activity = ".MainActivity"
+            driver.page_source = '<hierarchy><node package="com.qtx.demo" text="Welcome" /></hierarchy>'
+        return {}
+
+    service._execute_test = execute
+    test = _test_ir([QTXIRStep(action="inspect_ui", description="Inspect the verified app.")])
+    results = service._run_sync(
+        discovery.job_id, "http://127.0.0.1:4723", "",
+        AutopilotSuiteRequest(provider="local_runner", device_name=discovery.device_name),
+        [test], "com.qtx.demo", None, 1000, 1000, 1000, discovery=discovery,
+    )
+
+    if observed:
+        assert executed == ["QT-SETUP-ENTRY-PROMPT-1", test.test_id]
+        assert results[0].status == "passed"
+        assert results[0].evidence["setup_prompt_choices"][0]["choice"] == "allow"
+    else:
+        assert executed == []
+        assert results[0].status == "blocked"
+
+
 def test_local_prompt_reset_can_verify_launch_when_bulk_revoke_fails():
     package = "com.qtx.demo"
     commands = []
