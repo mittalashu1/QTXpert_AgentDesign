@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import {
   Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Card, CardContent, Checkbox, Chip, CircularProgress, Dialog, DialogActions,
   DialogContent, DialogTitle, Divider, FormControl, FormControlLabel, Grid, InputLabel,
-  IconButton, MenuItem, Paper, Select, Stack, Switch, Table, TableBody, TableCell, TableContainer,
+  IconButton, MenuItem, Paper, Radio, RadioGroup, Select, Stack, Switch, Table, TableBody, TableCell, TableContainer,
   TableHead, TableRow, Tab, Tabs, TextField, Tooltip, Typography,
 } from "@mui/material";
 import AutoAwesomeIcon from "@mui/icons-material/AutoAwesome";
@@ -242,7 +242,7 @@ type SuiteTestResult = {
 type SuiteRunStatus = {
   run_id: string; status: "queued" | "running" | "completed" | "failed";
   activity?: "discovery" | "execution";
-  updated_at: string; completed_cases: number; remaining_cases: number; error?: string | null;
+  updated_at: string; completed_cases: number; remaining_cases: number; cases_checked?: number; error?: string | null;
 };
 type SuiteResult = {
   job_id: string; status: "passed" | "failed" | "partial" | "blocked";
@@ -253,10 +253,15 @@ type SuiteResult = {
   promoted_count: number; bucket_counts?: Record<string, number>; error?: string | null; tests: SuiteTestResult[];
   execution_counts?: Record<string, number>;
 };
+type SuiteSelection = {
+  test_ids: string[]; buckets: TestBucket[]; coverage_modules: string[]; max_tests: number;
+  prompt_only: boolean; include_deferred: boolean; execution_mode: SuiteMode; run_all_eligible: boolean;
+  include_transaction_submissions?: boolean | null;
+};
 type SuiteIteration = {
   run_id: string; job_id: string; iteration: number; status: SuiteRunStatus["status"];
   outcome?: SuiteResult["status"] | null; started_at: string; error?: string | null;
-  executed_count: number; case_result?: SuiteTestResult | null;
+  executed_count: number; selection?: SuiteSelection | null; case_result?: SuiteTestResult | null;
 };
 type SuiteHistory = { iterations: SuiteIteration[]; total: number };
 
@@ -455,6 +460,7 @@ const DEFAULT_RUN_INSTRUCTIONS = [
   "Use supplied or saved Test Data first. Generate other test values when appropriate. Record blockers and continue the remaining journeys.",
 ].join("\n");
 type RunCoverage = "quick" | "functional" | "regression";
+type RunScope = "complete" | "modules" | "repeat";
 
 function coverageFromInstructions(instructions: string) {
   const scope = instructions.match(/^\s*(?:execution scope|run type|coverage)\s*:\s*([^\r\n]+)/im)?.[1] || "";
@@ -866,7 +872,7 @@ function SuiteExecutionResults({
   defects: Defect[];
   onDownload: (asset: SuiteEvidenceAsset) => Promise<void>;
   onLogDefect: (test: SuiteTestResult) => void;
-  onRetry: (tests: SuiteTestResult[]) => void;
+  onRetry: (tests: SuiteTestResult[], selection?: SuiteSelection | null) => void;
   retryDisabled: boolean;
 }) {
   const pageSize = 20;
@@ -942,7 +948,7 @@ function SuiteExecutionResults({
       <Alert severity={result.status === "passed" ? "success" : result.status === "failed" ? "error" : "warning"}>
         <strong>{result.passed_count} passed · {result.failed_count} failed · {blocked.length} blocked</strong>
         <Typography variant="body2">
-          {result.executed_count} completed with a pass or fail of {result.selected_count} selected · {Math.round(result.duration_seconds)}s
+          {result.passed_count + result.failed_count} completed with a pass or fail · {result.selected_count} selected · {Math.round(result.duration_seconds)}s
         </Typography>
         {result.execution_counts && Object.keys(result.execution_counts).length > 0 && <Typography variant="body2">
           {result.execution_counts.reused_sign_in_cases || 0} cases reused sign-in · {result.execution_counts.application_resets || 0} app resets
@@ -951,9 +957,9 @@ function SuiteExecutionResults({
       </Alert>
       {(failed.length > 0 || blocked.length > 0) && <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
         {failed.length > 0 && <Button size="small" variant="outlined" disabled={retryDisabled}
-          onClick={() => onRetry(failed)}>Retry failed ({failed.length})</Button>}
+          onClick={() => onRetry(failed, selected?.selection)}>Retry failed ({failed.length})</Button>}
         {blocked.length > 0 && <Button size="small" variant="outlined" disabled={retryDisabled}
-          onClick={() => onRetry(blocked)}>Retry blocked ({blocked.length})</Button>}
+          onClick={() => onRetry(blocked, selected?.selection)}>Retry blocked ({blocked.length})</Button>}
       </Stack>}
       {blockerGroups.size > 0 && <Box component="details">
         <Typography component="summary" variant="body2" sx={{ cursor: "pointer" }}>Blockers by reason</Typography>
@@ -983,9 +989,9 @@ function SuiteExecutionResults({
               <TableCell><Chip size="small" label={test.status} variant="outlined"
                 color={test.status === "passed" ? "success" : test.status === "failed" ? "error" : "warning"} /></TableCell>
               <TableCell>
-                <Typography variant="caption" color={test.error ? "error" : "text.secondary"}>
-                  {test.error || test.dependency || videoStatus}
-                </Typography>
+                {(test.status !== "passed" || videoStatus) && <Typography variant="caption" color={test.error ? "error" : "text.secondary"}>
+                  {(test.status !== "passed" && (test.error || test.dependency)) || videoStatus}
+                </Typography>}
                 {test.coverage_level && <Typography variant="caption" display="block" color="text.secondary">
                   {coverageLevelLabel[test.coverage_level]}
                 </Typography>}
@@ -1134,6 +1140,7 @@ export default function AutopilotPage() {
   const [inputDrafts, setInputDrafts] = useState<Record<string, InputDraft>>({});
   const [fixtureDialogOpen, setFixtureDialogOpen] = useState(false);
   const [coverageReview, setCoverageReview] = useState(() => coverageFromInstructions(DEFAULT_RUN_INSTRUCTIONS));
+  const [runScope, setRunScope] = useState<RunScope>("complete");
   const [reviewModules, setReviewModules] = useState<string[]>([]);
   const [setupOpen, setSetupOpen] = useState(false);
   const [scopeExpanded, setScopeExpanded] = useState(true);
@@ -1423,7 +1430,6 @@ export default function AutopilotPage() {
       const instructions = job.saved_run_instructions ?? DEFAULT_RUN_INSTRUCTIONS;
       setRunInstructions(instructions);
       setCoverageReview(coverageFromInstructions(instructions));
-      setReviewModules([]);
     }
     if (job.target_kind) setTargetKind(job.target_kind);
     if (job.target_url !== undefined) setTargetUrl(job.target_url || "");
@@ -1626,6 +1632,12 @@ export default function AutopilotPage() {
     }
     void refreshWorkflow(analysis.job_id);
   }, [analysis?.job_id, refreshWorkflow]);
+
+  useEffect(() => {
+    const savedModules = analysis?.scope_modules || [];
+    setRunScope(savedModules.length ? "modules" : "complete");
+    setReviewModules(savedModules);
+  }, [analysis?.job_id]);
 
   useEffect(() => {
     const jobId = analysis?.job_id;
@@ -2361,7 +2373,10 @@ export default function AutopilotPage() {
   };
   const runSuite = async (
     requestedJobId?: unknown,
-    options: { target?: ExecutionTarget; bucket?: TestBucket; scopedSmoke?: boolean; review?: boolean; testIds?: string[] } = {},
+    options: {
+      target?: ExecutionTarget; bucket?: TestBucket; scopedSmoke?: boolean; review?: boolean;
+      scope?: RunScope; testIds?: string[]; repeat?: SuiteSelection; retrySelection?: SuiteSelection | null;
+    } = {},
   ) => {
     const jobId = typeof requestedJobId === "string" ? requestedJobId : analysis?.job_id;
     if (!jobId) return;
@@ -2371,14 +2386,18 @@ export default function AutopilotPage() {
       setContextNotice(targetIssue || "Choose an execution provider.");
       return;
     }
-    if (suiteBusy) {
+    if (suiteBusy || suiteProgress?.jobId === jobId) {
       setContextNotice("An execution batch is already using this target. Wait for it to finish before starting another batch.");
       return;
     }
+    const requestedTransactions = options.repeat?.include_transaction_submissions
+      ?? (options.testIds ? options.retrySelection?.include_transaction_submissions : coverageReview.includeTransactions);
     const includeTransactions = Boolean(!options.scopedSmoke && !options.bucket && options.review
-      && coverageReview.includeTransactions && executionProviders.data?.full_uat_sandbox_verified
-      && coverageReview.coverage !== "quick" && selectedTarget.target_kind !== "web" && !discovery?.skip_sign_in);
-    const executionMode: SuiteMode = options.scopedSmoke ? "safe_navigation" : "functional";
+      && requestedTransactions && executionProviders.data?.full_uat_sandbox_verified
+      && (options.repeat || options.testIds || options.scope === "complete" || coverageReview.coverage !== "quick")
+      && selectedTarget.target_kind !== "web" && !discovery?.skip_sign_in);
+    const executionMode: SuiteMode = options.repeat?.execution_mode
+      || (options.scopedSmoke ? "safe_navigation" : "functional");
     setSuiteBusy(true); setError("");
     const stopKeepalive = startAutopilotKeepalive();
     try {
@@ -2396,17 +2415,20 @@ export default function AutopilotPage() {
         : null;
       const retryingLocalSuite = previousSuite?.provider === "local_runner"
         && previousSuite.status === "blocked" && previousSuite.executed_count === 0;
-      const promptOnly = options.bucket === "permissions"
-        && discoverySupportsPromptReplay(latestDiscovery, latestJob.analysis?.tests);
-      const quick = Boolean(options.review && !options.testIds && coverageReview.coverage === "quick");
-      const selectedBuckets = options.review && !options.testIds ? TEST_BUCKETS.filter((bucket) =>
+      const promptOnly = options.repeat?.prompt_only ?? (options.bucket === "permissions"
+        && discoverySupportsPromptReplay(latestDiscovery, latestJob.analysis?.tests));
+      const quick = Boolean(options.review && options.scope !== "complete" && !options.repeat && !options.testIds && coverageReview.coverage === "quick");
+      const selectedBuckets = options.review && !options.repeat && !options.testIds ? TEST_BUCKETS.filter((bucket) =>
         (bucket !== "uat" || coverageReview.includeUat || includeTransactions)
         && (!["sit", "integration"].includes(bucket) || coverageReview.includeSit)
-        && (coverageReview.coverage === "regression" || !["performance", "security", "compatibility"].includes(bucket)),
+        && (coverageReview.coverage === "regression" || options.scope === "complete" && coverageReview.coverage === "quick"
+          || !["performance", "security", "compatibility"].includes(bucket)),
       ) : [];
-      const expandCoverage = Boolean(options.review && !quick && !options.testIds
-        && (latestDiscovery?.can_continue || reviewModules.length > 0));
-      if ((!latestDiscoveryReady && !promptOnly) || (phase === "blocked" && !retryingLocalSuite)) {
+      const modules = options.repeat?.coverage_modules
+        ?? (options.scope === "modules" ? reviewModules : []);
+      const completeApp = options.scope === "complete" && !options.scopedSmoke;
+      const expandCoverage = !quick && (completeApp || (modules.length > 0 && !options.repeat && !options.scopedSmoke));
+      if ((!latestDiscoveryReady && !promptOnly) || (phase === "blocked" && !retryingLocalSuite && !expandCoverage)) {
         const reason = latestDiscovery?.last_attempt_reason
           || latestDiscovery?.target_identity_reason
           || latestDiscovery?.error
@@ -2429,19 +2451,20 @@ export default function AutopilotPage() {
 
       const response = await apiClient.post<SuiteRunStatus>(`/autopilot/${jobId}/suite/start`, {
         ...selectedTarget,
-        ...(!options.review && !options.target && !options.testIds ? runtimeTestData(true) : {}),
-        ...(options.scopedSmoke ? { max_tests: 1 } : quick ? { max_tests: 12 } : {}),
-        test_ids: options.testIds || [],
-        buckets: options.bucket && !promptOnly ? [options.bucket] : selectedBuckets,
-        coverage_modules: options.review && !options.testIds ? reviewModules : [],
+        ...(!options.target ? runtimeTestData(!options.repeat && !options.testIds) : {}),
+        ...(options.repeat ? { max_tests: options.repeat.max_tests } : options.scopedSmoke ? { max_tests: 1 } : quick ? { max_tests: 12 } : {}),
+        test_ids: options.repeat?.test_ids ?? options.testIds ?? [],
+        buckets: options.repeat?.buckets ?? (options.bucket && !promptOnly ? [options.bucket] : selectedBuckets),
+        coverage_modules: modules,
         skip_sign_in: latestDiscovery?.skip_sign_in ?? false,
         include_transaction_submissions: includeTransactions,
         confirm_isolated_uat: includeTransactions,
-        include_deferred: true,
+        include_deferred: options.repeat?.include_deferred ?? true,
         prompt_only: promptOnly,
         execution_mode: executionMode,
-        run_all_eligible: !options.scopedSmoke && !promptOnly && !quick,
+        run_all_eligible: options.repeat?.run_all_eligible ?? (!options.scopedSmoke && !promptOnly && !quick),
         discover_first: expandCoverage,
+        full_application: completeApp,
       }, { timeout: 20000 });
       setSuiteProgress({ ...response.data, jobId });
       setSuiteRequest({ jobId, runId: response.data.run_id });
@@ -2618,7 +2641,8 @@ export default function AutopilotPage() {
   const startTargetIssue = executionTargetIssue(startExecutionTarget);
   const startAnalysisIssue = analysisTargetIssue(startExecutionTarget);
   const runtimeTargetIssue = executionTargetIssue(currentExecutionTarget);
-  const deviceWorkBusy = busy || resumeBusy || discoveryBusy || suiteBusy || smokeBusy;
+  const suiteActive = Boolean(suiteProgress && suiteProgress.jobId === analysis?.job_id);
+  const deviceWorkBusy = busy || resumeBusy || discoveryBusy || suiteBusy || suiteActive || smokeBusy;
   const executionUnavailable = deviceWorkBusy || Boolean(runtimeTargetIssue) || !artifactAvailable;
   const canContinueDiscovery = Boolean(discovery?.can_continue && discovery.exploration_cursor
     && discovery.provider === currentExecutionTarget?.provider && discovery.device_name === currentExecutionTarget.device_name
@@ -2667,7 +2691,7 @@ export default function AutopilotPage() {
     ...(activeSetup.runtime_input_requests || []),
   ]);
   const pendingInputRequests = allCheckpointRequests.filter((item) => item.status === "pending");
-  const scopedFixtureCases = reviewModules.length > 0 ? new Set(
+  const scopedFixtureCases = runScope === "modules" && reviewModules.length > 0 ? new Set(
     (analysis?.tests || []).filter((test) => reviewModules.some((module) =>
       test.journey === module || test.page_label === module)).map((test) => test.id),
   ) : null;
@@ -2732,6 +2756,22 @@ export default function AutopilotPage() {
   const observedModules = Array.from(new Set(
     (discovery?.screens || []).map((screen) => screen.journey || screen.page_label).filter((value): value is string => Boolean(value)),
   )).sort((left, right) => left.localeCompare(right));
+  const moduleOptions = [...new Set([...observedModules, ...(analysis?.scope_modules || [])])];
+  const previousRuns = useQuery({
+    queryKey: ["autopilot-repeat-selection", analysis?.job_id, suite?.run_id],
+    enabled: Boolean(analysis && suite && !suiteActive),
+    queryFn: async () => (await apiClient.get<SuiteHistory>(`/autopilot/${analysis?.job_id}/suite/history`, {
+      params: { limit: 10 },
+    })).data,
+  });
+  const previousRun = previousRuns.data?.iterations.find((iteration) => iteration.run_id === suite?.run_id);
+  const availableCaseIds = new Set(analysis?.tests.map((test) => test.id));
+  const repeatCaseIds = suite?.tests.filter((test) => availableCaseIds.has(test.test_id)).map((test) => test.test_id) || [];
+  const repeatSelection = previousRun?.selection ?? (repeatCaseIds.length ? {
+    test_ids: repeatCaseIds, buckets: [], coverage_modules: [], max_tests: repeatCaseIds.length,
+    prompt_only: false, include_deferred: true, execution_mode: suite?.execution_mode ?? "functional",
+    run_all_eligible: true, include_transaction_submissions: false,
+  } satisfies SuiteSelection : null);
   const observedCheckpoint = checkpointWaiting && !discovery?.skip_sign_in;
   const hasResults = Boolean(suite || execution || workflowPhase === "failed" || workflowPhase === "partial");
   const planReady = Boolean(analysis && (discoveryVerifiedForExecution(discovery) || discoverySupportsPromptReplay(discovery, analysis.tests)));
@@ -2739,6 +2779,10 @@ export default function AutopilotPage() {
     ? (suiteBusy || suiteProgress?.activity === "execution" ? "Run" : "Discovery")
     : hasResults ? "Results" : planReady && !observedCheckpoint ? "Review" : analysis ? "Discovery" : "Setup";
   const showTransactions = activeTargetKind !== "web" && Boolean(executionProviders.data?.full_uat_sandbox_verified);
+  const activeSafeSmoke = runSafeSmokeOnly && runScope !== "repeat";
+  const startReviewLabel = activeSafeSmoke ? "Run smoke check"
+    : runScope === "repeat" ? "Repeat last run"
+      : runScope === "modules" ? "Run selected modules" : "Run complete app";
   const scrollToSection = (sectionId: string) => {
     const target = document.getElementById(sectionId);
     const accordionIds: string[] = [];
@@ -2978,13 +3022,16 @@ export default function AutopilotPage() {
         <CircularProgress size={19} />
         <Box>
           <Typography fontWeight={750}>
-            {suiteProgress?.activity === "execution" ? "Running selected cases"
-              : suiteProgress?.activity === "discovery" ? "Extending the approved discovery scope"
+            {suiteActive && suiteProgress?.status === "queued" ? "Run queued"
+              : suiteActive && suiteProgress?.activity === "execution"
+                ? suiteProgress.cases_checked ? "Testing the app" : "Preparing cases and connecting to the target"
+              : suiteActive && suiteProgress?.activity === "discovery" ? "Discovering screens and journeys"
               : discoveryBusy || resumeBusy ? "Checking the target and mapping navigation"
               : suiteBusy ? "Starting execution" : "Analyzing the target"}
           </Typography>
           <Typography variant="body2" color="text.secondary">
-            {suiteProgress?.activity === "execution" ? `${suiteProgress.completed_cases} cases finished`
+            {suiteActive && suiteProgress?.activity === "execution" && suiteProgress.cases_checked
+              ? `${suiteProgress.cases_checked} cases checked · Evidence saves as each batch finishes`
               : discovery ? `${discovery.screen_count} screens observed`
               : busy && !discoveryBusy && !suiteProgress ? `${analysisStage.replaceAll("_", " ")} · ${Math.min(99, analysisProgress)}%`
               : targetName}
@@ -3014,20 +3061,43 @@ export default function AutopilotPage() {
             <Button onClick={continueWithoutSignIn}>Continue without sign-in</Button>
           </Stack>
         </Stack> : planReady ? <>
-          {observedModules.length > 0 && <FormControl fullWidth size="small">
+          <FormControl>
+            <Typography id="autopilot-run-scope-label" variant="subtitle2">What do you want to run?</Typography>
+            <RadioGroup row aria-labelledby="autopilot-run-scope-label" value={runScope}
+              onChange={(event) => {
+                const next = event.target.value as RunScope;
+                setRunScope(next);
+                if (next === "complete") setCoverageReview((current) => current.coverage === "quick" ? { ...current, coverage: "regression" } : current);
+              }}>
+              <FormControlLabel value="complete" control={<Radio size="small" />} label="Complete app" />
+              <FormControlLabel value="modules" control={<Radio size="small" />} label="Select modules" disabled={!moduleOptions.length} />
+              {repeatSelection && <FormControlLabel value="repeat" control={<Radio size="small" />} label="Repeat last run" />}
+            </RadioGroup>
+          </FormControl>
+          {runScope === "complete" && !activeSafeSmoke && <Typography variant="body2" color="text.secondary">
+            Autopilot will continue discovering reachable screens before executing the selected coverage. Missing data and unreachable journeys appear in Results.
+          </Typography>}
+          {runScope === "repeat" && repeatSelection && <Typography variant="body2" color="text.secondary">
+            {previousRun ? `Iteration ${previousRun.iteration} · ` : ""}
+            {previousRun?.selection ? repeatSelection.coverage_modules.join(", ") || "Same case selection"
+              : `${repeatSelection.test_ids.length} recorded cases`}
+            {repeatSelection.include_transaction_submissions && showTransactions ? " · Includes verified UAT submissions" : ""}
+          </Typography>}
+          {runScope === "modules" && <FormControl fullWidth size="small">
             <InputLabel id="autopilot-module-label" shrink>Modules</InputLabel>
             <Select<string[]> multiple displayEmpty labelId="autopilot-module-label" label="Modules" value={reviewModules}
-              renderValue={(values) => values.length ? values.join(", ") : analysis.scope_modules?.join(", ") || "All discovered modules"}
+              renderValue={(values) => values.length ? values.join(", ") : "Choose one or more modules"}
               onChange={(event) => setReviewModules(typeof event.target.value === "string" ? [] : event.target.value)}>
-              {observedModules.map((module) => <MenuItem key={module} value={module}>
+              {moduleOptions.map((module) => <MenuItem key={module} value={module}>
                 <Checkbox size="small" checked={reviewModules.includes(module)} />{module}
               </MenuItem>)}
             </Select>
           </FormControl>}
-          <TextField select size="small" fullWidth label="Coverage" value={coverageReview.coverage}
+          {runScope !== "repeat" && <><TextField select size="small" fullWidth label="Coverage"
+            value={runScope === "complete" && coverageReview.coverage === "quick" ? "regression" : coverageReview.coverage}
             disabled={runSafeSmokeOnly}
             onChange={(event) => setCoverageReview((current) => ({ ...current, coverage: event.target.value as RunCoverage }))}>
-            <MenuItem value="quick">Quick check</MenuItem>
+            {runScope === "modules" && <MenuItem value="quick">Quick check</MenuItem>}
             <MenuItem value="functional">Full functional</MenuItem>
             <MenuItem value="regression">Regression</MenuItem>
           </TextField>
@@ -3049,18 +3119,22 @@ export default function AutopilotPage() {
               }))} />} label="Include UAT transaction submissions" />}
             <FormControlLabel control={<Checkbox size="small" checked={runSafeSmokeOnly}
               onChange={(event) => setRunSafeSmokeOnly(event.target.checked)} />} label="Run safe smoke only" />
-          </Stack>
+          </Stack></>}
           {discovery?.skip_sign_in && <Typography variant="body2" color="text.secondary">Sign-in-dependent cases may need another discovery pass.</Typography>}
-          {discovery?.can_continue && coverageReview.coverage !== "quick" && !runSafeSmokeOnly &&
-            <Typography variant="body2" color="text.secondary">Autopilot will continue mapping the selected scope before running cases.</Typography>}
+          {(runtimeTargetIssue || !artifactAvailable) && <Alert severity="info"
+            action={<Button size="small" color="inherit" onClick={() => scrollToSection("autopilot-scope")}>Open setup</Button>}>
+            {runtimeTargetIssue || "The saved app build is unavailable. Choose a build in setup."}
+          </Alert>}
           <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
-            <Button variant="contained" startIcon={<PlayArrowRoundedIcon />} disabled={executionUnavailable}
+            <Button variant="contained" startIcon={<PlayArrowRoundedIcon />}
+              disabled={executionUnavailable || (runScope === "modules" && !reviewModules.length) || (runScope === "repeat" && !repeatSelection)}
               onClick={() => {
-                if (runSafeSmokeOnly && reviewModules.length) void runSuite(undefined, { scopedSmoke: true, review: true });
-                else if (runSafeSmokeOnly) void runSmoke();
-                else if (discoveryVerifiedForExecution(discovery)) void runSuite(undefined, { review: true });
+                if (runScope === "repeat" && repeatSelection) void runSuite(undefined, { repeat: repeatSelection, review: true });
+                else if (activeSafeSmoke && runScope === "modules") void runSuite(undefined, { scopedSmoke: true, review: true, scope: runScope });
+                else if (activeSafeSmoke) void runSmoke();
+                else if (discoveryVerifiedForExecution(discovery)) void runSuite(undefined, { review: true, scope: runScope });
                 else void runSuite(undefined, { bucket: "permissions" });
-              }}>{runSafeSmokeOnly ? "Run smoke check" : "Run selected coverage"}</Button>
+              }}>{discoveryVerifiedForExecution(discovery) || activeSafeSmoke || runScope === "repeat" ? startReviewLabel : "Test observed prompts"}</Button>
             {fixtureRequests.length > 0 && <Button onClick={() => setFixtureDialogOpen(true)}>Supply Test Data</Button>}
             {discovery?.skip_sign_in && checkpointWaiting && <Button onClick={() => openSetup()}>Add sign-in</Button>}
             {effectivePlan?.editable && <Button onClick={openPlanEditor}>Edit plan</Button>}
@@ -3451,15 +3525,18 @@ export default function AutopilotPage() {
         description="Case outcomes, evidence, and iteration history." icon={<FactCheckOutlinedIcon fontSize="small" />}
         expanded={resultSections["autopilot-results"] ?? Boolean(suite)}
         onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-results": expanded }))}>
+        {suite && report?.metrics && <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+          Latest outcomes across iterations · {report.metrics.passed_count} passed · {report.metrics.failed_count} failed · {report.metrics.blocked_count} blocked
+        </Typography>}
         <SuiteExecutionResults key={analysis.job_id} jobId={analysis.job_id} suite={suite} progress={suiteProgress}
           visible={resultSections["autopilot-results"] ?? Boolean(suite)} defects={suiteDefects}
           onDownload={downloadSuiteEvidence}
           onLogDefect={(test) => { setDefectError(""); setDefectTarget(test); }}
-          retryDisabled={executionUnavailable || runSafeSmokeOnly}
-          onRetry={(tests) => {
+          retryDisabled={executionUnavailable || activeSafeSmoke}
+          onRetry={(tests, retrySelection) => {
             const currentIds = new Set(analysis.tests.map((test) => test.id));
             const testIds = tests.filter((test) => currentIds.has(test.test_id)).map((test) => test.test_id);
-            if (testIds.length) void runSuite(analysis.job_id, { testIds, review: true });
+            if (testIds.length) void runSuite(analysis.job_id, { testIds, review: true, retrySelection });
             else setContextNotice("These cases belong to an earlier build. Open that analysis to rerun them.");
           }} />
       </ResultSection>

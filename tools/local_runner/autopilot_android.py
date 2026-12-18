@@ -15,6 +15,7 @@ import httpx
 
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,160}")
 PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+")
+ACTIVITY = re.compile(r"\.?[A-Za-z_$][A-Za-z0-9_.$]{0,499}")
 RELAY_RETRY_DELAYS = (0, 0.5, 1, 2, 4)
 RELAY_RETRY_STATUSES = {429, 500, 502, 503, 504}
 BASE_APK_PATH = re.compile(r"package:(/data/app/(?:[A-Za-z0-9_~+=@-][A-Za-z0-9_~+=@.-]*/)+base\.apk)")
@@ -97,6 +98,28 @@ class AndroidSession:
         except (OSError, subprocess.SubprocessError):
             return False
 
+    def _replacement_launcher(self, activity: str) -> str | None:
+        """Resolve an enabled launcher for the verified APK after an invalid activity."""
+        if not self._has_selected_apk():
+            return None
+        resolver = [self.adb, "-s", self.device, "shell", "cmd", "package", "resolve-activity", "--brief"]
+        opts = {"capture_output": True, "text": True, "check": True, "timeout": 8}
+        prefix = f"{self.package}/"
+        try:
+            explicit = subprocess.run([*resolver, "-n", prefix + activity], **opts).stdout.splitlines()
+            if any(line.strip().startswith(prefix) for line in explicit):
+                return None
+            resolved = subprocess.run([
+                *resolver, "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", self.package,
+            ], **opts).stdout.splitlines()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        for line in resolved:
+            package, _, launcher = line.strip().partition("/")
+            if package == self.package and ACTIVITY.fullmatch(launcher):
+                return launcher
+        return None
+
     def _call(self, method: str, path: str, body: dict | None = None, *, timeout: int = 60) -> dict:
         response = self.appium.request(method, path.lstrip("/"), json=body, timeout=timeout)
         data = response.json()
@@ -115,6 +138,17 @@ class AndroidSession:
                 "message": f"Appium returned {error.get('error') or 'an error'} for a native UI command."
             }}
         return data
+
+    def _foreground_activity(self, sid: str) -> str | None:
+        path = f"/session/{sid}/execute/sync"
+        try:
+            package = self._call("POST", path, {"script": "mobile: getCurrentPackage", "args": []}, timeout=8).get("value")
+            if package != self.package:
+                return None
+            current = self._call("POST", path, {"script": "mobile: getCurrentActivity", "args": []}, timeout=8).get("value")
+        except (httpx.HTTPError, ValueError):
+            return None
+        return current if isinstance(current, str) and ACTIVITY.fullmatch(current) else None
 
     def _start(self, params: dict) -> dict:
         if self.session_id:
@@ -148,9 +182,18 @@ class AndroidSession:
         else:
             options["appium:app"] = str(self.apk)
         activity = requested.get("appium:appActivity")
-        if isinstance(activity, str) and re.fullmatch(r"\.?[A-Za-z_$][A-Za-z0-9_.$]{0,499}", activity):
+        if isinstance(activity, str) and ACTIVITY.fullmatch(activity):
             options["appium:appActivity"] = activity
+        launcher = None
         result = self._call("POST", "/session", {"capabilities": {"alwaysMatch": options, "firstMatch": [{}]}}, timeout=330)
+        if options.get("appium:appActivity") and result.get("status") in {"unknown error", "session not created"}:
+            launcher = self._replacement_launcher(options["appium:appActivity"])
+            if launcher:
+                logging.getLogger(__name__).info("Retrying the verified APK with its enabled Android launcher.")
+                corrected = {**options, "appium:appActivity": launcher}
+                result = self._call(
+                    "POST", "/session", {"capabilities": {"alwaysMatch": corrected, "firstMatch": [{}]}}, timeout=330,
+                )
         value = result.get("value", {})
         if not result.get("status") and not result.get("interrupted"):
             sid = value.get("sessionId")
@@ -158,12 +201,19 @@ class AndroidSession:
                 raise ValueError("Appium did not return a valid native session ID.")
             self.session_id = sid
             capabilities = value.get("capabilities") or {}
-            value["capabilities"] = {
+            reported = {
                 name: capabilities[name] for name in (
                     "platformName", "appium:platformVersion", "appium:appPackage", "appium:appActivity",
                     "appium:deviceName", "appium:udid", "appium:automationName",
                 ) if name in capabilities
             }
+            # The launcher alias describes how Android started the app.
+            # Report the actual foreground activity after recovery.
+            current = self._foreground_activity(sid) if launcher else None
+            if current:
+                reported.pop("appium:appActivity", None)
+                reported["currentActivity"] = current
+            value["capabilities"] = reported
         return result
 
     def execute(self, name: str, params: dict) -> dict:

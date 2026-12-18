@@ -1,14 +1,20 @@
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 
 from app.api.routes.usage import (
     COST_ADMIN_EMAIL,
+    _autopilot_execution_usage,
     _build_cost_surfaces,
     _is_cost_admin_email,
     _reprice_usage_row,
 )
 from app.config import Settings
+from app.database.models.autopilot_suite_iteration import AutopilotSuiteIteration
 
 
 def _azure_snapshot(**overrides):
@@ -32,6 +38,33 @@ def test_cost_center_owner_email_is_exact_and_case_insensitive():
     assert _is_cost_admin_email(" ADMIN@QTXPERT.COM ") is True
     assert _is_cost_admin_email("other-admin@qtxpert.com") is False
     assert _is_cost_admin_email(None) is False
+
+
+@pytest.mark.asyncio
+async def test_autopilot_usage_uses_real_durations_for_ended_iterations_only():
+    engine = create_engine("sqlite://")
+    AutopilotSuiteIteration.__table__.create(engine)
+    today = datetime(2026, 12, 18, tzinfo=timezone.utc)
+    with Session(engine) as session:
+        for index, (provider, state, started_at, usage) in enumerate([
+            ("local_runner", "completed", today, {"duration_seconds": 90.0, "executed_count": 3}),
+            ("local_runner", "failed", today, {}),
+            ("browserstack", "failed", today, {}),
+            ("browserstack", "running", today, {"duration_seconds": 180.0}),
+            ("browserstack", "completed", today - timedelta(days=10), {"duration_seconds": 120.0}),
+        ]):
+            session.add(AutopilotSuiteIteration(
+                job_id="notes", run_id=str(index), started_at=started_at, status=state,
+                summary={"provider": provider, **usage},
+            ))
+        session.commit()
+        db = SimpleNamespace(execute=AsyncMock(side_effect=session.execute))
+        results = await _autopilot_execution_usage(db, today - timedelta(days=7))
+        assert [(row.provider, row.iterations, row.timed_iterations, row.elapsed_minutes, row.executed_cases) for row in results] == [
+            ("browserstack", 1, 0, None, 0),
+            ("local_runner", 2, 1, 1.5, 3),
+        ]
+    engine.dispose()
 
 
 def test_legacy_unpriced_usage_is_repriced_only_when_rate_is_configured():

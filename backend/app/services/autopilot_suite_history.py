@@ -1,5 +1,6 @@
 """Save and retrieve Autopilot suite snapshots by run ID."""
 
+from collections import Counter
 from datetime import datetime, timezone
 
 from sqlalchemy import func, select
@@ -12,6 +13,8 @@ from app.schemas.autopilot import (
     AutopilotSuiteIterationSummary,
     AutopilotSuiteRequest,
     AutopilotSuiteResult,
+    AutopilotSuiteSelection,
+    AutopilotSuiteTestResult,
 )
 
 
@@ -22,6 +25,7 @@ def queued_suite_iteration(job_id: str, run_id: str, request: AutopilotSuiteRequ
             "provider": request.provider,
             "device_name": request.device_name,
             "execution_mode": request.execution_mode,
+            "selection": AutopilotSuiteSelection.model_validate(request.model_dump()).model_dump(mode="json"),
         },
     )
 
@@ -51,9 +55,10 @@ async def save_suite_iteration(
     iteration.status = status
     if result is not None:
         iteration.result = result.model_dump(mode="json")
-        iteration.summary = result.model_dump(
-            mode="json", exclude={"tests", "target_url", "continuation_token"},
-        )
+        iteration.summary = {
+            **iteration.summary,
+            **result.model_dump(mode="json", exclude={"tests", "target_url", "continuation_token"}),
+        }
     if error:
         iteration.summary = {
             **iteration.summary, "error": error, "finished_at": datetime.now(timezone.utc).isoformat(),
@@ -118,3 +123,50 @@ async def get_suite_iteration(
     return await db.scalar(select(AutopilotSuiteIteration).where(
         AutopilotSuiteIteration.run_id == run_id, _history_scope(record),
     ))
+
+
+async def latest_case_outcomes(
+    db: AsyncSession, latest: AutopilotSuiteResult, current_case_ids: set[str],
+) -> AutopilotSuiteResult:
+    """Keep each current case's newest outcome within the same analysis."""
+    if not current_case_ids:
+        return latest
+    outcomes = {case.test_id: case for case in latest.tests if case.test_id in current_case_ids}
+    iteration = AutopilotSuiteIteration
+    if current_case_ids.difference(outcomes):
+        query = (
+            select(iteration.result["tests"])
+            .where(iteration.job_id == latest.job_id, iteration.status.in_(["completed", "failed"]))
+            .order_by(iteration.started_at.desc(), iteration.run_id.desc())
+        )
+        rows = await db.stream_scalars(query.execution_options(yield_per=10))
+        try:
+            async for tests in rows:
+                for case in tests or []:
+                    case_id = case.get("test_id")
+                    if case_id in current_case_ids and case_id not in outcomes:
+                        outcomes[case_id] = AutopilotSuiteTestResult.model_validate(case)
+                if not current_case_ids.difference(outcomes):
+                    break
+        finally:
+            await rows.close()
+
+    counts = Counter(case.status for case in outcomes.values())
+    pending = len(current_case_ids.difference(outcomes))
+    if counts["failed"]:
+        status = "partial" if counts["passed"] else "failed"
+    elif counts["blocked"] or counts["skipped"] or pending:
+        status = "partial" if counts["passed"] else "blocked"
+    else:
+        status = "passed"
+    return latest.model_copy(update={
+        "tests": list(outcomes.values()),
+        "status": status,
+        "selected_count": len(current_case_ids),
+        "executed_count": counts["passed"] + counts["failed"],
+        "passed_count": counts["passed"],
+        "failed_count": counts["failed"],
+        "deferred_count": counts["blocked"],
+        "skipped_count": counts["skipped"],
+        "remaining_count": pending,
+    })

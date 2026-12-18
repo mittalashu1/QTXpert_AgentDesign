@@ -9,11 +9,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps.auth_deps import require_roles
 from app.config import Settings, get_settings
+from app.database.models.autopilot_suite_iteration import AutopilotSuiteIteration
 from app.database.models.llm_usage import LLMUsageEvent
 from app.database.models.user import User, UserRole
 from app.database.session import get_db_session
 from app.llm.metering import load_cost_rates
 from app.schemas.usage import (
+    AutopilotExecutionUsage,
     AICostBreakdown,
     AICostSummary,
     AzureActualCost,
@@ -324,6 +326,35 @@ def _build_cost_surfaces(
     return surfaces
 
 
+async def _autopilot_execution_usage(db: AsyncSession, since: datetime) -> list[AutopilotExecutionUsage]:
+    iteration = AutopilotSuiteIteration
+    provider = func.coalesce(iteration.summary["provider"].as_string(), "unknown")
+    seconds = iteration.summary["duration_seconds"].as_float()
+    cases = iteration.summary["executed_count"].as_integer()
+    rows = (await db.execute(
+        select(
+            provider.label("provider"),
+            func.count().label("iterations"),
+            func.count(seconds).label("timed_iterations"),
+            func.sum(seconds).label("elapsed_seconds"),
+            func.coalesce(func.sum(cases), 0).label("executed_cases"),
+        )
+        .where(iteration.started_at >= since, iteration.status.in_(["completed", "failed"]))
+        .group_by(provider)
+        .order_by(provider)
+    )).all()
+    return [
+        AutopilotExecutionUsage(
+            provider=row.provider,
+            iterations=row.iterations,
+            timed_iterations=row.timed_iterations,
+            elapsed_minutes=round(row.elapsed_seconds / 60, 1) if row.elapsed_seconds is not None else None,
+            executed_cases=row.executed_cases,
+        )
+        for row in rows
+    ]
+
+
 @router.get("/ai-costs", response_model=AICostSummary)
 async def get_ai_costs(
     db: Annotated[AsyncSession, Depends(get_db_session)],
@@ -374,6 +405,7 @@ async def get_ai_costs(
         )
     ).all()
 
+    execution_usage = await _autopilot_execution_usage(db, since)
     rates = load_cost_rates(settings)
     priced_rows: list[tuple[object, float, int]] = []
     for row in model_rows:
@@ -393,6 +425,7 @@ async def get_ai_costs(
     return AICostSummary(
         period_days=days,
         since=since,
+        autopilot_execution=execution_usage,
         request_count=int(totals.request_count or 0),
         input_tokens=int(totals.input_tokens or 0),
         output_tokens=int(totals.output_tokens or 0),

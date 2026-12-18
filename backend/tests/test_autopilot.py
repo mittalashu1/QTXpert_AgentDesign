@@ -2579,7 +2579,7 @@ def test_large_apk_uses_safe_zip_inventory_without_shadowing_zipfile(tmp_path):
     assert not any("UnboundLocalError" in warning for warning in result["warnings"])
 
 
-def _fixture_binary_manifest() -> bytes:
+def _fixture_binary_manifest(*, disabled_launcher_alias: bool = False) -> bytes:
     """Build a small binary-XML manifest for bounded large-APK coverage."""
     values = [
         "android",
@@ -2612,6 +2612,11 @@ def _fixture_binary_manifest() -> bytes:
         "android.permission.INTERNET",
         "1.2.3",
         "true",
+        "false",
+        "enabled",
+        "activity-alias",
+        "targetActivity",
+        ".AlternateIcon",
     ]
     index = {value: number for number, value in enumerate(values)}
 
@@ -2700,6 +2705,23 @@ def _fixture_binary_manifest() -> bytes:
         start_element("uses-permission", [("name", "android.permission.INTERNET", None)]),
         end_element("uses-permission"),
         start_element("application", [("label", "Investnation", None), ("debuggable", "true", None)]),
+    ]
+    if disabled_launcher_alias:
+        chunks += [
+            start_element("activity-alias", [
+                ("name", ".AlternateIcon", None),
+                ("targetActivity", "com.example.investnation.MainActivity", None),
+                ("enabled", "false", None),
+            ]),
+            start_element("intent-filter", []),
+            start_element("action", [("name", "android.intent.action.MAIN", None)]),
+            end_element("action"),
+            start_element("category", [("name", "android.intent.category.LAUNCHER", None)]),
+            end_element("category"),
+            end_element("intent-filter"),
+            end_element("activity-alias"),
+        ]
+    chunks += [
         start_element(
             "activity",
             [
@@ -2747,6 +2769,17 @@ def test_large_apk_recovers_binary_manifest_identity_for_runtime_launch(tmp_path
             "has_intent_filter": True,
         }
     ]
+
+
+def test_binary_manifest_ignores_a_disabled_launcher_alias(tmp_path):
+    apk_path = tmp_path / "alternate-icon.apk"
+    with zipfile.ZipFile(apk_path, "w") as archive:
+        archive.writestr("AndroidManifest.xml", _fixture_binary_manifest(disabled_launcher_alias=True))
+
+    metadata = AutopilotPrototypeService._bounded_apk_manifest_metadata(apk_path)
+
+    assert "com.example.investnation.AlternateIcon" in metadata["activities"]
+    assert metadata["main_activity"] == "com.example.investnation.MainActivity"
 
 
 @pytest.mark.asyncio

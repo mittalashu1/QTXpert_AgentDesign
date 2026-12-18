@@ -69,12 +69,13 @@ _BLOCKED_TERMS = {
     "send otp", "notify customer", "submit", "confirm", "book now", "reserve now",
 }
 _SAFE_NAVIGATION_TERMS = {
-    "menu", "more", "settings", "help", "about", "search", "skip", "back", "home",
+    "menu", "more", "more options", "settings", "help", "about", "search", "skip", "back", "home",
     "dismiss", "scrim",
     "login", "log in", "sign in", "register", "sign up", "forgot password",
     "continue", "next", "unlock", "authenticate",
     "forgot username", "privacy", "terms", "language", "profile",
     "explore", "explore as a guest", "learn more", "view details", "dashboard",
+    "new note", "add note", "new checklist", "add checklist", "text note", "checklist",
     # Read-only module/section labels commonly used by banking, retail and
     # SaaS applications.  Risk is still checked for destructive action words
     # before a control is traversed; these labels only make navigation pages
@@ -886,9 +887,10 @@ class AutopilotDiscoveryService:
     @classmethod
     def _looks_like_loading_screen(cls, screen: DiscoveredScreen) -> bool:
         """Identify splash/blank or sparse initial surfaces without a safe entry point."""
+        # Appium may report the launcher alias as the activity even after the
+        # app renders its home controls. Classify the observed UI.
         marker_text = " ".join(
             [
-                screen.activity_name or "",
                 screen.title or "",
                 *(control.semantic_label for control in screen.controls),
                 *(control.class_name for control in screen.controls),

@@ -58,9 +58,18 @@ class CostCatalogInfo(BaseModel):
     error: str | None = None
 
 
+class AutopilotExecutionUsage(BaseModel):
+    provider: str
+    iterations: int
+    timed_iterations: int
+    elapsed_minutes: float | None = None
+    executed_cases: int
+
+
 class AICostSummary(BaseModel):
     period_days: int = Field(ge=1)
     since: datetime
+    autopilot_execution: list[AutopilotExecutionUsage] = Field(default_factory=list)
     request_count: int
     input_tokens: int
     output_tokens: int

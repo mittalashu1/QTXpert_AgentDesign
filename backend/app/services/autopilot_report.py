@@ -434,9 +434,9 @@ def _coverage_is_conclusive(
     if any(test.status != "passed" for test in suite.tests):
         return False
 
-    required_buckets = {test.bucket for test in analysis.tests}
-    passed_buckets = {test.bucket for test in suite.tests if test.status == "passed"}
-    return bool(required_buckets) and required_buckets.issubset(passed_buckets)
+    planned = {test.id for test in analysis.tests}
+    checked = {test.test_id for test in suite.tests if test.status == "passed"}
+    return bool(planned) and planned.issubset(checked)
 
 
 def build_test_audit_report(
