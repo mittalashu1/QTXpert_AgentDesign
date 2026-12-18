@@ -10,6 +10,7 @@ import argparse
 import base64
 import ctypes
 from ctypes import wintypes
+import errno
 import hashlib
 import hmac
 import json
@@ -24,6 +25,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterable
+from contextlib import contextmanager
 from functools import partial
 from typing import Any
 from urllib.parse import urlparse, urljoin
@@ -613,6 +615,36 @@ def _execute_claimed_job(client: httpx.Client, credentials: dict[str, str], job:
         heartbeat.join(timeout=2)
 
 
+@contextmanager
+def _android_stack_slot(appium_url: str):
+    """Keep project runners from using the same local Appium server at once."""
+    if os.name != "nt":
+        yield True
+        return
+
+    import msvcrt
+
+    endpoint = urlparse(appium_url)
+    host = "loopback" if endpoint.hostname in {"localhost", "127.0.0.1", "::1"} else endpoint.hostname
+    port = endpoint.port or (443 if endpoint.scheme == "https" else 80)
+    key = hashlib.sha256(f"{host}:{port}".encode()).hexdigest()[:16]
+    path = Path(tempfile.gettempdir()) / f"qtxpert-appium-{key}.lock"
+    with path.open("a+b") as lock:
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            if exc.errno != errno.EACCES:
+                raise
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 def run_agent(*, once: bool = False, poll_seconds: int = 5, autopilot_apk: Path | None = None) -> int:
     import httpx
 
@@ -629,58 +661,60 @@ def run_agent(*, once: bool = False, poll_seconds: int = 5, autopilot_apk: Path 
     worker_id = str(uuid4())
     headers = {**_headers(credentials), "X-QTXpert-Worker": worker_id}
     refresh_devices_at = time.monotonic() + 15
+    next_heartbeat_at = 0.0
     stop = threading.Event()
     with _http_client() as client:
         try:
-            client.post(heartbeat_url, headers=_headers(credentials)).raise_for_status()
-            LOG.info("Runner online; device(s): %s", ", ".join(stack["devices"]))
             while not stop.is_set():
                 try:
-                    if time.monotonic() >= refresh_devices_at:
+                    now = time.monotonic()
+                    if now >= refresh_devices_at:
                         stack = inspect_local_stack(appium_url)
-                        refresh_devices_at = time.monotonic() + 15
-                    discovery = client.post(f"{autopilot_url}/claim", headers=headers, json={
-                        "worker_id": worker_id, "devices": stack["devices"] if stack["ready"] else [],
-                    })
-                    if discovery.status_code == 200:
-                        if __package__:
-                            from .autopilot_android import run_session
-                        else:
-                            from autopilot_android import run_session
+                        refresh_devices_at = now + 15
+                    # A separate heartbeat keeps an idle project visible while
+                    # another pairing has an active session on the same phone.
+                    if now >= next_heartbeat_at:
+                        client.post(heartbeat_url, headers=_headers(credentials)).raise_for_status()
+                        if not next_heartbeat_at:
+                            LOG.info("Runner online; device(s): %s", ", ".join(stack["devices"]))
+                        next_heartbeat_at = now + LEASE_HEARTBEAT_SECONDS
+                    with _android_stack_slot(appium_url) as available:
+                        if available:
+                            discovery = client.post(f"{autopilot_url}/claim", headers=headers, json={
+                                "worker_id": worker_id, "devices": stack["devices"] if stack["ready"] else [],
+                            })
+                            if discovery.status_code == 200:
+                                if __package__:
+                                    from .autopilot_android import run_session
+                                else:
+                                    from autopilot_android import run_session
 
-                        try:
-                            run_session(
-                                client, autopilot_url, headers, discovery.json(), appium_url,
-                                lambda: inspect_local_stack(appium_url)["devices"], prepare_apk,
-                                adb=_adb_executable(),
-                            )
-                        finally:
-                            # A lost session also loses its command journal.
-                            # A new claimant must never re-enter that lease.
-                            worker_id = str(uuid4())
-                            headers["X-QTXpert-Worker"] = worker_id
-                        if once:
-                            return 0
-                        refresh_devices_at = 0
-                        continue
-                    if discovery.status_code != 404:
-                        discovery.raise_for_status()
-                    if not stack["ready"]:
-                        stop.wait(poll_seconds)
-                        continue
-                    response = client.post(claim_url, headers=_headers(credentials))
-                    if response.status_code == 204:
-                        if once:
-                            LOG.info("No queued Android runs for this project")
-                            return 0
-                        stop.wait(poll_seconds)
-                        continue
-                    response.raise_for_status()
-                    job = response.json()
-                    LOG.info("Claimed run %s with %s cases", job.get("run_id"), len(job.get("cases", [])))
-                    _execute_claimed_job(client, credentials, job)
+                                try:
+                                    run_session(
+                                        client, autopilot_url, headers, discovery.json(), appium_url,
+                                        lambda: inspect_local_stack(appium_url)["devices"], prepare_apk,
+                                        adb=_adb_executable(),
+                                    )
+                                finally:
+                                    # A new claimant must never re-enter a lease without its command journal.
+                                    worker_id = str(uuid4())
+                                    headers["X-QTXpert-Worker"] = worker_id
+                                if once:
+                                    return 0
+                                refresh_devices_at = 0
+                                continue
+                            if discovery.status_code != 404:
+                                discovery.raise_for_status()
+                            if stack["ready"]:
+                                response = client.post(claim_url, headers=_headers(credentials))
+                                response.raise_for_status()
+                                if response.status_code != 204:
+                                    job = response.json()
+                                    LOG.info("Claimed run %s with %s cases", job.get("run_id"), len(job.get("cases", [])))
+                                    _execute_claimed_job(client, credentials, job)
                     if once:
                         return 0
+                    stop.wait(poll_seconds)
                 except httpx.HTTPError as exc:
                     LOG.warning("QTXpert connection unavailable (%s); retrying", type(exc).__name__)
                     if once:

@@ -25,6 +25,18 @@ from app.services.autopilot_instructions import (
 from app.services.autopilot_progress import apply_business_answer
 
 
+def test_optional_sign_in_lines_do_not_block_a_run_or_override_reuse():
+    instructions, inputs, reuse, modules = _starting_instructions(
+        "Modules: All\nExecution scope: Full functional regression\nUser ID:\nPassword: ",
+        [],
+        True,
+    )
+    assert instructions == "Modules: All\nExecution scope: Full functional regression"
+    assert inputs == []
+    assert reuse is True
+    assert modules == []
+
+
 def test_prompt_binds_inputs_before_context_is_used():
     brief = parse_run_instructions(
         "Only test the Cards module. Exercise viewing and freezing.\n"

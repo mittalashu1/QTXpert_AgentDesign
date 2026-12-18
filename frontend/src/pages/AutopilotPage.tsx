@@ -5,7 +5,7 @@ import {
   Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Card, CardContent, Checkbox, Chip, CircularProgress, Dialog, DialogActions,
   DialogContent, DialogTitle, Divider, FormControl, FormControlLabel, Grid, InputLabel,
   IconButton, MenuItem, Paper, Radio, RadioGroup, Select, Stack, Switch, Table, TableBody, TableCell, TableContainer,
-  TableHead, TableRow, Tab, Tabs, TextField, Tooltip, Typography,
+  TableHead, TableRow, TextField, Tooltip, Typography,
 } from "@mui/material";
 import AutoAwesomeIcon from "@mui/icons-material/AutoAwesome";
 import CloudUploadOutlinedIcon from "@mui/icons-material/CloudUploadOutlined";
@@ -451,7 +451,7 @@ function profileIdFromContext(value: string, profiles: ProfileOption[]) {
 }
 
 const DEFAULT_AUTOPILOT_CONTEXT = contextForProfile(DEFAULT_PROFILE_OPTIONS[0]);
-const DEFAULT_RUN_INSTRUCTIONS = [
+const LEGACY_RUN_INSTRUCTIONS = [
   "Modules: All",
   "Execution scope: Full functional regression",
   "Cover positive, negative and boundary cases within the selected modules. Follow both choices on prompts.",
@@ -459,6 +459,22 @@ const DEFAULT_RUN_INSTRUCTIONS = [
   "Applications and transactions: Complete available UAT journeys end to end and verify their outcomes.",
   "Use supplied or saved Test Data first. Generate other test values when appropriate. Record blockers and continue the remaining journeys.",
 ].join("\n");
+const SIGN_IN_LINES = "User ID:\nPassword:";
+const DEFAULT_RUN_INSTRUCTIONS = [
+  "Modules: All",
+  "Execution scope: Full functional regression",
+  SIGN_IN_LINES,
+  "Transactions: Complete UAT journeys and verify their outcomes.",
+  "Test sign-in, both choices on prompts, and positive, negative and boundary cases.",
+  "Generate missing test values where possible. Record blockers and continue.",
+].join("\n");
+
+function instructionsForEditor(saved?: string | null) {
+  if (saved == null || saved === LEGACY_RUN_INSTRUCTIONS) return DEFAULT_RUN_INSTRUCTIONS;
+  // Saved briefs contain planning text only. Restore the editable blank fields.
+  const brief = saved ? `${SIGN_IN_LINES}\n${saved}` : SIGN_IN_LINES;
+  return brief.length <= 8000 ? brief : saved;
+}
 type RunCoverage = "quick" | "functional" | "regression";
 type RunScope = "complete" | "modules" | "repeat";
 
@@ -672,64 +688,30 @@ function reportTabKey(surface: ReportTab) {
   return surface.report_tab_key || `${surface.surface_key}:${surface.surface_version || surface.version_count || 1}:${surface.latest_job_id}`;
 }
 
-function ReportTabs({ reportTabs, profiles, activeReportTabKey, loading, disabled, onSelect }: {
+function SavedAnalyses({ reportTabs, profiles, activeReportTabKey, loading, onSelect }: {
   reportTabs: ReportTab[];
   profiles: ProfileOption[];
   activeReportTabKey: string;
   loading: boolean;
-  disabled: boolean;
   onSelect: (reportTab: ReportTab) => void;
 }) {
-  if (reportTabs.length === 0) return null;
-  const activeReportTab = reportTabs.find((reportTab) => reportTabKey(reportTab) === activeReportTabKey)
-    ?? reportTabs.find((reportTab) => reportTab.surface_key === activeReportTabKey)
-    ?? reportTabs[0];
-  const selectedReportTabKey = reportTabKey(activeReportTab);
-  const activeProfileName = profiles.find((profile) => profile.id === activeReportTab.profile_id)?.name || activeReportTab.profile_id;
-  return <Box sx={{ mb: 2 }}>
-    <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }} justifyContent="space-between">
-      <Box>
-        <Typography variant="subtitle2" fontWeight={800}>Report tabs</Typography>
-        <Typography variant="caption" color="text.secondary">Each tab is isolated by profile, application target and build or URL.</Typography>
-      </Box>
-      {loading && <CircularProgress size={16} aria-label="Loading report views" />}
-    </Stack>
-    <Tabs
-      value={selectedReportTabKey}
-      onChange={(_, value: string) => {
-        const selected = reportTabs.find((reportTab) => reportTabKey(reportTab) === value);
-        if (selected) onSelect(selected);
-      }}
-      variant="scrollable"
-      scrollButtons="auto"
-      allowScrollButtonsMobile
-      aria-label="Test and Audit Report tabs"
-      sx={{ mt: .75, minHeight: 48, "& .MuiTab-root": { minHeight: 48, alignItems: "flex-start", textAlign: "left", textTransform: "none", px: 1.5, py: 1 } }}
-    >
-      {reportTabs.map((reportTab) => {
-        const targetLabel = reportTargetLabel(reportTab.target_kind);
-        const identity = reportIdentityLabel(reportTab);
-        const profileName = profiles.find((profile) => profile.id === reportTab.profile_id)?.name || reportTab.profile_id;
-        return <Tab
-          key={reportTabKey(reportTab)}
-          value={reportTabKey(reportTab)}
-          disabled={disabled}
-          aria-label={`${profileName} · ${targetLabel} · ${identity}`}
-          title={`${profileName} · ${targetLabel} · ${identity}`}
-          label={<Stack spacing={.1} sx={{ minWidth: 0, maxWidth: { xs: 170, sm: 230 } }}>
-            <Typography variant="body2" fontWeight={700} noWrap>{profileName}</Typography>
-            <Typography variant="caption" color="text.secondary" noWrap>{targetLabel} · {identity}{(reportTab.surface_version ?? 0) > 1 ? ` · v${reportTab.surface_version}` : ""}</Typography>
-          </Stack>}
-        />;
-      })}
-    </Tabs>
-    <Stack direction={{ xs: "column", sm: "row" }} spacing={{ xs: .25, sm: 1 }} sx={{ mt: .75, minWidth: 0 }}>
-      <Typography variant="caption" color="text.secondary" sx={{ flexShrink: 0 }}>Active report</Typography>
-      <Typography variant="caption" color="text.secondary" noWrap sx={{ overflow: "hidden", textOverflow: "ellipsis" }} title={`${activeProfileName} · ${reportTargetLabel(activeReportTab.target_kind)} · ${reportIdentityLabel(activeReportTab)}`}>
-        {activeProfileName} · {reportTargetLabel(activeReportTab.target_kind)} · {reportIdentityLabel(activeReportTab)}{(activeReportTab.surface_version ?? 0) > 1 ? ` · v${activeReportTab.surface_version}` : ""}
-      </Typography>
-    </Stack>
-  </Box>;
+  if (loading && !reportTabs.length) return <CircularProgress size={18} aria-label="Loading saved analyses" />;
+  if (!reportTabs.length) return <Typography color="text.secondary">No analyses saved for this project.</Typography>;
+  return <Stack spacing={.75}>
+    {reportTabs.map((reportTab) => {
+      const key = reportTabKey(reportTab);
+      const active = key === activeReportTabKey;
+      const profile = profiles.find((item) => item.id === reportTab.profile_id)?.name || reportTab.profile_id;
+      return <Button key={key} variant="outlined" aria-current={active ? "true" : undefined}
+        onClick={() => onSelect(reportTab)} sx={{ alignItems: "flex-start", flexDirection: "column", py: 1, textAlign: "left" }}>
+        <Typography variant="body2" fontWeight={700} sx={{ overflowWrap: "anywhere" }}>{reportIdentityLabel(reportTab)}</Typography>
+        <Typography variant="caption" color="text.secondary">
+          {reportTargetLabel(reportTab.target_kind)} · {profile} · Analysis {reportTab.surface_version || reportTab.version_count || 1}
+          {active ? " · Open" : ""}
+        </Typography>
+      </Button>;
+    })}
+  </Stack>;
 }
 
 function RuntimeScreenPreview({ screen }: { screen: DiscoveredScreen }) {
@@ -1084,10 +1066,10 @@ type ResultSectionProps = {
 };
 
 function ResultSection({ id, title, description, icon, action, expanded, onExpandedChange, children }: ResultSectionProps) {
-  return <Accordion id={id} data-autopilot-section={id} className="autopilot-glass" variant="outlined" expanded={expanded} onChange={(_, nextExpanded) => onExpandedChange(nextExpanded)} sx={{ borderRadius: "16px !important", overflow: "hidden", "&::before": { display: "none" }, "&.Mui-expanded": { my: 0 }, scrollMarginTop: 16 }}>
-    <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />} aria-controls={`${id}-content`} id={`${id}-header`} sx={{ px: { xs: 1.25, md: 1.75 }, minHeight: 60, "&.Mui-expanded": { minHeight: 60 }, "& .MuiAccordionSummary-content, & .MuiAccordionSummary-content.Mui-expanded": { my: .8 } }}>
+  return <Accordion id={id} data-autopilot-section={id} variant="outlined" expanded={expanded} onChange={(_, nextExpanded) => onExpandedChange(nextExpanded)} sx={{ borderRadius: "12px !important", overflow: "hidden", "&::before": { display: "none" }, "&.Mui-expanded": { my: 0 }, scrollMarginTop: 16 }}>
+    <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />} aria-controls={`${id}-content`} id={`${id}-header`} sx={{ px: { xs: 1.25, md: 1.75 }, minHeight: 52, "&.Mui-expanded": { minHeight: 52 }, "& .MuiAccordionSummary-content, & .MuiAccordionSummary-content.Mui-expanded": { my: .6 } }}>
       <Stack direction="row" spacing={.9} alignItems="center" sx={{ minWidth: 0, flex: 1 }}>
-        <Box sx={{ width: 34, height: 34, flexShrink: 0, display: "grid", placeItems: "center", borderRadius: 1.5, bgcolor: "var(--design-primary-soft)", color: "primary.main" }}>{icon}</Box>
+        <Box sx={{ width: 30, height: 30, flexShrink: 0, display: "grid", placeItems: "center", color: "text.secondary" }}>{icon}</Box>
         <Box sx={{ minWidth: 0, flex: 1 }}><Typography variant="subtitle2" fontWeight={800} noWrap>{title}</Typography>{description && <Typography variant="caption" color="text.secondary" noWrap title={description} sx={{ display: "block" }}>{description}</Typography>}</Box>
         {action && <Box sx={{ flexShrink: 0, mr: .5 }}>{action}</Box>}
       </Stack>
@@ -1170,6 +1152,7 @@ export default function AutopilotPage() {
   });
   const [reportTabs, setReportTabs] = useState<ReportTab[]>([]);
   const [reportTabsLoading, setReportTabsLoading] = useState(false);
+  const [savedAnalysesOpen, setSavedAnalysesOpen] = useState(false);
   const [activeReportTabKey, setActiveReportTabKey] = useState("");
   const [duplicatePrompt, setDuplicatePrompt] = useState<{ message: string; existingJobId: string; createdAt: string } | null>(null);
   const [deleteReportOpen, setDeleteReportOpen] = useState(false);
@@ -1181,6 +1164,7 @@ export default function AutopilotPage() {
     queryKey: ["paired-runners", selectedProjectId],
     queryFn: () => localRunnersApi.list(selectedProjectId!).then((response) => response.data),
     enabled: Boolean(selectedProjectId),
+    refetchOnWindowFocus: true,
     refetchInterval: androidProvider === "local_runner" ? 15000 : false,
   });
   const [busy, setBusy] = useState(false);
@@ -1439,7 +1423,7 @@ export default function AutopilotPage() {
     if (instructionsJobId.current !== job.job_id) {
       instructionsJobId.current = job.job_id;
       // The job exposes only planning text; the submitted values stay in Test Data.
-      const instructions = job.saved_run_instructions ?? DEFAULT_RUN_INSTRUCTIONS;
+      const instructions = instructionsForEditor(job.saved_run_instructions);
       setRunInstructions(instructions);
       setCoverageReview(coverageFromInstructions(instructions));
     }
@@ -1956,14 +1940,14 @@ export default function AutopilotPage() {
   };
 
   const executionTargetIssue = (target: ExecutionTarget | null) => {
-    if (!target) return "Choose Local Runner or BrowserStack to start.";
+    if (!target) return "Choose an execution provider in setup.";
     if (target.provider === "local_runner") {
       if (localRunners.isPending) return "Checking paired Android devices…";
       if (localRunners.isError) return "Could not load paired devices. Refresh the device list.";
-      if (!pairedRunners.length) return "No local runner is paired to this project.";
-      if (!onlineRunners.length) return "The local runner for this project is offline.";
+      if (!pairedRunners.length) return "Pair the computer connected to your Android phone with this project.";
+      if (!onlineRunners.length) return "Local Runner is offline. Start it on the paired computer, then refresh devices.";
       if (!onlineAndroidRunners.length) return "Update the online runner to a version with Android Autopilot support.";
-      if (!pairedDevices.length) return "Connect an Android device to the online runner.";
+      if (!pairedDevices.length) return "Connect and unlock the Android phone. If prompted, allow USB debugging.";
       if (!target.local_runner_id) return pairedDeviceValue
         ? "The selected Android device is unavailable. Choose an online device."
         : "Choose a paired Android device.";
@@ -2219,7 +2203,7 @@ export default function AutopilotPage() {
     try {
       const { data: job } = await apiClient.get<AnalysisJob>(`/autopilot/jobs/${jobId}`);
       if (instructionsJobId.current === jobId && typeof job.saved_run_instructions === "string") {
-        setRunInstructions(job.saved_run_instructions);
+        setRunInstructions(instructionsForEditor(job.saved_run_instructions));
       }
     } catch { /* A queued run does not depend on refreshing the editor. */ }
   };
@@ -2653,6 +2637,9 @@ export default function AutopilotPage() {
   const startTargetIssue = executionTargetIssue(startExecutionTarget);
   const startAnalysisIssue = analysisTargetIssue(startExecutionTarget);
   const runtimeTargetIssue = executionTargetIssue(currentExecutionTarget);
+  const offlineRunnerLastSeen = !onlineRunners.length
+    ? pairedRunners.flatMap((runner) => runner.last_seen_at ? [runner.last_seen_at] : []).sort().at(-1)
+    : undefined;
   const suiteActive = Boolean(suiteProgress && suiteProgress.jobId === analysis?.job_id);
   const deviceWorkBusy = busy || resumeBusy || discoveryBusy || suiteBusy || suiteActive || smokeBusy;
   const executionUnavailable = deviceWorkBusy || Boolean(runtimeTargetIssue) || !artifactAvailable;
@@ -2787,9 +2774,6 @@ export default function AutopilotPage() {
   const observedCheckpoint = checkpointWaiting && !discovery?.skip_sign_in;
   const hasResults = Boolean(suite || execution || workflowPhase === "failed" || workflowPhase === "partial");
   const planReady = Boolean(analysis && (discoveryVerifiedForExecution(discovery) || discoverySupportsPromptReplay(discovery, analysis.tests)));
-  const stageLabel = deviceWorkBusy
-    ? (suiteBusy || suiteProgress?.activity === "execution" ? "Run" : "Discovery")
-    : hasResults ? "Results" : planReady && !observedCheckpoint ? "Review" : analysis ? "Discovery" : "Setup";
   const showTransactions = activeTargetKind !== "web" && Boolean(executionProviders.data?.full_uat_sandbox_verified);
   const activeSafeSmoke = runSafeSmokeOnly && runScope !== "repeat";
   const startReviewLabel = activeSafeSmoke ? "Run smoke check"
@@ -2819,42 +2803,42 @@ export default function AutopilotPage() {
     scrollToSection("autopilot-scope");
   };
 
+  const pairRunner = startExecutionTarget?.provider === "local_runner"
+    && localRunners.isSuccess && pairedRunners.length === 0 && selectedProjectId
+    ? <LocalRunnerPairing key={selectedProjectId} projectId={selectedProjectId} projectName={selectedProject?.name} />
+    : null;
+  const continueDiscoveryButton = discovery?.exploration_cursor && canContinueDiscovery && (
+    <Button disabled={executionUnavailable || planAwaitingApproval}
+      onClick={() => void runDiscovery(discovery.job_id, discovery.exploration_cursor || undefined)}>
+      Continue discovery
+    </Button>
+  );
+
   return <Stack spacing={1.2} className="qtxpert-autopilot" sx={{
-    position: "relative",
-    isolation: "isolate",
     pb: 2.5,
-    "&::before": {
-      content: "\"\"", position: "absolute", zIndex: -1, top: -28, left: -28, right: -28,
-      height: 480, pointerEvents: "none", background: "var(--design-atmosphere)",
-    },
-    "& .autopilot-glass": {
-      borderColor: "var(--design-border)",
-      background: "var(--design-surface-translucent)",
-      backdropFilter: "none",
-      WebkitBackdropFilter: "none",
-      boxShadow: "var(--design-card-shadow)",
-    },
     "& .autopilot-compact .MuiCardContent-root": { p: { xs: 1.2, md: 1.5 }, "&:last-child": { pb: { xs: 1.2, md: 1.5 } } },
     "@media (prefers-reduced-motion: reduce)": { "& *": { scrollBehavior: "auto !important", transition: "none !important" } },
   }}>
     <Stack component="header" direction={{ xs: "column", sm: "row" }} spacing={1.2}
       justifyContent="space-between" alignItems={{ sm: "center" }} sx={{ py: 1 }}>
-      <Typography id="autopilot-page-title" component="h1" variant="h4" fontWeight={800}>Autopilot</Typography>
-      <Stack component="nav" aria-label="Run stages" direction="row" spacing={1.2} useFlexGap flexWrap="wrap">
-        {["Setup", "Discovery", "Review", "Run", "Results"].map((step) => <Typography
-          key={step} variant="body2" aria-current={step === stageLabel ? "step" : undefined}
-          sx={{ color: step === stageLabel ? "primary.main" : "text.secondary", fontWeight: step === stageLabel ? 800 : 500 }}>
-          {step}
-        </Typography>)}
-      </Stack>
+      <Box>
+        <Typography id="autopilot-page-title" component="h1" variant="h4" fontWeight={800}>Autopilot</Typography>
+        {!analysis && !busy && <Typography variant="body2" color="text.secondary" sx={{ mt: .35 }}>
+          Choose an app or website to test.
+        </Typography>}
+      </Box>
+      <Button variant="outlined" startIcon={<FolderOutlinedIcon />} disabled={deviceWorkBusy}
+        onClick={() => setSavedAnalysesOpen(true)}>Saved analyses</Button>
     </Stack>
 
-    <Accordion id="autopilot-scope" className="autopilot-glass" variant="outlined" expanded={scopeExpanded} onChange={(_, expanded) => setScopeExpanded(expanded)} sx={{ borderRadius: "16px !important", overflow: "hidden", "&::before": { display: "none" }, scrollMarginTop: 16 }}>
+    <Accordion id="autopilot-scope" variant="outlined" expanded={scopeExpanded} onChange={(_, expanded) => setScopeExpanded(expanded)} sx={{ borderRadius: "12px !important", overflow: "hidden", "&::before": { display: "none" }, "&.Mui-expanded": { my: 0 }, scrollMarginTop: 16 }}>
       <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />} aria-controls="autopilot-scope-content" id="autopilot-scope-header" sx={{ px: { xs: 1.25, md: 1.75 }, minHeight: 58, "& .MuiAccordionSummary-content": { my: .8 } }}>
         <Stack direction="row" spacing={1} alignItems="center" sx={{ minWidth: 0, flex: 1 }}>
-          <Box sx={{ width: 36, height: 36, display: "grid", placeItems: "center", borderRadius: 1.5, bgcolor: "var(--design-primary-soft)", color: "primary.main" }}><FolderOutlinedIcon fontSize="small" /></Box>
-          <Box sx={{ minWidth: 0, flex: 1 }}><Typography variant="subtitle2" fontWeight={800}>Target &amp; scope</Typography><Typography variant="caption" color="text.secondary" noWrap>{selectedProfile.name} · {activeTargetKind === "ios" ? "iOS" : activeTargetKind === "web" ? "Web" : "Android"} · {targetName}</Typography></Box>
-          </Stack>
+          <Box sx={{ minWidth: 0, flex: 1 }}>
+            <Typography variant="subtitle2" fontWeight={800}>Run setup</Typography>
+            {!scopeExpanded && <Typography variant="caption" color="text.secondary" noWrap display="block">{targetName}</Typography>}
+          </Box>
+        </Stack>
       </AccordionSummary>
       <AccordionDetails id="autopilot-scope-content" sx={{ px: { xs: 1.25, md: 1.75 }, pt: 0, pb: 1.5 }}>
       <Grid container spacing={1.25} sx={{ mb: 1.5 }}>
@@ -2887,7 +2871,7 @@ export default function AutopilotPage() {
           }
           if (instructionsJobId.current) resetRunInstructions();
           resetResult();
-        }} helperText="Use a reachable non-production URL; credentials stay in approved setup references." /></Grid>}
+        }} /></Grid>}
         {targetKind === "android" && <Grid item xs={12} md={8}>
           <TextField select fullWidth size="small" id="autopilot-execution-provider" label="Execution provider"
             value={androidProvider} disabled={deviceWorkBusy} SelectProps={{ displayEmpty: true }} InputLabelProps={{ shrink: true }}
@@ -2903,16 +2887,24 @@ export default function AutopilotPage() {
         {targetKind === "ios" && <Grid item xs={12} md={8}>
           <TextField fullWidth size="small" label="Execution provider" value="BrowserStack" InputProps={{ readOnly: true }} />
         </Grid>}
-        {startExecutionTarget?.provider === "local_runner" && <Grid item xs={12} md={8}>
-          <Stack direction={{ xs: "column", sm: "row" }} spacing={1}>
-            <TextField select fullWidth size="small" id="autopilot-local-device" label="Android device"
-              value={selectedPairedDevice?.value ?? pairedDeviceValue} disabled={deviceWorkBusy}
-              onChange={(event) => { setPairedDeviceValue(event.target.value); setError(""); }}>
-              <MenuItem value="" disabled>Choose a paired device</MenuItem>
-              {pairedDeviceValue && !selectedPairedDevice && <MenuItem value={pairedDeviceValue} disabled>{pairedDeviceValue.split("/").pop()} (offline)</MenuItem>}
-              {pairedDevices.map((device) => <MenuItem key={device.value} value={device.value}>{device.label}</MenuItem>)}
-            </TextField>
-            <Button size="small" sx={{ whiteSpace: "nowrap" }} disabled={deviceWorkBusy} onClick={() => void localRunners.refetch()}>Refresh devices</Button>
+        {startExecutionTarget?.provider === "local_runner" && <Grid item xs={12}>
+          <Stack spacing={.65}>
+            <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }}>
+              <TextField select fullWidth size="small" id="autopilot-local-device" label="Android device"
+                value={selectedPairedDevice?.value ?? ""} disabled={deviceWorkBusy || !pairedDevices.length}
+                onChange={(event) => { setPairedDeviceValue(event.target.value); setError(""); }}
+                sx={{ maxWidth: { sm: 450 } }} SelectProps={{ displayEmpty: true }} InputLabelProps={{ shrink: true }}>
+                <MenuItem value="" disabled>{pairedDevices.length ? "Choose a device" : "No device available"}</MenuItem>
+                {pairedDevices.map((device) => <MenuItem key={device.value} value={device.value}>{device.label}</MenuItem>)}
+              </TextField>
+              <Button size="small" disabled={deviceWorkBusy || localRunners.isFetching}
+                onClick={() => void localRunners.refetch()}>Refresh devices</Button>
+              {pairRunner}
+            </Stack>
+            <Typography variant="body2" color="text.secondary" role="status">
+              {startTargetIssue || "Android device ready for discovery."}
+              {startTargetIssue && offlineRunnerLastSeen && ` Last seen ${new Date(offlineRunnerLastSeen).toLocaleString()}.`}
+            </Typography>
           </Stack>
         </Grid>}
         {targetKind !== "web" && startExecutionTarget?.provider === "browserstack" && <Grid item xs={12} md={8}>
@@ -2930,8 +2922,8 @@ export default function AutopilotPage() {
         </Grid>}
       </Grid>
       <Grid container spacing={2}>
-        <Grid item xs={12} md={5}><Stack spacing={1.25}>
-          {targetKind !== "web" && <RepositoryAssetPicker
+        {targetKind !== "web" && <Grid item xs={12} md={5}><Stack spacing={1.25}>
+          <RepositoryAssetPicker
             projectId={selectedProjectId}
             value={selectedUploadId}
             assets={storedApks}
@@ -2941,6 +2933,8 @@ export default function AutopilotPage() {
             cacheKey="autopilot-mobile-assets"
             label="App build"
             emptyLabel="Upload a new build"
+            helperText=""
+            showSelectedDetails={false}
             onChange={(value, selected) => {
                setSelectedUploadId(value);
                if (selected) {
@@ -2953,65 +2947,46 @@ export default function AutopilotPage() {
               if (!analysis) resetResult(); else setError("");
             }}
             disabled={busy || contextBusy}
-            onOpenRepository={() => navigate("/test-data/documents")}
-          />}
-          {targetKind !== "web" && !selectedStoredApk && <Button component="label" variant="outlined"
+          />
+          {!selectedStoredApk && <Button component="label" variant="outlined"
             startIcon={<CloudUploadOutlinedIcon />} disabled={busy}>
             {file ? file.name : "Upload app build"}
             <input hidden type="file" accept=".apk,.ipa,application/vnd.android.package-archive,application/octet-stream" onChange={onFile} />
           </Button>}
-        </Stack></Grid>
-        <Grid item xs={12} md={7}>
-          <TextField fullWidth multiline minRows={6} maxRows={12} inputProps={{ maxLength: 8000, spellCheck: false }}
+        </Stack></Grid>}
+        <Grid item xs={12} md={targetKind === "web" ? 12 : 7}>
+          <TextField fullWidth multiline minRows={5} maxRows={10} inputProps={{ maxLength: 8000, spellCheck: false }}
             label="Run instructions" autoComplete="off" disabled={deviceWorkBusy}
-            placeholder="Edit the brief to describe what Autopilot should test."
+            placeholder={DEFAULT_RUN_INSTRUCTIONS}
             value={runInstructions} onChange={(event) => setRunInstructions(event.target.value)}
-            helperText="Edit the scope or add User ID, Password, and Test data entries on separate lines." />
-          {!!analysis?.scope_modules?.length && <Typography variant="body2" sx={{ mt: .75 }}>
-            Last run scope · {analysis.scope_modules.join(", ")} only
-          </Typography>}
-          {setup?.job_id === analysis?.job_id && !!setup?.saved_inputs?.some((item) => item.job_id === setup.job_id && item.has_value) &&
-            <Button size="small" onClick={() => navigate("/test-data/uploads")}>Open Test Data</Button>}
-          <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }} sx={{ mt: 1 }}>
-            <Button size="small" variant="outlined" onClick={resetToDefaultBrief} disabled={busy || contextBusy}>Reset to default brief</Button>
-            <Button size="small" variant="outlined" onClick={() => void generateContext(context.trim() ? "improve" : "generate")} disabled={contextBusy} startIcon={contextBusy ? <CircularProgress size={14} /> : <AutoAwesomeIcon />}>{contextBusy ? "Writing context…" : context.trim() ? "Improve with AI" : "Generate with AI"}</Button>
-            <Chip size="small" label={`Context: ${contextSource}`} color={contextSource === "ai" ? "primary" : "default"} variant="outlined" />
-          </Stack>
-          {contextScope && <Card variant="outlined" sx={{ mt: 1.5, bgcolor: "action.hover" }}><CardContent sx={{ p: 1.25, "&:last-child": { pb: 1.25 } }}>
-            <Stack direction="row" spacing={.75} alignItems="center" justifyContent="space-between">
-              <Box><Typography variant="subtitle2" fontWeight={800}>Scope preview</Typography><Typography variant="caption" color="text.secondary">This is the short coverage plan created from your brief, documents and public signals.</Typography></Box>
-              <Tooltip title={contextScope.authentication_gate}><InfoOutlinedIcon fontSize="small" color="action" /></Tooltip>
-            </Stack>
-            <Typography variant="body2" sx={{ mt: .75 }}>{contextScope.summary}</Typography>
-            <Stack direction="row" spacing={.5} useFlexGap flexWrap="wrap" sx={{ mt: .75 }}>{[...contextScope.functional_scope, ...contextScope.non_functional_scope].slice(0, 8).map((item) => <Chip key={item} size="small" label={item} variant="outlined" />)}</Stack>
-            <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .75 }}>Requested: {contextScope.requested_test_types.join(" · ") || "Core journeys"} · Documents: {contextScope.document_sections.length} · Public signals: {contextScope.sources.filter((item) => item.kind === "internet").length}</Typography>
-          </CardContent></Card>}
-          <Stack sx={{ mt: 1 }} spacing={.25}>
-            <Box>
-              <FormControlLabel control={<Checkbox size="small" checked={reuseExistingTestData} disabled={deviceWorkBusy} onChange={(event) => setReuseExistingTestData(event.target.checked)} />} label="Use saved Test Data" />
-              <FormControlLabel control={<Checkbox size="small" checked={saveInitialInputsForReuse} disabled={deviceWorkBusy} onChange={(event) => setSaveInitialInputsForReuse(event.target.checked)} />} label="Save other inputs to Test Data" />
-            </Box>
-          </Stack>
-          {startTargetIssue && <Alert severity="info" sx={{ mt: 1 }} action={
-            startExecutionTarget?.provider === "local_runner"
-              ? localRunners.isSuccess && !pairedRunners.length && selectedProjectId
-                ? <LocalRunnerPairing key={selectedProjectId} projectId={selectedProjectId} projectName={selectedProject?.name} />
-                : <Button size="small" color="inherit" onClick={() => navigate("/execution")}>Test Execution</Button>
-              : startExecutionTarget?.provider === "browserstack" && executionProviders.isError
-                ? <Button size="small" color="inherit" onClick={() => void executionProviders.refetch()}>Retry</Button>
-                : undefined
-          }>
-            {startTargetIssue}
-            {startExecutionTarget?.provider === "local_runner" && " You can start analysis now and continue to device discovery when ready."}
-          </Alert>}
-          <Stack direction={{ xs: "column", sm: "row" }} spacing={2} alignItems={{ sm: "center" }} sx={{ mt: 2 }}>
-            <Button disabled={!targetIsSelected || deviceWorkBusy || !selectedProjectId || (!checkpointWaiting && Boolean(startAnalysisIssue))} onClick={checkpointWaiting ? () => openSetup() : () => void analyze()} variant="contained" size="large" startIcon={busy || resumeBusy ? <CircularProgress size={18} color="inherit" /> : <AutoAwesomeIcon />}>{analysisButtonLabel}</Button>
-            {analysis && <Button disabled={deviceWorkBusy || !selectedProjectId || Boolean(startAnalysisIssue)} onClick={startRerun} variant="outlined" size="large">Rerun this analysis</Button>}
+            helperText="Enter UAT sign-in details if needed. For other inputs, use Test data: Field = Value." />
+          <Stack direction="row" alignItems="center" flexWrap="wrap" sx={{ mt: .5 }}>
+            <FormControlLabel control={<Checkbox size="small" checked={reuseExistingTestData} disabled={deviceWorkBusy} onChange={(event) => setReuseExistingTestData(event.target.checked)} />} label="Use saved Test Data" />
+            <Button size="small" onClick={resetToDefaultBrief} disabled={deviceWorkBusy || contextBusy}>Reset brief</Button>
           </Stack>
         </Grid>
       </Grid>
+      {startAnalysisIssue && startExecutionTarget?.provider === "browserstack" && <Alert severity="info" sx={{ mt: 1 }}
+        action={executionProviders.isError && <Button size="small" onClick={() => void executionProviders.refetch()}>Retry</Button>}>
+        {startAnalysisIssue}
+      </Alert>}
+      <Stack direction={{ xs: "column", sm: "row" }} spacing={1} useFlexGap flexWrap="wrap" sx={{ mt: 1.5 }}>
+        <Button disabled={!targetIsSelected || deviceWorkBusy || !selectedProjectId || (!checkpointWaiting && Boolean(startAnalysisIssue))}
+          onClick={checkpointWaiting ? () => openSetup() : () => void analyze()} variant="contained"
+          startIcon={busy || resumeBusy ? <CircularProgress size={16} color="inherit" /> : <AutoAwesomeIcon />}>{analysisButtonLabel}</Button>
+        {analysis && <Button disabled={deviceWorkBusy || !selectedProjectId || Boolean(startAnalysisIssue)}
+          onClick={startRerun}>Rerun this analysis</Button>}
+      </Stack>
       <Box component="details" sx={{ mt: 1.5 }}>
-        <Typography component="summary" variant="body2" sx={{ cursor: "pointer" }}>Additional setup</Typography>
+        <Typography component="summary" variant="body2" sx={{ cursor: "pointer" }}>Setup options</Typography>
+        <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center" sx={{ mt: .75 }}>
+          <FormControlLabel control={<Checkbox size="small" checked={saveInitialInputsForReuse} disabled={deviceWorkBusy}
+            onChange={(event) => setSaveInitialInputsForReuse(event.target.checked)} />} label="Save other inputs to Test Data" />
+          <Button size="small" onClick={() => navigate("/test-data/uploads")}>Open Test Data</Button>
+          <Button size="small" onClick={() => void generateContext(context.trim() ? "improve" : "generate")} disabled={deviceWorkBusy || contextBusy}
+            startIcon={contextBusy ? <CircularProgress size={14} /> : <AutoAwesomeIcon />}>{contextBusy ? "Writing context…" : context.trim() ? "Improve context with AI" : "Generate context with AI"}</Button>
+        </Stack>
+        {contextScope && <Typography variant="body2" color="text.secondary" sx={{ mt: .75 }}>{contextScope.summary}</Typography>}
         <TextField select fullWidth size="small" label="Domain profile" value={selectedProfile.id}
           onChange={(event) => selectProfile(event.target.value)} disabled={deviceWorkBusy} sx={{ my: 1.25 }}>
           {profiles.map((profile) => <MenuItem key={profile.id} value={profile.id}>{profile.name}</MenuItem>)}
@@ -3090,9 +3065,6 @@ export default function AutopilotPage() {
               {repeatSelection && <FormControlLabel value="repeat" control={<Radio size="small" />} label="Repeat last run" />}
             </RadioGroup>
           </FormControl>
-          {runScope === "complete" && !activeSafeSmoke && <Typography variant="body2" color="text.secondary">
-            Autopilot will continue discovering reachable screens before executing the selected coverage. Missing data and unreachable journeys appear in Results.
-          </Typography>}
           {runScope === "repeat" && repeatSelection && <Typography variant="body2" color="text.secondary">
             {previousRun ? `Iteration ${previousRun.iteration} · ` : ""}
             {previousRun?.selection ? repeatSelection.coverage_modules.join(", ") || "Same case selection"
@@ -3137,10 +3109,6 @@ export default function AutopilotPage() {
               onChange={(event) => setRunSafeSmokeOnly(event.target.checked)} />} label="Run safe smoke only" />
           </Stack></>}
           {discovery?.skip_sign_in && <Typography variant="body2" color="text.secondary">Sign-in-dependent cases may need another discovery pass.</Typography>}
-          {(runtimeTargetIssue || !artifactAvailable) && <Alert severity="info"
-            action={<Button size="small" color="inherit" onClick={() => scrollToSection("autopilot-scope")}>Open setup</Button>}>
-            {runtimeTargetIssue || "The saved app build is unavailable. Choose a build in setup."}
-          </Alert>}
           <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
             <Button variant="contained" startIcon={<PlayArrowRoundedIcon />}
               disabled={executionUnavailable || (runScope === "modules" && !reviewModules.length) || (runScope === "repeat" && !repeatSelection)}
@@ -3154,168 +3122,52 @@ export default function AutopilotPage() {
             {fixtureRequests.length > 0 && <Button onClick={() => setFixtureDialogOpen(true)}>Supply Test Data</Button>}
             {discovery?.skip_sign_in && checkpointWaiting && <Button onClick={() => openSetup()}>Add sign-in</Button>}
             {effectivePlan?.editable && <Button onClick={openPlanEditor}>Edit plan</Button>}
+            {continueDiscoveryButton}
           </Stack>
         </> : <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
           <Button variant="contained" disabled={executionUnavailable} startIcon={<TravelExploreOutlinedIcon />}
             onClick={() => planAwaitingApproval ? void approvePlanAndDiscover() : void runDiscovery()}>Run discovery</Button>
-          {runtimeTargetIssue && <Typography variant="body2" color="text.secondary">{runtimeTargetIssue}</Typography>}
+          {continueDiscoveryButton}
         </Stack>}
+        {(!artifactAvailable || runtimeTargetIssue && (!scopeExpanded || runtimeTargetIssue !== startTargetIssue)) && <Alert severity="info"
+          action={!scopeExpanded && <Button size="small" color="inherit" onClick={openScopeSetup}>Open setup</Button>}>
+          {!artifactAvailable ? "Choose an available app build in Run setup." : runtimeTargetIssue}
+        </Alert>}
       </Stack>
     </Paper>}
-
-    {reportTabs.length > 0 && !report && <Card variant="outlined" sx={{ borderRadius: 3 }}><CardContent>
-      <Typography variant="h6" fontWeight={800}>Test &amp; Audit Report</Typography>
-      <Typography variant="body2" color="text.secondary" sx={{ mt: .35, mb: 1.5 }}>Choose a report tab to reopen its isolated analysis and evidence.</Typography>
-      <ReportTabs reportTabs={reportTabs} profiles={profiles} activeReportTabKey={activeReportTabKey} loading={reportTabsLoading} disabled={busy} onSelect={(reportTab) => { void selectReportTab(reportTab); }} />
-    </CardContent></Card>}
 
     {error && <Alert severity="error">{error}</Alert>}
     {discoveryError && <Alert severity="error" onClose={() => setDiscoveryError("")}>{discoveryError}</Alert>}
     {contextNotice && <Alert severity="info">{contextNotice}</Alert>}
 
     {analysis && stats && <>
-            {report && <ResultSection
-        id="autopilot-report"
-        title={report.report_title}
-        description={`${report.role} · ${report.prepared_for} · ${report.last_run_at ? new Date(report.last_run_at).toLocaleString() : "Awaiting execution"}`}
+      {(hasResults || suiteActive) && <ResultSection id="autopilot-results" title="Results"
         icon={<FactCheckOutlinedIcon fontSize="small" />}
-        action={<Chip size="small" label={`RELEASE: ${report.recommendation.replaceAll("_", "-")}`} color={report.recommendation === "NO_GO" ? "error" : reportPending ? "info" : "warning"} sx={{ fontWeight: 800 }} />}
-        expanded={resultSections["autopilot-report"] || false}
-        onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-report": expanded }))}
-      >
-        <CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
-          <Stack direction="row" justifyContent="flex-end" sx={{ mb: .5 }}>
-            <Tooltip title="Delete this report"><IconButton size="small" color="error" aria-label="Delete this Test and Audit Report" onClick={() => setDeleteReportOpen(true)} disabled={busy || deleteReportBusy}><CloseRoundedIcon /></IconButton></Tooltip>
-          </Stack>
-          <ReportTabs reportTabs={reportTabs} profiles={profiles} activeReportTabKey={activeReportTabKey} loading={reportTabsLoading} disabled={busy} onSelect={(reportTab) => { void selectReportTab(reportTab); }} />
-          <Alert severity={report.recommendation === "NO_GO" ? "error" : reportPending ? "info" : "warning"} sx={{ mt: 2 }}><b>{report.recommendation.replaceAll("_", "-")}</b> — {report.rationale}</Alert>
-          {reportPending ? <ResultDisclosure id="autopilot-report-pending" title="Assessment status" meta="Pending"><Typography variant="body2" color="text.secondary">Run outcomes appear in the coverage summary after execution.</Typography></ResultDisclosure>
-            : <Button sx={{ mt: 1.5 }} onClick={() => scrollToSection("autopilot-test-coverage")}>View cases and outcomes</Button>}
-          {(report.evidence_assets || []).length > 0 && <Box component="details" id="autopilot-report-evidence" data-autopilot-section="autopilot-report-evidence" sx={{ mt: 1.5, p: 1.25, border: "1px solid", borderColor: "divider", borderRadius: 2, bgcolor: "action.hover", scrollMarginTop: 16, "& > summary::-webkit-details-marker": { display: "none" } }}>
-            <Stack component="summary" direction="row" spacing={.75} alignItems="center" sx={{ cursor: "pointer", listStyle: "none" }}><Typography variant="subtitle2" fontWeight={800} sx={{ flex: 1 }}>Evidence</Typography><Chip size="small" label={`${(report.evidence_assets || []).length} assets`} variant="outlined" /><ExpandMoreRoundedIcon fontSize="small" color="action" /></Stack>
-            <Stack id="autopilot-report-evidence-list" direction="row" spacing={.5} useFlexGap flexWrap="wrap" sx={{ mt: .9, scrollMarginTop: 16 }}>
-              {(report.evidence_assets || []).map((asset) => <Button key={asset.asset_id} size="small" variant="outlined" startIcon={<DownloadOutlinedIcon />} onClick={() => { void downloadSuiteEvidence(asset); }} title={asset.title || asset.filename}>{evidenceAssetLabel(asset.kind)}{asset.bucket ? ` · ${testBucketLabel[asset.bucket]}` : ""}</Button>)}
-            </Stack>
-          </Box>}
-          {report.scope && <Button size="small" sx={{ mt: 1 }} onClick={() => scrollToSection("autopilot-scope-summary")}>Review scope and sources</Button>}
-          {!reportPending && report.executive_findings.length > 0 && <ResultDisclosure id="autopilot-report-findings" title="Executive findings" meta={`${report.executive_findings.length} findings`}><Stack spacing={.5}>{report.executive_findings.map((finding) => <Typography key={finding} variant="body2">• {finding}</Typography>)}</Stack></ResultDisclosure>}
-          {report.reported_issues.length > 0 && <ResultDisclosure id="autopilot-report-reported-issues" title="Reported issues" meta="Unverified"><Alert severity="warning"><b>Context-reported status (unverified):</b><Stack spacing={.25} sx={{ mt: .5 }}>{report.reported_issues.map((issue) => <Typography key={issue} variant="body2">• {issue}</Typography>)}</Stack></Alert></ResultDisclosure>}
-          {!reportPending && <>
-            <ResultDisclosure id="autopilot-report-application" title="Application overview">
-              <Grid container spacing={1.5}>
-                <Grid item xs={6} md={3}><Typography variant="caption" color="text.secondary">Application</Typography><Typography fontWeight={700}>{report.application_overview.name}</Typography></Grid>
-                <Grid item xs={6} md={3}><Typography variant="caption" color="text.secondary">Publisher</Typography><Typography fontWeight={700}>{report.application_overview.publisher}</Typography></Grid>
-                <Grid item xs={6} md={3}><Typography variant="caption" color="text.secondary">Package / version</Typography><Typography variant="body2" sx={{ wordBreak: "break-all" }}>{report.application_overview.package_name} · {report.application_overview.version}</Typography></Grid>
-                <Grid item xs={6} md={3}><Typography variant="caption" color="text.secondary">Regulatory scope</Typography><Typography variant="body2">{report.application_overview.regulatory_bodies.join(", ")}</Typography></Grid>
-                <Grid item xs={12}><Typography variant="caption" color="text.secondary">Core capabilities</Typography><Typography variant="body2">{report.application_overview.core_features.join(" · ")}</Typography></Grid>
-              </Grid>
-            </ResultDisclosure>
-            {!!report.business_findings?.length && <ResultDisclosure id="autopilot-business-findings" title="Findings and business feedback"
-              meta={`${report.business_findings.filter((item) => !item.answer).length} need review`}>
-              <Stack spacing={1.25}>
-                {report.business_findings.map((finding) => (
-                  <Paper key={finding.id} variant="outlined" sx={{ p: 1.25 }}>
-                    <Typography fontWeight={700}>{finding.title}</Typography>
-                    <Typography variant="body2" color="text.secondary">{finding.detail}</Typography>
-                    {!!finding.evidence_asset_ids.length && (
-                      <Button size="small" onClick={() => void downloadSuiteEvidence({ asset_id: finding.evidence_asset_ids[0] })}>
-                        Download evidence
-                      </Button>
-                    )}
-                    {finding.answer ? (
-                      <Typography variant="body2" sx={{ mt: 1 }}>Expected behavior · {finding.answer.expected_behavior}</Typography>
-                    ) : <Typography variant="body2" sx={{ mt: 1 }}>{finding.question}</Typography>}
-                    {businessDraft?.jobId === analysis.job_id && businessDraft.findingId === finding.id ? (
-                      <Stack spacing={1} sx={{ mt: 1 }}>
-                        <TextField size="small" label="Expected behavior" multiline minRows={2} value={businessDraft.expected}
-                          inputProps={{ maxLength: 1500 }}
-                          onChange={(event) => setBusinessDraft({ ...businessDraft, expected: event.target.value })} />
-                        <TextField size="small" label="Exact text to verify (optional)" value={businessDraft.visibleText}
-                          inputProps={{ maxLength: 240 }}
-                          onChange={(event) => setBusinessDraft({ ...businessDraft, visibleText: event.target.value })} />
-                        <Stack direction="row" spacing={1}>
-                          <Button size="small" variant="contained" onClick={() => void saveBusinessAnswer()}
-                            disabled={businessBusy || !businessDraft.expected.trim()}>Save answer</Button>
-                          <Button size="small" onClick={() => setBusinessDraft(null)} disabled={businessBusy}>Cancel</Button>
-                        </Stack>
-                      </Stack>
-                    ) : (
-                      <Button size="small" onClick={() => setBusinessDraft({
-                        jobId: analysis.job_id, findingId: finding.id,
-                        expected: finding.answer?.expected_behavior || "", visibleText: finding.answer?.visible_text || "",
-                      })}>{finding.answer ? "Edit answer" : "Add expected behavior"}</Button>
-                    )}
-                  </Paper>
-                ))}
-              </Stack>
-            </ResultDisclosure>}
-            <ResultDisclosure id="autopilot-report-functional" title="Functional checks" meta={`${report.functional_testing.length} checks`}><ReportChecksTable checks={report.functional_testing} /></ResultDisclosure>
-            <ResultDisclosure id="autopilot-report-quality" title="Quality checks" meta={`${report.non_functional_testing.length} checks`}><ReportChecksTable checks={report.non_functional_testing} /></ResultDisclosure>
-            <ResultDisclosure id="autopilot-report-compliance" title="Audit and compliance" meta={`${report.compliance_verification.length} checks`}><ReportChecksTable checks={report.compliance_verification} /></ResultDisclosure>
-            <ResultDisclosure id="autopilot-report-risks" title="Risk matrix" meta={`${report.risk_matrix.length} risks`}><ReportRiskTable risks={report.risk_matrix} /></ResultDisclosure>
-            <ResultDisclosure id="autopilot-report-recommendations" title="Recommended next steps" meta={`${report.recommendations.length} items`}><Stack spacing={.5}>{report.recommendations.map((item) => <Typography key={item} variant="body2">• {item}</Typography>)}</Stack></ResultDisclosure>
-            <ResultDisclosure id="autopilot-report-basis" title="Evidence basis" meta={`${report.evidence.length} sources`}><Typography variant="body2" color="text.secondary">{report.evidence.join(" · ")}</Typography></ResultDisclosure>
-          </>}
-        </CardContent>
+        expanded={resultSections["autopilot-results"] ?? Boolean(suite)}
+        onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-results": expanded }))}>
+        {suite && report?.metrics && <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+          Latest outcomes across iterations · {report.metrics.passed_count} passed · {report.metrics.failed_count} failed · {report.metrics.blocked_count} blocked
+        </Typography>}
+        <SuiteExecutionResults key={analysis.job_id} jobId={analysis.job_id} suite={suite} progress={suiteProgress}
+          visible={resultSections["autopilot-results"] ?? Boolean(suite)} defects={suiteDefects}
+          onDownload={downloadSuiteEvidence}
+          onLogDefect={(test) => { setDefectError(""); setDefectTarget(test); }}
+          retryDisabled={executionUnavailable || activeSafeSmoke}
+          onRetry={(tests, retrySelection) => {
+            const currentIds = new Set(analysis.tests.map((test) => test.id));
+            const testIds = tests.filter((test) => currentIds.has(test.test_id)).map((test) => test.test_id);
+            if (testIds.length) void runSuite(analysis.job_id, { testIds, review: true, retrySelection });
+            else setContextNotice("These cases belong to an earlier build. Open that analysis to rerun them.");
+          }} />
       </ResultSection>}
 
-{analysis.warnings.length > 0 && <Alert severity="warning">{analysis.warnings.join(" ")}</Alert>}
-      <ResultSection
-        id="autopilot-app-intelligence"
-        title="Application details & guardrails"
-        description={`${analysis.app_name || "Application"} · ${analysis.inferred_domain} · ${analysis.version_name || "version not identified"}`}
-        icon={<AccountTreeOutlinedIcon fontSize="small" />}
-        action={<Chip size="small" label="Review details" variant="outlined" />}
-        expanded={resultSections["autopilot-app-intelligence"] || false}
-        onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-app-intelligence": expanded }))}
-      >
-        <Grid container spacing={2}>
-         <Grid item xs={12} lg={8}><Card variant="outlined" sx={{ height: "100%" }}><CardContent><Stack direction="row" spacing={1} alignItems="center"><AccountTreeOutlinedIcon color="primary" /><Typography variant="h6" fontWeight={800}>Application intelligence</Typography></Stack><Typography sx={{ mt: 1.5 }}>{analysis.app_summary}</Typography><Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" sx={{ mt: 1.5 }}><Chip size="small" label={contextBadge.label} color={contextBadge.color} variant="outlined" /><Chip size="small" label={aiBadge.label} color={aiBadge.color} variant="outlined" /></Stack>{analysis.analysis_basis && analysis.analysis_basis.length > 0 && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>Basis: {analysis.analysis_basis.join(" · ")}</Typography>}<Divider sx={{ my: 2 }} /><Grid container spacing={2}><Grid item xs={6} md={4}><Typography variant="caption" color="text.secondary">Application</Typography><Typography fontWeight={700}>{analysis.app_name || "Unknown"}</Typography></Grid><Grid item xs={6} md={4}><Typography variant="caption" color="text.secondary">Domain</Typography><Typography fontWeight={700}>{analysis.inferred_domain}</Typography></Grid><Grid item xs={6} md={4}><Typography variant="caption" color="text.secondary">Version</Typography><Typography fontWeight={700}>{analysis.version_name || "—"}</Typography></Grid><Grid item xs={12} md={6}><Typography variant="caption" color="text.secondary">Package</Typography><Typography sx={{ wordBreak: "break-all" }}>{analysis.package_name || "—"}</Typography></Grid><Grid item xs={12} md={6}><Typography variant="caption" color="text.secondary">Main activity</Typography><Typography sx={{ wordBreak: "break-all" }}>{analysis.main_activity || "—"}</Typography></Grid></Grid></CardContent></Card></Grid>
-        <Grid item xs={12} lg={4}><Card variant="outlined" sx={{ height: "100%" }}><CardContent><Stack direction="row" spacing={1} alignItems="center"><SecurityOutlinedIcon color="primary" /><Typography variant="h6" fontWeight={800}>Guardrails</Typography></Stack><Stack spacing={1} sx={{ mt: 1.5 }}><Chip label="Safe discovery: enabled" color="success" variant="outlined" /><Chip label="Transactions / destructive actions: blocked" color="warning" variant="outlined" /><Chip label={`Debuggable: ${analysis.debuggable === true ? "YES" : analysis.debuggable === false ? "No" : "Unknown"}`} variant="outlined" /></Stack></CardContent></Card></Grid>
-      </Grid>
-      </ResultSection>      {analysis.scope && (analysis.scope.summary || analysis.scope.sources.length > 0 || analysis.scope.scope_sections.length > 0) && <ResultSection id="autopilot-scope-summary" title="Scope & sources" description={analysis.scope.summary || "Review functional scope, quality checks, documents and context used."} icon={<FactCheckOutlinedIcon fontSize="small" />} action={<Chip size="small" label={`${analysis.scope.sources.length} sources · ${analysis.scope.document_sections.length} document sections`} variant="outlined" />} expanded={resultSections["autopilot-scope-summary"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-scope-summary": expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
-        <Stack direction={{ xs: "column", sm: "row" }} spacing={1} justifyContent="space-between" alignItems={{ sm: "center" }}>
-          <Box>
-            <Typography variant="h6" fontWeight={800}>What Autopilot will check</Typography>
-            <Typography variant="body2" color="text.secondary">Review the scope, documents and context used.</Typography>
-          </Box>
-          <Stack direction="row" spacing={.75} alignItems="center">
-            <Chip size="small" label={analysis.scope.login_observed ? "Sign-in observed" : analysis.scope.runtime_observed ? "Public surface" : "Awaiting runtime"} color={analysis.scope.login_observed ? "warning" : analysis.scope.runtime_observed ? "success" : "default"} variant="outlined" />
-            <Tooltip title={analysis.scope.authentication_gate} placement="left"><InfoOutlinedIcon fontSize="small" color="action" /></Tooltip>
-          </Stack>
-        </Stack>
-        
-        <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .5 }}>Update Testing context and run Improve with AI to refresh.</Typography>
-        <Grid container spacing={1.25} sx={{ mt: .25 }}>
-          <Grid item xs={12} md={6}><Box sx={{ p: 1.25, height: "100%", bgcolor: "action.hover", borderRadius: 1.5 }}>
-            <Typography variant="subtitle2" fontWeight={800}>Functional coverage</Typography>
-            <Stack direction="row" spacing={.5} useFlexGap flexWrap="wrap" sx={{ mt: .75 }}>{analysis.scope.functional_scope.map((item) => <Chip key={item} size="small" label={item} variant="outlined" />)}</Stack>
-          </Box></Grid>
-          <Grid item xs={12} md={6}><Box sx={{ p: 1.25, height: "100%", bgcolor: "action.hover", borderRadius: 1.5 }}>
-            <Typography variant="subtitle2" fontWeight={800}>Quality coverage</Typography>
-            <Stack direction="row" spacing={.5} useFlexGap flexWrap="wrap" sx={{ mt: .75 }}>{analysis.scope.non_functional_scope.map((item) => <Chip key={item} size="small" label={item} variant="outlined" />)}</Stack>
-          </Box></Grid>
-        </Grid>
-        <Stack spacing={.75} sx={{ mt: 1.25 }}>
-          <Typography variant="caption" color="text.secondary"><b>Requested focus:</b> {analysis.scope.requested_test_types.join(" · ") || "Core journeys"}</Typography>
-          {(analysis.scope.requested_journeys || []).length > 0 && <Stack direction="row" spacing={.75} alignItems="center">
-            <Typography variant="caption" color="text.secondary"><b>Requested journeys:</b></Typography>
-            <Tooltip
-              placement="right"
-              title={<Box>{(analysis.scope.requested_journeys || []).map((journey) => <Typography key={journey.key} variant="caption" display="block"><b>{journey.title}</b> · {journey.status === "observed" ? "observed" : "awaiting discovery"}</Typography>)}</Box>}
-            >
-              <Chip
-                size="small"
-                label={`${(analysis.scope.requested_journeys || []).length} in brief · ${(analysis.scope.requested_journeys || []).filter((item) => item.status === "observed").length} observed`}
-                color={(analysis.scope.requested_journeys || []).some((item) => item.status !== "observed") ? "warning" : "success"}
-                variant="outlined"
-              />
-            </Tooltip>
-          </Stack>}
-          <Typography variant="caption" color="text.secondary"><b>Change focus:</b> {analysis.scope.change_impact.join(" · ")}</Typography>
-          <Tooltip title={<Box>{analysis.scope.sources.slice(0, 8).map((source) => <Typography key={`${source.kind}-${source.reference}`} variant="caption" display="block"><b>{source.label}</b>{source.summary ? ` — ${source.summary}` : ""}</Typography>)}</Box>} placement="right"><Button size="small">View source trail</Button></Tooltip>
-        </Stack>
-      </CardContent></ResultSection>}<ResultSection id="autopilot-test-coverage" title="Test coverage plan" description="Cases by journey and test type, with filters, review and input links." icon={<BugReportOutlinedIcon fontSize="small" />} expanded={resultSections["autopilot-test-coverage"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-test-coverage": expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
+      {(runSafeSmokeOnly || execution || executionHistory.length > 0) && <ResultSection id="autopilot-smoke" title="Smoke runs" icon={<PlayArrowRoundedIcon fontSize="small" />} expanded={resultSections["autopilot-smoke"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-smoke": expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
+      {execution && <Alert sx={{ mt: 2 }} severity={execution.status === "passed" ? "success" : execution.status === "blocked" ? "warning" : "error"}>Smoke: <b>{execution.status.toUpperCase()}</b> · {execution.provider} · {execution.duration_seconds}s{execution.current_package ? ` · ${execution.current_package}` : ""}{execution.error ? ` · ${execution.error}` : ""}</Alert>}
+      {execution && (execution.screenshot_asset_id || execution.page_source_asset_id) && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>Evidence is retained with this run and is available in Test Reports.</Typography>}
+      {executionHistory.length > 0 && <Box sx={{ mt: 2 }}><Typography variant="subtitle2" fontWeight={800}>Previous smoke runs</Typography><Stack spacing={1} sx={{ mt: 1 }}>{executionHistory.map((item) => <Paper key={item.execution_id} variant="outlined" sx={{ p: 1.25 }}><Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }} justifyContent="space-between"><Box><Typography variant="body2" fontWeight={700}>{item.status.toUpperCase()} · {item.request.provider} · {item.request.device_name}</Typography><Typography variant="caption" color="text.secondary">{new Date(item.created_at).toLocaleString()} · {item.duration_seconds}s</Typography></Box><Button size="small" variant="outlined" disabled={!runSafeSmokeOnly || smokeBusy} onClick={() => rerunSmoke(item.execution_id)}>Rerun</Button></Stack></Paper>)}</Stack></Box>}
+       </CardContent></ResultSection>}
+
+      <ResultSection id="autopilot-test-coverage" title="Test cases" action={<Chip size="small" label={analysis.tests.length} variant="outlined" />} icon={<BugReportOutlinedIcon fontSize="small" />} expanded={resultSections["autopilot-test-coverage"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-test-coverage": expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
         <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" sx={{ mt: 1.5 }}>
           <Chip size="small" label="All cases" color={testBucketFilter === "all" ? "primary" : "default"} variant={testBucketFilter === "all" ? "filled" : "outlined"} onClick={() => { setTestBucketFilter("all"); setSuiteOutcomeFilter("all"); setJourneyFilter("all"); }} />
           {Object.prototype.hasOwnProperty.call(COVERAGE_GROUP_LABELS, testBucketFilter) && <Chip size="small" label={`Coverage: ${COVERAGE_GROUP_LABELS[testBucketFilter as keyof typeof COVERAGE_GROUP_LABELS]}`} color="primary" variant="outlined" onDelete={() => setTestBucketFilter("all")} />}
@@ -3488,107 +3340,244 @@ export default function AutopilotPage() {
         </TableContainer>
        </CardContent></ResultSection>
 
-       <ResultSection id="autopilot-runtime-discovery" title="Runtime discovery" description={"Observed screens, controls and navigation evidence."} icon={<TravelExploreOutlinedIcon fontSize="small" />} action={discovery && <Chip size="small" label={discovery.status.toUpperCase()} color={discovery.status === "completed" ? "success" : discovery.status === "failed" || discovery.status === "blocked" ? "warning" : "default"} variant="outlined" />} expanded={resultSections["autopilot-runtime-discovery"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, ["autopilot-runtime-discovery"]: expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
-        <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" spacing={2} alignItems={{ md: "center" }}>
-          <Box>
-            <Stack direction="row" spacing={1} alignItems="center"><TravelExploreOutlinedIcon color="primary" /><Typography variant="h6" fontWeight={800}>Runtime discovery</Typography></Stack>
-            <Typography variant="body2" color="text.secondary" sx={{ mt: .5 }}>Map screens and controls on the selected execution target.</Typography>
-          </Box>
-          <Button variant="contained" startIcon={discoveryBusy ? <CircularProgress size={16} color="inherit" /> : <TravelExploreOutlinedIcon />}
-            disabled={executionUnavailable || workflowBusy} onClick={planAwaitingApproval ? approvePlanAndDiscover : runDiscovery}>
-            {discoveryBusy ? "Discovering…" : planAwaitingApproval ? "Approve & run discovery" : "Run discovery"}
-          </Button>
+      <ResultSection id="autopilot-run-details" title="Run details" icon={<InfoOutlinedIcon fontSize="small" />}
+        expanded={resultSections["autopilot-run-details"] || false}
+        onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-run-details": expanded }))}>
+        <Stack spacing={.75}>
+          {report && <ResultSection
+            id="autopilot-report"
+            title="Test & audit report"
+            icon={<FactCheckOutlinedIcon fontSize="small" />}
+            action={<Chip size="small" label={`RELEASE: ${report.recommendation.replaceAll("_", "-")}`} color={report.recommendation === "NO_GO" ? "error" : reportPending ? "info" : "warning"} sx={{ fontWeight: 800 }} />}
+            expanded={resultSections["autopilot-report"] || false}
+            onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-report": expanded }))}
+          >
+            <CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
+              <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
+                <Typography variant="caption" color="text.secondary">
+                  {report.role} · {report.prepared_for}{report.last_run_at ? ` · ${new Date(report.last_run_at).toLocaleString()}` : ""}
+                </Typography>
+                <Tooltip title="Delete this report"><IconButton size="small" color="error" aria-label="Delete this Test and Audit Report" onClick={() => setDeleteReportOpen(true)} disabled={busy || deleteReportBusy}><CloseRoundedIcon /></IconButton></Tooltip>
+              </Stack>
+              <Alert severity={report.recommendation === "NO_GO" ? "error" : reportPending ? "info" : "warning"} sx={{ mt: 2 }}><b>{report.recommendation.replaceAll("_", "-")}</b> — {report.rationale}</Alert>
+              {reportPending ? <ResultDisclosure id="autopilot-report-pending" title="Assessment status" meta="Pending"><Typography variant="body2" color="text.secondary">Run outcomes appear in the coverage summary after execution.</Typography></ResultDisclosure>
+                : <Button sx={{ mt: 1.5 }} onClick={() => scrollToSection("autopilot-test-coverage")}>View cases and outcomes</Button>}
+              {(report.evidence_assets || []).length > 0 && <Box component="details" id="autopilot-report-evidence" data-autopilot-section="autopilot-report-evidence" sx={{ mt: 1.5, p: 1.25, border: "1px solid", borderColor: "divider", borderRadius: 2, bgcolor: "action.hover", scrollMarginTop: 16, "& > summary::-webkit-details-marker": { display: "none" } }}>
+                <Stack component="summary" direction="row" spacing={.75} alignItems="center" sx={{ cursor: "pointer", listStyle: "none" }}><Typography variant="subtitle2" fontWeight={800} sx={{ flex: 1 }}>Evidence</Typography><Chip size="small" label={`${(report.evidence_assets || []).length} assets`} variant="outlined" /><ExpandMoreRoundedIcon fontSize="small" color="action" /></Stack>
+                <Stack id="autopilot-report-evidence-list" direction="row" spacing={.5} useFlexGap flexWrap="wrap" sx={{ mt: .9, scrollMarginTop: 16 }}>
+                  {(report.evidence_assets || []).map((asset) => <Button key={asset.asset_id} size="small" variant="outlined" startIcon={<DownloadOutlinedIcon />} onClick={() => { void downloadSuiteEvidence(asset); }} title={asset.title || asset.filename}>{evidenceAssetLabel(asset.kind)}{asset.bucket ? ` · ${testBucketLabel[asset.bucket]}` : ""}</Button>)}
+                </Stack>
+              </Box>}
+              {report.scope && <Button size="small" sx={{ mt: 1 }} onClick={() => scrollToSection("autopilot-scope-summary")}>Review scope and sources</Button>}
+              {!reportPending && report.executive_findings.length > 0 && <ResultDisclosure id="autopilot-report-findings" title="Executive findings" meta={`${report.executive_findings.length} findings`}><Stack spacing={.5}>{report.executive_findings.map((finding) => <Typography key={finding} variant="body2">• {finding}</Typography>)}</Stack></ResultDisclosure>}
+              {report.reported_issues.length > 0 && <ResultDisclosure id="autopilot-report-reported-issues" title="Reported issues" meta="Unverified"><Alert severity="warning"><b>Context-reported status (unverified):</b><Stack spacing={.25} sx={{ mt: .5 }}>{report.reported_issues.map((issue) => <Typography key={issue} variant="body2">• {issue}</Typography>)}</Stack></Alert></ResultDisclosure>}
+              {!reportPending && <>
+                <ResultDisclosure id="autopilot-report-application" title="Application overview">
+                  <Grid container spacing={1.5}>
+                    <Grid item xs={6} md={3}><Typography variant="caption" color="text.secondary">Application</Typography><Typography fontWeight={700}>{report.application_overview.name}</Typography></Grid>
+                    <Grid item xs={6} md={3}><Typography variant="caption" color="text.secondary">Publisher</Typography><Typography fontWeight={700}>{report.application_overview.publisher}</Typography></Grid>
+                    <Grid item xs={6} md={3}><Typography variant="caption" color="text.secondary">Package / version</Typography><Typography variant="body2" sx={{ wordBreak: "break-all" }}>{report.application_overview.package_name} · {report.application_overview.version}</Typography></Grid>
+                    <Grid item xs={6} md={3}><Typography variant="caption" color="text.secondary">Regulatory scope</Typography><Typography variant="body2">{report.application_overview.regulatory_bodies.join(", ")}</Typography></Grid>
+                    <Grid item xs={12}><Typography variant="caption" color="text.secondary">Core capabilities</Typography><Typography variant="body2">{report.application_overview.core_features.join(" · ")}</Typography></Grid>
+                  </Grid>
+                </ResultDisclosure>
+                {!!report.business_findings?.length && <ResultDisclosure id="autopilot-business-findings" title="Findings and business feedback"
+                  meta={`${report.business_findings.filter((item) => !item.answer).length} need review`}>
+                  <Stack spacing={1.25}>
+                    {report.business_findings.map((finding) => (
+                      <Paper key={finding.id} variant="outlined" sx={{ p: 1.25 }}>
+                        <Typography fontWeight={700}>{finding.title}</Typography>
+                        <Typography variant="body2" color="text.secondary">{finding.detail}</Typography>
+                        {!!finding.evidence_asset_ids.length && (
+                          <Button size="small" onClick={() => void downloadSuiteEvidence({ asset_id: finding.evidence_asset_ids[0] })}>
+                            Download evidence
+                          </Button>
+                        )}
+                        {finding.answer ? (
+                          <Typography variant="body2" sx={{ mt: 1 }}>Expected behavior · {finding.answer.expected_behavior}</Typography>
+                        ) : <Typography variant="body2" sx={{ mt: 1 }}>{finding.question}</Typography>}
+                        {businessDraft?.jobId === analysis.job_id && businessDraft.findingId === finding.id ? (
+                          <Stack spacing={1} sx={{ mt: 1 }}>
+                            <TextField size="small" label="Expected behavior" multiline minRows={2} value={businessDraft.expected}
+                              inputProps={{ maxLength: 1500 }}
+                              onChange={(event) => setBusinessDraft({ ...businessDraft, expected: event.target.value })} />
+                            <TextField size="small" label="Exact text to verify (optional)" value={businessDraft.visibleText}
+                              inputProps={{ maxLength: 240 }}
+                              onChange={(event) => setBusinessDraft({ ...businessDraft, visibleText: event.target.value })} />
+                            <Stack direction="row" spacing={1}>
+                              <Button size="small" variant="contained" onClick={() => void saveBusinessAnswer()}
+                                disabled={businessBusy || !businessDraft.expected.trim()}>Save answer</Button>
+                              <Button size="small" onClick={() => setBusinessDraft(null)} disabled={businessBusy}>Cancel</Button>
+                            </Stack>
+                          </Stack>
+                        ) : (
+                          <Button size="small" onClick={() => setBusinessDraft({
+                            jobId: analysis.job_id, findingId: finding.id,
+                            expected: finding.answer?.expected_behavior || "", visibleText: finding.answer?.visible_text || "",
+                          })}>{finding.answer ? "Edit answer" : "Add expected behavior"}</Button>
+                        )}
+                      </Paper>
+                    ))}
+                  </Stack>
+                </ResultDisclosure>}
+                <ResultDisclosure id="autopilot-report-functional" title="Functional checks" meta={`${report.functional_testing.length} checks`}><ReportChecksTable checks={report.functional_testing} /></ResultDisclosure>
+                <ResultDisclosure id="autopilot-report-quality" title="Quality checks" meta={`${report.non_functional_testing.length} checks`}><ReportChecksTable checks={report.non_functional_testing} /></ResultDisclosure>
+                <ResultDisclosure id="autopilot-report-compliance" title="Audit and compliance" meta={`${report.compliance_verification.length} checks`}><ReportChecksTable checks={report.compliance_verification} /></ResultDisclosure>
+                <ResultDisclosure id="autopilot-report-risks" title="Risk matrix" meta={`${report.risk_matrix.length} risks`}><ReportRiskTable risks={report.risk_matrix} /></ResultDisclosure>
+                <ResultDisclosure id="autopilot-report-recommendations" title="Recommended next steps" meta={`${report.recommendations.length} items`}><Stack spacing={.5}>{report.recommendations.map((item) => <Typography key={item} variant="body2">• {item}</Typography>)}</Stack></ResultDisclosure>
+                <ResultDisclosure id="autopilot-report-basis" title="Evidence basis" meta={`${report.evidence.length} sources`}><Typography variant="body2" color="text.secondary">{report.evidence.join(" · ")}</Typography></ResultDisclosure>
+              </>}
+            </CardContent>
+          </ResultSection>}
+
+          {(analysis.warnings.length > 0 || analysis.release_risks.length > 0) && <ResultDisclosure
+            id="autopilot-analysis-notes" title="Analysis notes">
+            <Stack spacing={.65}>
+              {analysis.warnings.map((warning) => <Typography key={warning} variant="body2">{warning}</Typography>)}
+              {analysis.release_risks.length > 0 && <>
+                <Typography variant="subtitle2" sx={{ mt: .5 }}>Initial release risks</Typography>
+                <Box component="ul" sx={{ my: 0, pl: 2.5 }}>
+                  {analysis.release_risks.map((risk) => <Typography component="li" key={risk} variant="body2">{risk}</Typography>)}
+                </Box>
+              </>}
+            </Stack>
+          </ResultDisclosure>}
+          <ResultSection
+            id="autopilot-app-intelligence"
+            title="Application details"
+            icon={<AccountTreeOutlinedIcon fontSize="small" />}
+            expanded={resultSections["autopilot-app-intelligence"] || false}
+            onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-app-intelligence": expanded }))}
+          >
+            <Grid container spacing={2}>
+             <Grid item xs={12} lg={8}><Card variant="outlined" sx={{ height: "100%" }}><CardContent><Stack direction="row" spacing={1} alignItems="center"><AccountTreeOutlinedIcon color="primary" /><Typography variant="h6" fontWeight={800}>Application intelligence</Typography></Stack><Typography sx={{ mt: 1.5 }}>{analysis.app_summary}</Typography><Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" sx={{ mt: 1.5 }}><Chip size="small" label={contextBadge.label} color={contextBadge.color} variant="outlined" /><Chip size="small" label={aiBadge.label} color={aiBadge.color} variant="outlined" /></Stack>{analysis.analysis_basis && analysis.analysis_basis.length > 0 && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>Basis: {analysis.analysis_basis.join(" · ")}</Typography>}<Divider sx={{ my: 2 }} /><Grid container spacing={2}><Grid item xs={6} md={4}><Typography variant="caption" color="text.secondary">Application</Typography><Typography fontWeight={700}>{analysis.app_name || "Unknown"}</Typography></Grid><Grid item xs={6} md={4}><Typography variant="caption" color="text.secondary">Domain</Typography><Typography fontWeight={700}>{analysis.inferred_domain}</Typography></Grid><Grid item xs={6} md={4}><Typography variant="caption" color="text.secondary">Version</Typography><Typography fontWeight={700}>{analysis.version_name || "—"}</Typography></Grid><Grid item xs={12} md={6}><Typography variant="caption" color="text.secondary">Package</Typography><Typography sx={{ wordBreak: "break-all" }}>{analysis.package_name || "—"}</Typography></Grid><Grid item xs={12} md={6}><Typography variant="caption" color="text.secondary">Main activity</Typography><Typography sx={{ wordBreak: "break-all" }}>{analysis.main_activity || "—"}</Typography></Grid></Grid></CardContent></Card></Grid>
+            <Grid item xs={12} lg={4}><Card variant="outlined" sx={{ height: "100%" }}><CardContent><Stack direction="row" spacing={1} alignItems="center"><SecurityOutlinedIcon color="primary" /><Typography variant="h6" fontWeight={800}>Guardrails</Typography></Stack><Stack spacing={1} sx={{ mt: 1.5 }}><Chip label="Safe discovery: enabled" color="success" variant="outlined" /><Chip label="Transactions / destructive actions: blocked" color="warning" variant="outlined" /><Chip label={`Debuggable: ${analysis.debuggable === true ? "YES" : analysis.debuggable === false ? "No" : "Unknown"}`} variant="outlined" /></Stack></CardContent></Card></Grid>
+          </Grid>
+          </ResultSection>
+          {analysis.scope && (analysis.scope.summary || analysis.scope.sources.length > 0 || analysis.scope.scope_sections.length > 0) && <ResultSection id="autopilot-scope-summary" title="Scope & sources" icon={<FactCheckOutlinedIcon fontSize="small" />} action={<Chip size="small" label={`${analysis.scope.sources.length} sources`} variant="outlined" />} expanded={resultSections["autopilot-scope-summary"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-scope-summary": expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
+            <Stack direction={{ xs: "column", sm: "row" }} spacing={1} justifyContent="space-between" alignItems={{ sm: "center" }}>
+              <Box>
+                <Typography variant="h6" fontWeight={800}>What Autopilot will check</Typography>
+                <Typography variant="body2" color="text.secondary">{analysis.scope.summary}</Typography>
+              </Box>
+              <Stack direction="row" spacing={.75} alignItems="center">
+                <Chip size="small" label={analysis.scope.login_observed ? "Sign-in observed" : analysis.scope.runtime_observed ? "Public surface" : "Awaiting runtime"} color={analysis.scope.login_observed ? "warning" : analysis.scope.runtime_observed ? "success" : "default"} variant="outlined" />
+                <Tooltip title={analysis.scope.authentication_gate} placement="left"><InfoOutlinedIcon fontSize="small" color="action" /></Tooltip>
+              </Stack>
+            </Stack>
+
+            <Grid container spacing={1.25} sx={{ mt: .25 }}>
+              <Grid item xs={12} md={6}><Box sx={{ p: 1.25, height: "100%", bgcolor: "action.hover", borderRadius: 1.5 }}>
+                <Typography variant="subtitle2" fontWeight={800}>Functional coverage</Typography>
+                <Stack direction="row" spacing={.5} useFlexGap flexWrap="wrap" sx={{ mt: .75 }}>{analysis.scope.functional_scope.map((item) => <Chip key={item} size="small" label={item} variant="outlined" />)}</Stack>
+              </Box></Grid>
+              <Grid item xs={12} md={6}><Box sx={{ p: 1.25, height: "100%", bgcolor: "action.hover", borderRadius: 1.5 }}>
+                <Typography variant="subtitle2" fontWeight={800}>Quality coverage</Typography>
+                <Stack direction="row" spacing={.5} useFlexGap flexWrap="wrap" sx={{ mt: .75 }}>{analysis.scope.non_functional_scope.map((item) => <Chip key={item} size="small" label={item} variant="outlined" />)}</Stack>
+              </Box></Grid>
+            </Grid>
+            <Stack spacing={.75} sx={{ mt: 1.25 }}>
+              <Typography variant="caption" color="text.secondary"><b>Requested focus:</b> {analysis.scope.requested_test_types.join(" · ") || "Core journeys"}</Typography>
+              {(analysis.scope.requested_journeys || []).length > 0 && <Stack direction="row" spacing={.75} alignItems="center">
+                <Typography variant="caption" color="text.secondary"><b>Requested journeys:</b></Typography>
+                <Tooltip
+                  placement="right"
+                  title={<Box>{(analysis.scope.requested_journeys || []).map((journey) => <Typography key={journey.key} variant="caption" display="block"><b>{journey.title}</b> · {journey.status === "observed" ? "observed" : "awaiting discovery"}</Typography>)}</Box>}
+                >
+                  <Chip
+                    size="small"
+                    label={`${(analysis.scope.requested_journeys || []).length} in brief · ${(analysis.scope.requested_journeys || []).filter((item) => item.status === "observed").length} observed`}
+                    color={(analysis.scope.requested_journeys || []).some((item) => item.status !== "observed") ? "warning" : "success"}
+                    variant="outlined"
+                  />
+                </Tooltip>
+              </Stack>}
+              <Typography variant="caption" color="text.secondary"><b>Change focus:</b> {analysis.scope.change_impact.join(" · ")}</Typography>
+              <Tooltip title={<Box>{analysis.scope.sources.slice(0, 8).map((source) => <Typography key={`${source.kind}-${source.reference}`} variant="caption" display="block"><b>{source.label}</b>{source.summary ? ` — ${source.summary}` : ""}</Typography>)}</Box>} placement="right"><Button size="small">View source trail</Button></Tooltip>
+            </Stack>
+          </CardContent></ResultSection>}
+
+           <ResultSection id="autopilot-runtime-discovery" title="Runtime discovery" description={"Observed screens, controls and navigation evidence."} icon={<TravelExploreOutlinedIcon fontSize="small" />} action={discovery && <Chip size="small" label={discovery.status.toUpperCase()} color={discovery.status === "completed" ? "success" : discovery.status === "failed" || discovery.status === "blocked" ? "warning" : "default"} variant="outlined" />} expanded={resultSections["autopilot-runtime-discovery"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, ["autopilot-runtime-discovery"]: expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
+            <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" spacing={2} alignItems={{ md: "center" }}>
+              <Box>
+                <Stack direction="row" spacing={1} alignItems="center"><TravelExploreOutlinedIcon color="primary" /><Typography variant="h6" fontWeight={800}>Runtime discovery</Typography></Stack>
+                <Typography variant="body2" color="text.secondary" sx={{ mt: .5 }}>Map screens and controls on the selected execution target.</Typography>
+              </Box>
+              <Button variant="contained" startIcon={discoveryBusy ? <CircularProgress size={16} color="inherit" /> : <TravelExploreOutlinedIcon />}
+                disabled={executionUnavailable || workflowBusy} onClick={planAwaitingApproval ? approvePlanAndDiscover : runDiscovery}>
+                {discoveryBusy ? "Discovering…" : planAwaitingApproval ? "Approve & run discovery" : "Run discovery"}
+              </Button>
+            </Stack>
+            {!artifactAvailable && <Alert severity="warning" sx={{ mt: 2 }}>
+              The saved build is unavailable. Select a build from the repository and rerun the analysis.
+            </Alert>}
+            {canContinueDiscovery && discovery?.exploration_cursor && (
+              <Alert severity="info" sx={{ mt: 2 }} action={
+                <Button
+                  size="small"
+                  disabled={executionUnavailable || planAwaitingApproval}
+                  onClick={() => void runDiscovery(discovery.job_id, discovery.exploration_cursor || undefined)}
+                >
+                  Continue discovery
+                </Button>
+              }>
+                {discovery.unvisited_edge_count
+                  ? `${discovery.unvisited_edge_count} candidate controls remain in the saved Android crawl.`
+                  : "The Android crawl can continue from its saved progress."}
+              </Alert>
+            )}
+            {discovery && <><Grid container spacing={1.5} sx={{ mt: 1 }}>{[["Controls", discovery.control_count], ["Replayable controls", discovery.safe_control_count], ["Blocked", discovery.blocked_control_count], ["Actions", discovery.actions_attempted]].map(([label, value]) => <Grid item xs={6} sm={4} md key={String(label)}><Button fullWidth onClick={() => scrollToSection(label === "Screens" ? "autopilot-runtime-screens" : "autopilot-runtime-controls")} disabled={label === "Screens" ? discovery.screens.length === 0 : discoveredRows.length === 0} title={`Open discovered ${String(label).toLowerCase()}`} sx={{ p: 1.25, minHeight: 62, bgcolor: "action.hover", borderRadius: 2, display: "flex", flexDirection: "column", alignItems: "flex-start", textTransform: "none", color: "text.primary", "&:hover .autopilot-metric-value": { textDecoration: "underline" } }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography className="autopilot-metric-value" variant="h6" fontWeight={800}>{value}</Typography></Button></Grid>)}</Grid><Alert severity={discovery.status === "completed" ? "success" : discovery.status === "blocked" ? "warning" : discovery.status === "failed" ? "error" : "info"} sx={{ mt: 2 }}>Discovery: <b>{discovery.status.toUpperCase()}</b> · {discovery.stop_reason}{discovery.error ? ` · ${discovery.error}` : ""}</Alert>{discovery.target_ready === false && <Alert severity="warning" sx={{ mt: 1.25 }}><b>Target not attached.</b> The provider did not expose the uploaded application, so no new coverage was generated. {discovery.target_identity_reason || discovery.error || "Check the app package/activity or the device session and retry."}</Alert>}{discovery.target_ready === true && discovery.interactive_surface_ready === false && <Alert severity="warning" action={<Button color="inherit" size="small" disabled={discoveryBusy} onClick={() => void runDiscovery()}>Retry discovery</Button>} sx={{ mt: 1.25 }}><b>Operator checkpoint.</b> {discovery.checkpoint_message || "The app is attached but has not reached an interactive page. Check the app startup/device state, then retry. No functional journeys were inferred."}</Alert>}{discovery.last_attempt_status && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .75 }}>The previous evidence map is retained. Latest Runtime Discovery attempt: {discovery.last_attempt_status}{discovery.last_attempt_reason ? ` · ${discovery.last_attempt_reason}` : ""}</Typography>}{(discovery.runtime_prompts || []).length > 0 && <Alert severity="info" sx={{ mt: 1.25 }}>
+              <b>Observed prompt branches.</b>{" "}
+              {(discovery.runtime_prompts || []).map((prompt) =>
+                `${prompt.title || prompt.kind}: ${prompt.choices.map((choice) => `${choice.label} (${choice.outcome_status})`).join(", ") || "no deterministic choices captured"}`
+              ).join(" · ")} Separate allow/deny cases are added to the test plan; only outcomes actually traversed are marked observed.
+            </Alert>}{(discovery.screens.length > 0 || (discovery.last_attempt_screens || []).length > 0) && <ResultDisclosure id="autopilot-runtime-screens" title="Screenshots" meta="View captured screens">
+                {discovery.screens.length > 0 && <Grid container spacing={1.5} sx={{ mt: .25 }}>{discovery.screens.map((screen) => <Grid item xs={12} sm={6} lg={4} key={screen.screen_id}><RuntimeScreenPreview screen={screen} /></Grid>)}</Grid>}
+                {(discovery.last_attempt_screens || []).length > 0 && <><Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1.25 }}>Latest attempt</Typography><Grid container spacing={1.5} sx={{ mt: .25 }}>{discovery.last_attempt_screens!.map((screen) => <Grid item xs={12} sm={6} lg={4} key={`latest-${screen.screen_id}`}><RuntimeScreenPreview screen={screen} /></Grid>)}</Grid></>}
+              </ResultDisclosure>}{discoveredRows.length > 0 && <TableContainer id="autopilot-runtime-controls" sx={{ mt: 2, maxHeight: 400, scrollMarginTop: 16 }}><Table stickyHeader size="small"><TableHead><TableRow><TableCell>Journey / page</TableCell><TableCell>Control</TableCell><TableCell>Risk</TableCell><TableCell>Best locator</TableCell><TableCell>Confidence</TableCell></TableRow></TableHead><TableBody>{discoveredRows.map(({ screen, control }) => { const locator = control.locators[0]; return <TableRow key={`${screen.screen_id}-${control.control_id}`} hover><TableCell><Typography variant="body2" fontWeight={700}>{screen.page_label || screen.title || screen.journey || "Observed page"}</Typography><Typography variant="caption" color="text.secondary">{screen.journey || "Observed journey"} · {screen.screen_id}</Typography></TableCell><TableCell><Typography variant="body2" fontWeight={700}>{control.semantic_label}</Typography><Typography variant="caption" color="text.secondary">{control.class_name.split(".").pop() || control.class_name}</Typography></TableCell><TableCell><Chip size="small" label={control.risk} color={riskColor[control.risk]} variant="outlined" /></TableCell><TableCell sx={{ maxWidth: 320 }}><Typography variant="caption" sx={{ wordBreak: "break-all" }}>{locator ? `${locator.strategy}: ${locator.value}` : "No deterministic locator"}</Typography></TableCell><TableCell>{locator ? `${Math.round(locator.confidence * 100)}%` : "—"}</TableCell></TableRow>; })}</TableBody></Table></TableContainer>}</>}
+            {discovery && (discovery.warnings || []).length > 0 && <Box component="details" sx={{ mt: 1 }}><Typography component="summary" variant="caption" sx={{ cursor: "pointer" }}>Discovery details</Typography>{discovery.warnings.map((warning, index) => <Typography key={index} variant="caption" display="block" sx={{ mt: .5 }}>{warning}</Typography>)}</Box>}
+          </CardContent></ResultSection>
+
+          <ResultSection id="autopilot-automation" title="Case readiness" description="Inspect generated checks and their dependencies." icon={<SmartToyOutlinedIcon fontSize="small" />} expanded={resultSections["autopilot-automation"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-automation": expanded }))}>
+            <CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
+            {automation && <><Grid container spacing={1.5} sx={{ mt: 1 }}>{[["Executable", automation.executable_count], ["Promoted by discovery", automation.promoted_count], ["Needs discovery/data", automation.discovery_required_count], ["Approval required", automation.approval_required_count]].map(([label, value]) => <Grid item xs={6} md={3} key={String(label)}><Button fullWidth onClick={() => scrollToSection("autopilot-automation-cases")} title={`Open ${String(label).toLowerCase()} cases`} sx={{ p: 1.25, minHeight: 62, bgcolor: "action.hover", borderRadius: 2, display: "flex", flexDirection: "column", alignItems: "flex-start", textTransform: "none", color: "text.primary", "&:hover .autopilot-metric-value": { textDecoration: "underline" } }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography className="autopilot-metric-value" variant="h6" fontWeight={800}>{value}</Typography></Button></Grid>)}</Grid><Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>IR {automation.schema_version} · runtime discovery {automation.discovery_used ? "consumed" : "not yet available"} · all evidence-scoped cases shown</Typography><TableContainer id="autopilot-automation-cases" sx={{ mt: 1.5, maxHeight: 360, scrollMarginTop: 16 }}><Table stickyHeader size="small"><TableHead><TableRow><TableCell>Test</TableCell><TableCell>Bucket</TableCell><TableCell>Readiness</TableCell><TableCell>Dependency / reason</TableCell></TableRow></TableHead><TableBody>{automation.tests.map((test) => { const bucket = normalizedBucket(test); const setupRequest = test.readiness !== "executable" ? requestForTest(test) : null; return <TableRow key={test.test_id} hover><TableCell><Typography variant="body2" fontWeight={700}>{test.title}</Typography><Typography variant="caption" color="text.secondary">{[test.journey, test.page_label, test.test_id].filter(Boolean).join(" · ")}</Typography></TableCell><TableCell><Chip size="small" label={testBucketLabel[bucket]} variant="outlined" /></TableCell><TableCell><Chip size="small" label={test.readiness.replaceAll("_", " ")} color={readinessColor[test.readiness]} variant="outlined" /></TableCell><TableCell sx={{ maxWidth: 430 }}><Typography variant="caption" color="text.secondary">{test.readiness_reason || test.dependency || "—"}</Typography>{test.readiness !== "executable" && <Button size="small" sx={{ ml: 1 }} onClick={() => openSetup(setupRequest?.key)}>{setupRequest ? "Resolve input" : "Review setup"}</Button>}</TableCell></TableRow>; })}</TableBody></Table></TableContainer></>}
+          </CardContent></ResultSection>
+
+           {effectiveApplicationMap && <ResultSection id="autopilot-application-map" title="Application map" description="Observed navigation, sign-in boundary and confidence." icon={<AccountTreeOutlinedIcon fontSize="small" />} action={<Chip size="small" label={`v${effectiveApplicationMap.version}`} variant="outlined" />} expanded={resultSections["autopilot-application-map"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-application-map": expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
+             <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }} justifyContent="space-between">
+               <Box>
+                 <Stack direction="row" spacing={1} alignItems="center"><AccountTreeOutlinedIcon color="primary" /><Typography variant="h6" fontWeight={800}>Application map</Typography><Chip size="small" label={`v${effectiveApplicationMap.version}`} variant="outlined" /></Stack>
+                 <Typography variant="body2" color="text.secondary" sx={{ mt: .35 }}>Observed pages, journeys and controls are the grounding layer for generated cases.</Typography>
+               </Box>
+               <Tooltip title="Only controls and transitions observed during Runtime Discovery are eligible to ground executable cases."><InfoOutlinedIcon color="action" /></Tooltip>
+             </Stack>
+             <Stack direction="row" spacing={.6} useFlexGap flexWrap="wrap" sx={{ mt: 1 }}>
+
+
+
+
+
+             </Stack>
+             {(effectiveApplicationMap.coverage_notes.length > 0 || effectiveApplicationMap.validation_behaviors.length > 0) && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .9 }}>
+               {effectiveApplicationMap.coverage_notes.slice(0, 2).join(" · ") || effectiveApplicationMap.validation_behaviors.slice(0, 2).join(" · ")}
+             </Typography>}
+             {effectiveApplicationMap.screens.length > 0 && <Stack direction="row" spacing={.5} useFlexGap flexWrap="wrap" sx={{ mt: .9 }}>
+               {effectiveApplicationMap.screens.slice(0, 12).map((screen) => <Chip key={screen.screen_id} size="small" label={screen.page_label || screen.title || screen.journey || screen.screen_id} variant="outlined" />)}
+               {effectiveApplicationMap.screens.length > 12 && <Chip size="small" label={`+${effectiveApplicationMap.screens.length - 12} more`} variant="outlined" />}
+             </Stack>}
+           </CardContent></ResultSection>}
         </Stack>
-        {runtimeTargetIssue && <Alert severity="info" sx={{ mt: 2 }} action={<Button size="small" onClick={openScopeSetup}>Edit target</Button>}>
-          {runtimeTargetIssue}
-        </Alert>}
-        {!artifactAvailable && <Alert severity="warning" sx={{ mt: 2 }}>
-          The saved build is unavailable. Select a build from the repository and rerun the analysis.
-        </Alert>}
-        {canContinueDiscovery && discovery?.exploration_cursor && (
-          <Alert severity="info" sx={{ mt: 2 }} action={
-            <Button
-              size="small"
-              disabled={executionUnavailable || planAwaitingApproval}
-              onClick={() => void runDiscovery(discovery.job_id, discovery.exploration_cursor || undefined)}
-            >
-              Continue discovery
-            </Button>
-          }>
-            {discovery.unvisited_edge_count
-              ? `${discovery.unvisited_edge_count} candidate controls remain in the saved Android crawl.`
-              : "The Android crawl can continue from its saved progress."}
-          </Alert>
-        )}
-        {discovery && <><Grid container spacing={1.5} sx={{ mt: 1 }}>{[["Controls", discovery.control_count], ["Replayable controls", discovery.safe_control_count], ["Blocked", discovery.blocked_control_count], ["Actions", discovery.actions_attempted]].map(([label, value]) => <Grid item xs={6} sm={4} md key={String(label)}><Button fullWidth onClick={() => scrollToSection(label === "Screens" ? "autopilot-runtime-screens" : "autopilot-runtime-controls")} disabled={label === "Screens" ? discovery.screens.length === 0 : discoveredRows.length === 0} title={`Open discovered ${String(label).toLowerCase()}`} sx={{ p: 1.25, minHeight: 62, bgcolor: "action.hover", borderRadius: 2, display: "flex", flexDirection: "column", alignItems: "flex-start", textTransform: "none", color: "text.primary", "&:hover .autopilot-metric-value": { textDecoration: "underline" } }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography className="autopilot-metric-value" variant="h6" fontWeight={800}>{value}</Typography></Button></Grid>)}</Grid><Alert severity={discovery.status === "completed" ? "success" : discovery.status === "blocked" ? "warning" : discovery.status === "failed" ? "error" : "info"} sx={{ mt: 2 }}>Discovery: <b>{discovery.status.toUpperCase()}</b> · {discovery.stop_reason}{discovery.error ? ` · ${discovery.error}` : ""}</Alert>{discovery.target_ready === false && <Alert severity="warning" sx={{ mt: 1.25 }}><b>Target not attached.</b> The provider did not expose the uploaded application, so no new coverage was generated. {discovery.target_identity_reason || discovery.error || "Check the app package/activity or the device session and retry."}</Alert>}{discovery.target_ready === true && discovery.interactive_surface_ready === false && <Alert severity="warning" action={<Button color="inherit" size="small" disabled={discoveryBusy} onClick={() => void runDiscovery()}>Retry discovery</Button>} sx={{ mt: 1.25 }}><b>Operator checkpoint.</b> {discovery.checkpoint_message || "The app is attached but has not reached an interactive page. Check the app startup/device state, then retry. No functional journeys were inferred."}</Alert>}{discovery.last_attempt_status && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .75 }}>The previous evidence map is retained. Latest Runtime Discovery attempt: {discovery.last_attempt_status}{discovery.last_attempt_reason ? ` · ${discovery.last_attempt_reason}` : ""}</Typography>}{(discovery.runtime_prompts || []).length > 0 && <Alert severity="info" sx={{ mt: 1.25 }}>
-          <b>Observed prompt branches.</b>{" "}
-          {(discovery.runtime_prompts || []).map((prompt) =>
-            `${prompt.title || prompt.kind}: ${prompt.choices.map((choice) => `${choice.label} (${choice.outcome_status})`).join(", ") || "no deterministic choices captured"}`
-          ).join(" · ")} Separate allow/deny cases are added to the test plan; only outcomes actually traversed are marked observed.
-        </Alert>}{(discovery.screens.length > 0 || (discovery.last_attempt_screens || []).length > 0) && <ResultDisclosure id="autopilot-runtime-screens" title="Screenshots" meta="View captured screens">
-            {discovery.screens.length > 0 && <Grid container spacing={1.5} sx={{ mt: .25 }}>{discovery.screens.map((screen) => <Grid item xs={12} sm={6} lg={4} key={screen.screen_id}><RuntimeScreenPreview screen={screen} /></Grid>)}</Grid>}
-            {(discovery.last_attempt_screens || []).length > 0 && <><Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1.25 }}>Latest attempt</Typography><Grid container spacing={1.5} sx={{ mt: .25 }}>{discovery.last_attempt_screens!.map((screen) => <Grid item xs={12} sm={6} lg={4} key={`latest-${screen.screen_id}`}><RuntimeScreenPreview screen={screen} /></Grid>)}</Grid></>}
-          </ResultDisclosure>}{discoveredRows.length > 0 && <TableContainer id="autopilot-runtime-controls" sx={{ mt: 2, maxHeight: 400, scrollMarginTop: 16 }}><Table stickyHeader size="small"><TableHead><TableRow><TableCell>Journey / page</TableCell><TableCell>Control</TableCell><TableCell>Risk</TableCell><TableCell>Best locator</TableCell><TableCell>Confidence</TableCell></TableRow></TableHead><TableBody>{discoveredRows.map(({ screen, control }) => { const locator = control.locators[0]; return <TableRow key={`${screen.screen_id}-${control.control_id}`} hover><TableCell><Typography variant="body2" fontWeight={700}>{screen.page_label || screen.title || screen.journey || "Observed page"}</Typography><Typography variant="caption" color="text.secondary">{screen.journey || "Observed journey"} · {screen.screen_id}</Typography></TableCell><TableCell><Typography variant="body2" fontWeight={700}>{control.semantic_label}</Typography><Typography variant="caption" color="text.secondary">{control.class_name.split(".").pop() || control.class_name}</Typography></TableCell><TableCell><Chip size="small" label={control.risk} color={riskColor[control.risk]} variant="outlined" /></TableCell><TableCell sx={{ maxWidth: 320 }}><Typography variant="caption" sx={{ wordBreak: "break-all" }}>{locator ? `${locator.strategy}: ${locator.value}` : "No deterministic locator"}</Typography></TableCell><TableCell>{locator ? `${Math.round(locator.confidence * 100)}%` : "—"}</TableCell></TableRow>; })}</TableBody></Table></TableContainer>}</>}
-        {discovery && (discovery.warnings || []).length > 0 && <Box component="details" sx={{ mt: 1 }}><Typography component="summary" variant="caption" sx={{ cursor: "pointer" }}>Discovery details</Typography>{discovery.warnings.map((warning, index) => <Typography key={index} variant="caption" display="block" sx={{ mt: .5 }}>{warning}</Typography>)}</Box>}
-      </CardContent></ResultSection>
-
-      <ResultSection id="autopilot-automation" title="Case readiness" description="Inspect generated checks and their dependencies." icon={<SmartToyOutlinedIcon fontSize="small" />} expanded={resultSections["autopilot-automation"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-automation": expanded }))}>
-        <CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
-        {automation && <><Grid container spacing={1.5} sx={{ mt: 1 }}>{[["Executable", automation.executable_count], ["Promoted by discovery", automation.promoted_count], ["Needs discovery/data", automation.discovery_required_count], ["Approval required", automation.approval_required_count]].map(([label, value]) => <Grid item xs={6} md={3} key={String(label)}><Button fullWidth onClick={() => scrollToSection("autopilot-automation-cases")} title={`Open ${String(label).toLowerCase()} cases`} sx={{ p: 1.25, minHeight: 62, bgcolor: "action.hover", borderRadius: 2, display: "flex", flexDirection: "column", alignItems: "flex-start", textTransform: "none", color: "text.primary", "&:hover .autopilot-metric-value": { textDecoration: "underline" } }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography className="autopilot-metric-value" variant="h6" fontWeight={800}>{value}</Typography></Button></Grid>)}</Grid><Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>IR {automation.schema_version} · runtime discovery {automation.discovery_used ? "consumed" : "not yet available"} · all evidence-scoped cases shown</Typography><TableContainer id="autopilot-automation-cases" sx={{ mt: 1.5, maxHeight: 360, scrollMarginTop: 16 }}><Table stickyHeader size="small"><TableHead><TableRow><TableCell>Test</TableCell><TableCell>Bucket</TableCell><TableCell>Readiness</TableCell><TableCell>Dependency / reason</TableCell></TableRow></TableHead><TableBody>{automation.tests.map((test) => { const bucket = normalizedBucket(test); const setupRequest = test.readiness !== "executable" ? requestForTest(test) : null; return <TableRow key={test.test_id} hover><TableCell><Typography variant="body2" fontWeight={700}>{test.title}</Typography><Typography variant="caption" color="text.secondary">{[test.journey, test.page_label, test.test_id].filter(Boolean).join(" · ")}</Typography></TableCell><TableCell><Chip size="small" label={testBucketLabel[bucket]} variant="outlined" /></TableCell><TableCell><Chip size="small" label={test.readiness.replaceAll("_", " ")} color={readinessColor[test.readiness]} variant="outlined" /></TableCell><TableCell sx={{ maxWidth: 430 }}><Typography variant="caption" color="text.secondary">{test.readiness_reason || test.dependency || "—"}</Typography>{test.readiness !== "executable" && <Button size="small" sx={{ ml: 1 }} onClick={() => openSetup(setupRequest?.key)}>{setupRequest ? "Resolve input" : "Review setup"}</Button>}</TableCell></TableRow>; })}</TableBody></Table></TableContainer></>}
-      </CardContent></ResultSection>
-
-      <ResultSection id="autopilot-results" title="Results"
-        description="Case outcomes, evidence, and iteration history." icon={<FactCheckOutlinedIcon fontSize="small" />}
-        expanded={resultSections["autopilot-results"] ?? Boolean(suite)}
-        onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-results": expanded }))}>
-        {suite && report?.metrics && <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-          Latest outcomes across iterations · {report.metrics.passed_count} passed · {report.metrics.failed_count} failed · {report.metrics.blocked_count} blocked
-        </Typography>}
-        <SuiteExecutionResults key={analysis.job_id} jobId={analysis.job_id} suite={suite} progress={suiteProgress}
-          visible={resultSections["autopilot-results"] ?? Boolean(suite)} defects={suiteDefects}
-          onDownload={downloadSuiteEvidence}
-          onLogDefect={(test) => { setDefectError(""); setDefectTarget(test); }}
-          retryDisabled={executionUnavailable || activeSafeSmoke}
-          onRetry={(tests, retrySelection) => {
-            const currentIds = new Set(analysis.tests.map((test) => test.id));
-            const testIds = tests.filter((test) => currentIds.has(test.test_id)).map((test) => test.test_id);
-            if (testIds.length) void runSuite(analysis.job_id, { testIds, review: true, retrySelection });
-            else setContextNotice("These cases belong to an earlier build. Open that analysis to rerun them.");
-          }} />
       </ResultSection>
-
-      {(runSafeSmokeOnly || execution || executionHistory.length > 0) && <ResultSection id="autopilot-smoke" title="Smoke runs" description="Review smoke results and evidence." icon={<PlayArrowRoundedIcon fontSize="small" />} expanded={resultSections["autopilot-smoke"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-smoke": expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
-      {execution && <Alert sx={{ mt: 2 }} severity={execution.status === "passed" ? "success" : execution.status === "blocked" ? "warning" : "error"}>Smoke: <b>{execution.status.toUpperCase()}</b> · {execution.provider} · {execution.duration_seconds}s{execution.current_package ? ` · ${execution.current_package}` : ""}{execution.error ? ` · ${execution.error}` : ""}</Alert>}
-      {execution && (execution.screenshot_asset_id || execution.page_source_asset_id) && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>Evidence is retained with this run and is available in Test Reports.</Typography>}
-      {executionHistory.length > 0 && <Box sx={{ mt: 2 }}><Typography variant="subtitle2" fontWeight={800}>Previous smoke runs</Typography><Stack spacing={1} sx={{ mt: 1 }}>{executionHistory.map((item) => <Paper key={item.execution_id} variant="outlined" sx={{ p: 1.25 }}><Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }} justifyContent="space-between"><Box><Typography variant="body2" fontWeight={700}>{item.status.toUpperCase()} · {item.request.provider} · {item.request.device_name}</Typography><Typography variant="caption" color="text.secondary">{new Date(item.created_at).toLocaleString()} · {item.duration_seconds}s</Typography></Box><Button size="small" variant="outlined" disabled={!runSafeSmokeOnly || smokeBusy} onClick={() => rerunSmoke(item.execution_id)}>Rerun</Button></Stack></Paper>)}</Stack></Box>}
-       </CardContent></ResultSection>}
-
-       {effectiveApplicationMap && <ResultSection id="autopilot-application-map" title="Application map" description="Observed navigation, sign-in boundary and confidence." icon={<AccountTreeOutlinedIcon fontSize="small" />} action={<Chip size="small" label={`v${effectiveApplicationMap.version}`} variant="outlined" />} expanded={resultSections["autopilot-application-map"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-application-map": expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
-         <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }} justifyContent="space-between">
-           <Box>
-             <Stack direction="row" spacing={1} alignItems="center"><AccountTreeOutlinedIcon color="primary" /><Typography variant="h6" fontWeight={800}>Application map</Typography><Chip size="small" label={`v${effectiveApplicationMap.version}`} variant="outlined" /></Stack>
-             <Typography variant="body2" color="text.secondary" sx={{ mt: .35 }}>Observed pages, journeys and controls are the grounding layer for generated cases.</Typography>
-           </Box>
-           <Tooltip title="Only controls and transitions observed during Runtime Discovery are eligible to ground executable cases."><InfoOutlinedIcon color="action" /></Tooltip>
-         </Stack>
-         <Stack direction="row" spacing={.6} useFlexGap flexWrap="wrap" sx={{ mt: 1 }}>
-           
-           
-           
-           
-           
-         </Stack>
-         {(effectiveApplicationMap.coverage_notes.length > 0 || effectiveApplicationMap.validation_behaviors.length > 0) && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .9 }}>
-           {effectiveApplicationMap.coverage_notes.slice(0, 2).join(" · ") || effectiveApplicationMap.validation_behaviors.slice(0, 2).join(" · ")}
-         </Typography>}
-         {effectiveApplicationMap.screens.length > 0 && <Stack direction="row" spacing={.5} useFlexGap flexWrap="wrap" sx={{ mt: .9 }}>
-           {effectiveApplicationMap.screens.slice(0, 12).map((screen) => <Chip key={screen.screen_id} size="small" label={screen.page_label || screen.title || screen.journey || screen.screen_id} variant="outlined" />)}
-           {effectiveApplicationMap.screens.length > 12 && <Chip size="small" label={`+${effectiveApplicationMap.screens.length - 12} more`} variant="outlined" />}
-         </Stack>}
-       </CardContent></ResultSection>}
-
-       {analysis.release_risks.length > 0 && <Alert severity="info"><b>Initial release risks:</b> {analysis.release_risks.join(" • ")}</Alert>}
     </>}
+
+    <Dialog open={savedAnalysesOpen} onClose={() => setSavedAnalysesOpen(false)} fullWidth maxWidth="sm" aria-labelledby="autopilot-saved-analyses-title">
+      <DialogTitle id="autopilot-saved-analyses-title">Saved analyses</DialogTitle>
+      <DialogContent dividers>
+        <SavedAnalyses reportTabs={reportTabs} profiles={profiles} activeReportTabKey={activeReportTabKey} loading={reportTabsLoading}
+          onSelect={(item) => { setSavedAnalysesOpen(false); void selectReportTab(item); }} />
+      </DialogContent>
+      <DialogActions><Button onClick={() => setSavedAnalysesOpen(false)}>Close</Button></DialogActions>
+    </Dialog>
 
     <DefectLogDialog
       open={Boolean(defectTarget)}
