@@ -72,6 +72,13 @@ type CostSummary = {
   estimated_cost_usd: number;
   unpriced_requests: number;
   by_model: AICostBreakdown[];
+  autopilot_execution?: {
+    provider: string;
+    iterations: number;
+    timed_iterations: number;
+    elapsed_minutes: number | null;
+    executed_cases: number;
+  }[];
   azure: AzureActualCost;
   variance_usd: number | null;
   cost_surfaces: CostSurface[];
@@ -98,6 +105,16 @@ const coverageLabel: Record<CostSurface["coverage"], string> = {
   estimated: "Estimated only",
   manual: "No billing feed",
   not_configured: "Not configured",
+};
+
+const executionProviderLabels: Record<string, string> = {
+  local_runner: "Local Runner",
+  browserstack: "BrowserStack",
+  playwright: "Playwright",
+  appium: "Appium",
+  device_farm: "AWS Device Farm",
+  aws_device_farm: "AWS Device Farm",
+  unknown: "Unknown provider",
 };
 
 const coverageColor: Record<CostSurface["coverage"], "success" | "info" | "warning" | "default"> = {
@@ -267,6 +284,33 @@ export default function CostCenterPage() {
           </TableContainer>
         </CardContent>
       </Card>
+
+      <Card variant="outlined"><CardContent>
+        <Typography variant="h6" fontWeight={800}>Autopilot execution usage</Typography>
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+          Elapsed suite time includes setup and execution. Provider charges come from the billing sources above.
+        </Typography>
+        {data.autopilot_execution?.length ? <TableContainer>
+          <Table size="small" aria-label="Autopilot execution usage by provider">
+            <TableHead><TableRow>
+              <TableCell>Execution provider</TableCell>
+              <TableCell align="right">Ended iterations</TableCell>
+              <TableCell align="right">Executed cases</TableCell>
+              <TableCell align="right">Elapsed suite minutes</TableCell>
+            </TableRow></TableHead>
+            <TableBody>{data.autopilot_execution.map((item) => <TableRow key={item.provider}>
+              <TableCell>{executionProviderLabels[item.provider] || item.provider}</TableCell>
+              <TableCell align="right">{number.format(item.iterations)}</TableCell>
+              <TableCell align="right">{number.format(item.executed_cases)}</TableCell>
+              <TableCell align="right">
+                {item.elapsed_minutes === null ? "Unavailable" : number.format(item.elapsed_minutes)}
+                {item.elapsed_minutes !== null && item.timed_iterations < item.iterations &&
+                  <Typography variant="caption" display="block" color="text.secondary">{item.timed_iterations} of {item.iterations} timed</Typography>}
+              </TableCell>
+            </TableRow>)}</TableBody>
+          </Table>
+        </TableContainer> : <Typography color="text.secondary">No ended Autopilot iterations in this period.</Typography>}
+      </CardContent></Card>
 
       <Card variant="outlined"><CardContent>
         <Typography variant="h6" fontWeight={800}>AI metering detail</Typography>

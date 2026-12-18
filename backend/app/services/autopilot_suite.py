@@ -153,6 +153,7 @@ class AutopilotSuiteService:
         *,
         local_target: LocalAndroidTarget | None = None,
         on_batch_complete: Callable[[AutopilotSuiteResult], Awaitable[AutopilotSuiteResult | None]] | None = None,
+        on_case_progress: Callable[[int], None] | None = None,
     ) -> AutopilotSuiteResult:
         """Finish the selected regression in bounded device sessions."""
         started = time.perf_counter()
@@ -160,9 +161,16 @@ class AutopilotSuiteService:
         combined = None
         previous_pending: set[str] | None = None
         while True:
+            already_checked = combined.executed_count if combined else 0
+
+            def case_progress(batch_checked: int) -> None:
+                if on_case_progress is not None:
+                    on_case_progress(already_checked + batch_checked)
+
             result = await self._run_batch(
                 job_id, batch_request, discovery, setup, input_values, sensitive_input_keys,
                 local_target=local_target,
+                **({"on_case_progress": case_progress} if on_case_progress is not None else {}),
             )
             result = result.model_copy(update={"execution_mode": request.execution_mode})
             combined = result if combined is None else self._merge_batches(combined, result)
@@ -219,6 +227,7 @@ class AutopilotSuiteService:
         sensitive_input_keys: set[str] | None = None,
         *,
         local_target: LocalAndroidTarget | None = None,
+        on_case_progress: Callable[[int], None] | None = None,
     ) -> AutopilotSuiteResult:
         job = await self.prototype.load_job(job_id)
         analysis = await self.prototype.load_analysis(job_id)
@@ -301,6 +310,8 @@ class AutopilotSuiteService:
         ]
         runtime_candidates = [test for test in candidates if test not in static_candidates]
         static_results = [self._execute_static_test(test, analysis) for test in static_candidates]
+        if static_results and on_case_progress is not None:
+            on_case_progress(len(static_results))
         if not runtime_candidates:
             result_map = {item.test_id: item for item in static_results}
             deferred_map = {item.test_id: item for item in deferred_results}
@@ -358,6 +369,8 @@ class AutopilotSuiteService:
             with progress_lock:
                 if not stop_runtime.is_set():
                     completed_runtime[result.test_id] = result
+                    if on_case_progress is not None:
+                        on_case_progress(len(static_results) + len(completed_runtime))
 
         try:
             if not apk_path.is_file() and not request.appium_app:

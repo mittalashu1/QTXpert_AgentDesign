@@ -18,6 +18,7 @@ from app.schemas.autopilot import AutopilotDiscoveryResult, AutopilotSuiteReques
 from app.services.autopilot_input_store import _fernet
 from app.services.autopilot_suite_history import (
     get_suite_iteration,
+    latest_case_outcomes,
     list_suite_iterations,
     queued_suite_iteration,
     save_suite_iteration,
@@ -47,6 +48,62 @@ async def test_start_suite_queues_once_and_returns_before_device_execution(monke
         db.commit.assert_awaited_once()
     finally:
         autopilot._ACTIVE_SUITE_RUNS.discard(first.run_id)
+
+
+@pytest.mark.asyncio
+async def test_retry_updates_only_its_cases_in_the_same_analysis():
+    engine = create_engine("sqlite://")
+    AutopilotJob.__table__.create(engine)
+    AutopilotSuiteIteration.__table__.create(engine)
+    when = datetime(2026, 12, 13, tzinfo=timezone.utc)
+    with Session(engine, expire_on_commit=False) as session:
+        db = SimpleNamespace(add=session.add, get=AsyncMock(side_effect=session.get))
+        selection = AutopilotSuiteRequest(
+            provider="local_runner", device_name="Android", run_all_eligible=True, coverage_modules=["Notes"],
+            include_transaction_submissions=False,
+        )
+        for index, (job, outcomes) in enumerate([
+            ("notes", {"search": "blocked", "manifest": "failed", "new-note": "blocked"}),
+            ("different-build", {"unseen": "passed"}),
+            ("notes", {"search": "passed"}),
+        ]):
+            run_id = str(uuid4())
+            stamp = when + timedelta(minutes=index)
+            iteration = queued_suite_iteration(job, run_id, selection)
+            iteration.started_at = stamp
+            session.add(iteration)
+            session.flush()
+            latest = AutopilotSuiteResult(
+                job_id=job, run_id=run_id, provider="local_runner", device_name="Android",
+                status="partial", started_at=stamp.isoformat(), finished_at=stamp.isoformat(), duration_seconds=5,
+                tests=[{"test_id": key, "title": key, "status": value} for key, value in outcomes.items()],
+            )
+            await save_suite_iteration(db, job, run_id, "completed", result=latest)
+            assert iteration.summary["selection"]["coverage_modules"] == ["Notes"]
+            assert not iteration.summary["selection"]["include_transaction_submissions"]
+            session.commit()
+
+        class AsyncRows:
+            def __init__(self, rows):
+                self.rows = rows
+
+            async def __aiter__(self):
+                for row in self.rows:
+                    yield row
+
+            async def close(self):
+                self.rows.close()
+
+        db.stream_scalars = AsyncMock(side_effect=lambda query: AsyncRows(session.scalars(query)))
+        result = await latest_case_outcomes(
+            db, latest, {"search", "manifest", "new-note", "unseen"},
+        )
+        assert (result.passed_count, result.failed_count, result.deferred_count, result.remaining_count) == (1, 1, 1, 1)
+        assert result.status == "partial"
+        assert {case.test_id: case.status for case in result.tests} == {
+            "search": "passed", "manifest": "failed", "new-note": "blocked",
+        }
+    engine.dispose()
 
 
 async def test_queued_discovery_saves_sign_in_from_run_instructions(monkeypatch):

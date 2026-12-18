@@ -2148,6 +2148,23 @@ def test_loading_screen_accepts_a_real_safe_entry_point():
     assert AutopilotDiscoveryService._looks_like_loading_screen(screen) is False
 
 
+def test_rendered_app_controls_take_precedence_over_the_launcher_alias():
+    from app.schemas.autopilot import DiscoveredScreen
+
+    controls = AutopilotDiscoveryService.parse_controls(
+        '<hierarchy><node class="android.widget.Button" content-desc="More options" '
+        'clickable="true" enabled="true" bounds="[640,96][720,192]" /></hierarchy>'
+    )
+    screen = DiscoveredScreen(
+        screen_id="first", fingerprint="ready",
+        activity_name="org.example.notes.activities.SplashActivity.DefaultIcon",
+        controls=controls,
+    )
+
+    assert controls[0].risk == "safe"
+    assert AutopilotDiscoveryService._looks_like_loading_screen(screen) is False
+
+
 def test_loading_screen_keeps_a_scrollable_generic_flutter_root_incomplete():
     from app.schemas.autopilot import DiscoveredScreen
 

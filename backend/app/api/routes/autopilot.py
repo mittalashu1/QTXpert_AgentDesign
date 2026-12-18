@@ -112,6 +112,7 @@ from app.services.autopilot_test_data_workbook import (
 from app.services.autopilot_suite import AutopilotSuiteService
 from app.services.autopilot_suite_history import (
     get_suite_iteration,
+    latest_case_outcomes,
     list_suite_iterations,
     queued_suite_iteration,
     save_suite_iteration,
@@ -176,6 +177,7 @@ def _log_checkpoint_submission_rejection(
 
 _REPOSITORY_MATERIALIZATION_TASKS: set[str] = set()
 _ACTIVE_SUITE_RUNS: set[str] = set()
+_SUITE_CASES_CHECKED: dict[str, int] = {}
 
 
 def _suite_run_state(record: Optional[AutopilotJob]) -> Optional[AutopilotSuiteRunStatus]:
@@ -5775,10 +5777,10 @@ async def _discover_autopilot_target(
     record = await _safe_job_record(db, job_id, owner_id)
     stored_setup = getattr(record, "setup_profile", None) or job.get("setup_profile") or {}
     stored_modules = list(stored_setup.get("scope_modules") or [])
-    # An owned queued suite can narrow its crawl. A saved intake scope is
-    # retained here so the longer scan never invents a broader target.
+    # Only an owned queued suite can override the saved instructions.
+    explicit_scope = run_id is not None and (payload.full_application or payload.scope_modules)
     payload = payload.model_copy(update={
-        "scope_modules": stored_modules or (payload.scope_modules if run_id else []),
+        "scope_modules": payload.scope_modules if explicit_scope else stored_modules,
     })
     _ensure_runtime_operation_available(job, record, "start Runtime Discovery", owning_run_id=run_id)
     target_kind = str(job.get("target_kind") or "android")
@@ -5800,6 +5802,7 @@ async def _discover_autopilot_target(
             or continuation.full_uat_exploration != payload.full_uat_exploration
             or continuation.transaction_journey_mapping_requested != payload.include_transaction_journeys
             or continuation.skip_sign_in != payload.skip_sign_in
+            or continuation.discovery_modules is not None and continuation.discovery_modules != payload.scope_modules
         ):
             raise HTTPException(
                 status_code=409,
@@ -5924,6 +5927,7 @@ async def _discover_autopilot_target(
             raise HTTPException(status_code=409, detail="A newer discovery pass was saved. Refresh this run to continue from it.")
     result = result.model_copy(update={
         "transaction_journey_mapping_requested": payload.include_transaction_journeys,
+        "discovery_modules": payload.scope_modules,
         "skip_sign_in": payload.skip_sign_in,
     })
     # A transient provider failure (or a session stuck on Android system UI)
@@ -5939,6 +5943,8 @@ async def _discover_autopilot_target(
     if _discovery_is_ready_for_cases(result) or result.runtime_prompts:
         try:
             discovered_analysis = await service.load_analysis(job_id)
+            if run_id and payload.full_application and _discovery_is_ready_for_cases(result):
+                discovered_analysis = discovered_analysis.model_copy(update={"scope_modules": []})
             expanded_analysis = service.expand_discovered_coverage(discovered_analysis, persisted_discovery)
         except Exception:
             logger.warning("Autopilot runtime coverage expansion skipped job_id=%s", job_id, exc_info=True)
@@ -6612,9 +6618,19 @@ async def _execute_autopilot_suite(
                 db, settings, record, setup, include_authentication=not payload.skip_sign_in,
             )
         batch_progress = None
+        case_progress = None
         if run_id:
             async def batch_progress(partial: AutopilotSuiteResult) -> AutopilotSuiteResult | None:
                 return await _save_suite_run_progress(job_id, owner_id, run_id, partial, settings)
+
+            loop = asyncio.get_running_loop()
+
+            def remember_progress(count: int) -> None:
+                if run_id in _ACTIVE_SUITE_RUNS:
+                    _SUITE_CASES_CHECKED[run_id] = max(count, _SUITE_CASES_CHECKED.get(run_id, 0))
+
+            def case_progress(count: int) -> None:
+                loop.call_soon_threadsafe(remember_progress, count)
 
         result = await _run_suite_without_db_connection(
             db,
@@ -6626,6 +6642,7 @@ async def _execute_autopilot_suite(
             input_values=input_values,
             sensitive_input_keys=sensitive_input_keys,
             **({"on_batch_complete": batch_progress} if batch_progress else {}),
+            **({"on_case_progress": case_progress} if case_progress else {}),
             **_local_autopilot_options(record, payload, analysis_for_setup),
         )
     result = with_execution_evidence(result).model_copy(update={
@@ -6812,17 +6829,21 @@ async def _discover_for_queued_suite(
         "full_uat_exploration": explore_isolated_uat,
         "confirm_isolated_uat": explore_isolated_uat,
         "scope_modules": request.coverage_modules,
+        "full_application": request.full_application,
     })
     if not legacy_exploration and not request.coverage_modules:
         existing_record = await _safe_job_record(db, job_id, owner_id)
         existing_job = await _service(settings).load_job(job_id)
         saved = _record_discovery(existing_record, existing_job)
+        stored_modules = (getattr(existing_record, "setup_profile", None) or existing_job.get("setup_profile") or {}).get("scope_modules") or []
+        effective_modules = [] if request.full_application else stored_modules
         if (
             saved and saved.can_continue and saved.exploration_cursor
             and saved.provider == discovery_request.provider and saved.device_name == discovery_request.device_name
             and saved.local_runner_id == discovery_request.local_runner_id and saved.skip_sign_in == request.skip_sign_in
             and not saved.full_uat_exploration and not saved.observe_only
             and saved.transaction_journey_mapping_requested == discovery_request.include_transaction_journeys
+            and (saved.discovery_modules if saved.discovery_modules is not None else stored_modules) == effective_modules
         ):
             discovery_request = discovery_request.model_copy(update={"continuation_token": saved.exploration_cursor})
     cursors: set[str] = set()
@@ -6944,6 +6965,7 @@ async def _execute_queued_suite(
         logger.exception("Autopilot background suite interrupted job_id=%s", job_id)
     finally:
         _ACTIVE_SUITE_RUNS.discard(run_id)
+        _SUITE_CASES_CHECKED.pop(run_id, None)
 
     async with AsyncSessionLocal() as db:
         record = await _safe_job_record(db, job_id, owner_id)
@@ -7014,7 +7036,12 @@ async def get_autopilot_suite_run(
 ):
     owner_id = user.id
     await _require_owned_job(_service(settings), job_id, user, owner_id=owner_id)
-    return _suite_run_state(await _safe_job_record(db, job_id, owner_id))
+    run = _suite_run_state(await _safe_job_record(db, job_id, owner_id))
+    if run and run.status == "running":
+        return run.model_copy(update={
+            "cases_checked": max(run.completed_cases, _SUITE_CASES_CHECKED.get(run.run_id, 0)),
+        })
+    return run
 
 
 @router.get("/{job_id}/suite", response_model=AutopilotSuiteResult | None)
@@ -7446,6 +7473,7 @@ async def get_autopilot_report(
     if record is not None and record.suite_execution is not None:
         try:
             suite = AutopilotSuiteResult.model_validate(record.suite_execution)
+            suite = await latest_case_outcomes(db, suite, {test.id for test in analysis.tests})
         except ValueError:
             suite = None
     executions = await _execution_records_for_job(job_id, user, settings, db)

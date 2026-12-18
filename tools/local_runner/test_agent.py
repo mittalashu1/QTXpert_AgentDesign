@@ -103,6 +103,37 @@ class LocalRunnerProtocolTests(unittest.TestCase):
                 self.assertEqual(capabilities["appium:forceAppLaunch"], should_install)
                 self.assertEqual(adb.call_args.args[0], ["adb", "-s", "usb-device", "shell", "sha256sum", path])
 
+    def test_android_session_recovers_from_a_disabled_launcher_for_the_verified_apk(self):
+        manifest = {"device_name": "usb-device", "package_name": "com.example.app", "app_sha256": "a" * 64}
+        failed = {"status": "unknown error"}
+        started = {"value": {"sessionId": "binary-session", "capabilities": {
+            "appium:appPackage": "com.example.app",
+            "appium:appActivity": ".SplashActivity.Green",
+        }}}
+        disabled = "com.example.app.SplashActivity.Grey"
+        session = AndroidSession(MagicMock(), manifest, Path("app.apk"), "adb")
+
+        with (
+            patch.object(session, "_has_selected_apk", return_value=True),
+            patch.object(session, "_call", side_effect=[
+                failed, started, {"value": "com.example.app"}, {"value": ".MainActivity"},
+            ]) as appium_call,
+            patch("autopilot_android.subprocess.run", side_effect=[
+                MagicMock(stdout="No activity found\n"),
+                MagicMock(stdout="priority=0 preferredOrder=0\ncom.example.app/.SplashActivity.Green\n"),
+            ]) as adb,
+        ):
+            result = session.execute("newSession", {"capabilities": {"alwaysMatch": {"appium:appActivity": disabled}}})
+
+        self.assertEqual(session.session_id, "binary-session")
+        self.assertTrue(adb.call_args_list[0].args[0][-1].endswith("/" + disabled))
+        submitted = [entry.args[2]["capabilities"]["alwaysMatch"] for entry in appium_call.call_args_list[:2]]
+        self.assertEqual([entry["appium:appActivity"] for entry in submitted], [disabled, ".SplashActivity.Green"])
+        self.assertTrue(all(entry["appium:appPackage"] == "com.example.app" for entry in submitted))
+        self.assertEqual(result["value"]["capabilities"], {
+            "appium:appPackage": "com.example.app", "currentActivity": ".MainActivity",
+        })
+
     def test_lost_relay_responses_keep_the_session_and_never_repeat_a_device_action(self):
         first = {"command_id": "first", "name": "clickElement", "params": {"id": "continue"}}
         second = {"command_id": "second", "name": "getPageSource", "params": {}}

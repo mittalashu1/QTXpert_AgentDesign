@@ -1042,6 +1042,7 @@ class AutopilotDiscoveryRequest(AutopilotExecutionRequest):
     max_actions: int = Field(default=300, ge=0, le=300)
     observe_only: bool = False
     scope_modules: List[str] = Field(default_factory=list, exclude=True)
+    full_application: bool = Field(default=False, exclude=True)
     # Open exact transaction-module entry points to map screens/forms; the
     # discovery walker does not submit business actions from this flag.
     include_transaction_journeys: bool = True
@@ -1220,6 +1221,7 @@ class AutopilotDiscoveryResult(BaseModel):
     visited_screen_count: int = Field(default=0, ge=0)
     unvisited_edge_count: int = Field(default=0, ge=0)
     transaction_journey_mapping_requested: bool = False
+    discovery_modules: Optional[List[str]] = None
     skip_sign_in: bool = False
 
 
@@ -1242,6 +1244,7 @@ class AutopilotSuiteRequest(AutopilotExecutionRequest):
     run_all_eligible: bool = False
     discover_first: bool = False
     coverage_modules: List[str] = Field(default_factory=list, max_length=250)
+    full_application: bool = False
     # None preserves the transaction selection used by older clients.
     include_transaction_submissions: Optional[bool] = None
     # Required for explicit full_uat requests. Functional runs use the server's
@@ -1256,6 +1259,7 @@ class AutopilotSuiteRunStatus(BaseModel):
     updated_at: str
     completed_cases: int = 0
     remaining_cases: int = 0
+    cases_checked: int = Field(default=0, ge=0)
     error: Optional[str] = None
 
 
@@ -1309,6 +1313,20 @@ class AutopilotSuiteResult(BaseModel):
     unstarted_test_ids: List[str] = Field(default_factory=list, exclude=True)
 
 
+class AutopilotSuiteSelection(BaseModel):
+    """The repeatable case selection, with no device, credentials or URLs."""
+
+    test_ids: List[str] = Field(default_factory=list)
+    buckets: List[AutopilotTestBucket] = Field(default_factory=list)
+    prompt_only: bool = False
+    max_tests: int = 20
+    include_deferred: bool = True
+    execution_mode: AutopilotSuiteMode = "functional"
+    run_all_eligible: bool = False
+    coverage_modules: List[str] = Field(default_factory=list)
+    include_transaction_submissions: Optional[bool] = None
+
+
 class AutopilotSuiteIterationSummary(BaseModel):
     run_id: str
     job_id: str
@@ -1325,6 +1343,7 @@ class AutopilotSuiteIterationSummary(BaseModel):
     passed_count: int = 0
     failed_count: int = 0
     skipped_count: int = 0
+    selection: Optional[AutopilotSuiteSelection] = None
     error: Optional[str] = None
     case_result: Optional[AutopilotSuiteTestResult] = None
 

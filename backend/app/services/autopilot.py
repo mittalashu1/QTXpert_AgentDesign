@@ -2460,9 +2460,13 @@ class AutopilotPrototypeService:
                     stack.pop()
             offset += chunk_size
 
+        enabled_activities = [
+            record for record in activity_records
+            if record["attrs"].get("enabled", "true").casefold() != "false"
+        ]
         main_activity = next(
-            (record.get("component") for record in activity_records if record.get("main") and record.get("launcher")),
-            next(iter(activities), None),
+            (record["component"] for record in enabled_activities if record["main"] and record["launcher"]),
+            enabled_activities[0]["component"] if enabled_activities else None,
         )
         result: Dict[str, Any] = {
             "app_name": app_name,
