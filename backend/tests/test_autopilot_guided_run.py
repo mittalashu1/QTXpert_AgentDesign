@@ -86,9 +86,14 @@ def test_screen_grouping_retains_prompt_isolation_and_honors_module_selection():
         first, third, second, prompt,
     ]
     assert AutopilotSuiteService._screen_setup_count(first) == 2
-    assert AutopilotSuiteService._select_tests([first, second], AutopilotSuiteRequest(
+    startup_prompt = prompt.model_copy(update={
+        "journey": None, "bucket": "permissions", "runtime_prompt_id": "notification-permission",
+    })
+    cases = [first, second, startup_prompt]
+    assert AutopilotSuiteService._select_tests(cases, AutopilotSuiteRequest(
         coverage_modules=["Bill Payments"],
     )) == [first]
+    assert AutopilotSuiteService._select_tests(cases, AutopilotSuiteRequest()) == cases
 
 
 def test_explicit_transaction_omission_takes_precedence_over_the_allowlist():

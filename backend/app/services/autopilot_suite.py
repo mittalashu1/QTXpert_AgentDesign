@@ -929,7 +929,7 @@ class AutopilotSuiteService:
             # discard sibling affirmative/negative branches.
             and (request.prompt_only or not requested_buckets or test.bucket in requested_buckets)
             and (
-                not request.coverage_modules or test.runtime_prompt_id is not None
+                not request.coverage_modules
                 or matches_module(request.coverage_modules, test.journey, test.page_label)
             )
         ]
