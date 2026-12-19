@@ -198,6 +198,20 @@ type DiscoveredScreen = {
   screenshot_path?: string; page_source_path?: string; screenshot_asset_id?: string | null;
   page_source_asset_id?: string | null; controls: DiscoveredControl[];
 };
+
+const GENERIC_COVERAGE_LABELS = new Set([
+  "view", "imageview", "textview", "scrollview", "webview", "recyclerview", "edittext", "button",
+  "framelayout", "linearlayout", "relativelayout", "container", "mainactivity", "unknown", "untitled",
+]);
+
+function observedModuleName(screen: DiscoveredScreen) {
+  return [screen.journey?.trim(), screen.page_label?.trim()].find((label) => {
+    if (!label) return false;
+    const name = label.toLowerCase().replace(/^android\.(?:widget|view)\./, "").replace(/[\s#-]+/g, "");
+    return !GENERIC_COVERAGE_LABELS.has(name) && !/^(?:(?:observed)?(?:screen|page|journey)\d*|\d+)$/.test(name);
+  });
+}
+
 type RuntimePrompt = {
   prompt_id: string; kind: string; title?: string | null; observation_ref?: string | null;
   choices: Array<{
@@ -3099,7 +3113,7 @@ export default function AutopilotPage() {
     ? analysis?.target_url || targetUrl || "Add a website URL"
     : selectedApplicationName || analysis?.filename || `Choose an ${targetKind === "ios" ? "iOS IPA" : "Android APK"}`;
   const observedModules = Array.from(new Set(
-    (discovery?.screens || []).map((screen) => screen.journey || screen.page_label).filter((value): value is string => Boolean(value)),
+    (discovery?.screens || []).map(observedModuleName).filter((value): value is string => Boolean(value)),
   )).sort((left, right) => left.localeCompare(right));
   const analysisOutcomes = report?.metrics;
   const outcomeSummary = analysisOutcomes ? [
