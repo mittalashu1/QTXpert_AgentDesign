@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
-from fastapi import BackgroundTasks
+from fastapi import BackgroundTasks, HTTPException
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
@@ -14,7 +14,7 @@ from app.api.routes.autopilot import _run_suite_without_db_connection, _run_with
 from app.config import Settings
 from app.database.models.autopilot_job import AutopilotJob
 from app.database.models.autopilot_suite_iteration import AutopilotSuiteIteration
-from app.schemas.autopilot import AutopilotDiscoveryResult, AutopilotSuiteRequest, AutopilotSuiteResult, DiscoveredScreen
+from app.schemas.autopilot import AutopilotDiscoveryResult, AutopilotInputRequest, AutopilotSuiteRequest, AutopilotSuiteResult, DiscoveredScreen
 from app.services.autopilot_input_store import _fernet
 from app.services.autopilot_suite_history import (
     get_suite_iteration,
@@ -114,6 +114,82 @@ async def test_retry_updates_only_its_cases_in_the_same_analysis():
             "search": "passed", "manifest": "failed", "new-note": "blocked",
         }
     engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stop_applies_only_to_the_active_suite_iteration():
+    run_id = uuid4()
+    now = datetime.now(timezone.utc)
+    record = SimpleNamespace(
+        job_id="job", phase="running", status="analyzed", updated_at=now, stop_requested=False,
+        suite_run={"run_id": str(run_id), "status": "running", "updated_at": now.isoformat()},
+    )
+    db = SimpleNamespace(scalar=AsyncMock(return_value=record), commit=AsyncMock())
+    user = SimpleNamespace(id=uuid4())
+
+    with pytest.raises(HTTPException) as changed:
+        await autopilot.stop_autopilot_run(record.job_id, user, db, uuid4())
+    assert changed.value.status_code == 409
+    assert not record.stop_requested
+    db.commit.assert_not_awaited()
+
+    stopped = await autopilot.stop_autopilot_run(record.job_id, user, db, run_id)
+    assert stopped.state == "stopping" and stopped.run_id == str(run_id)
+    assert record.stop_requested and autopilot._suite_run_state(record).stop_requested
+    assert (await autopilot.stop_autopilot_run(record.job_id, user, db, run_id)).state == "stopping"
+    db.commit.assert_awaited_once()
+
+
+def test_execution_pauses_at_an_unverified_sign_in_checkpoint():
+    discovery = AutopilotDiscoveryResult(
+        job_id="job", provider="local_runner", status="partial", device_name="Android",
+        started_at="", finished_at="", duration_seconds=1, target_ready=True, interactive_surface_ready=True,
+        input_requests=[AutopilotInputRequest(
+            key="email", label="Email", category="credential", reason="Sign-in observed", input_hint="username",
+        )],
+        authenticated_surface_observed=False,
+    )
+    request = AutopilotSuiteRequest(run_all_eligible=True)
+
+    with pytest.raises(autopilot.AutopilotSignInRequired):
+        autopilot._require_verified_sign_in(discovery, request)
+    autopilot._require_verified_sign_in(discovery, request.model_copy(update={"skip_sign_in": True}))
+    autopilot._require_verified_sign_in(discovery.model_copy(update={"authenticated_surface_observed": True}), request)
+    autopilot._require_verified_sign_in(discovery.model_copy(update={"input_requests": []}), request)
+
+
+@pytest.mark.asyncio
+async def test_discovery_sign_in_checkpoint_never_starts_the_queued_cases(monkeypatch):
+    run_id = str(uuid4())
+    owner_id = uuid4()
+    evidence = AutopilotDiscoveryResult(
+        job_id="job", provider="local_runner", status="partial", device_name="Android",
+        started_at="", finished_at="", duration_seconds=1, checkpoint_message="The test account needs an updated sign-in.",
+    )
+    record = SimpleNamespace(
+        suite_run={"run_id": run_id, "status": "queued", "updated_at": datetime.now(timezone.utc).isoformat()},
+        stop_requested=False, suite_execution=None,
+    )
+    db = SimpleNamespace(scalar=AsyncMock(return_value=record), commit=AsyncMock())
+
+    @asynccontextmanager
+    async def session():
+        yield db
+
+    execute_cases = AsyncMock()
+    save_iteration = AsyncMock()
+    monkeypatch.setattr(autopilot, "AsyncSessionLocal", session)
+    monkeypatch.setattr(autopilot, "_safe_job_record", AsyncMock(return_value=record))
+    monkeypatch.setattr(autopilot, "_discover_for_queued_suite", AsyncMock(side_effect=autopilot.AutopilotSignInRequired(evidence)))
+    monkeypatch.setattr(autopilot, "_execute_autopilot_suite", execute_cases)
+    monkeypatch.setattr(autopilot, "save_suite_iteration", save_iteration)
+
+    await autopilot._run_queued_suite("job", owner_id, run_id, AutopilotSuiteRequest(discover_first=True), None)
+
+    execute_cases.assert_not_awaited()
+    assert record.suite_run["status"] == "waiting_for_input"
+    assert record.suite_run["error"] == evidence.checkpoint_message
+    assert save_iteration.await_args.args[3] == "waiting_for_input"
 
 
 async def test_queued_discovery_saves_sign_in_from_run_instructions(monkeypatch):

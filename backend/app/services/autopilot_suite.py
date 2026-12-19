@@ -31,6 +31,7 @@ from app.schemas.autopilot import (
     RuntimePromptObservation,
 )
 from app.services.autopilot import AutopilotPrototypeService
+from app.services.autopilot_stop import check_stop_requested, stop_requested as operator_stop_requested
 from app.services.appium_compat import (
     activate_verified_target_surface,
     enter_observed_text,
@@ -161,6 +162,8 @@ class AutopilotSuiteService:
         combined = None
         previous_pending: set[str] | None = None
         while True:
+            if combined is None:
+                check_stop_requested()
             already_checked = combined.executed_count if combined else 0
 
             def case_progress(batch_checked: int) -> None:
@@ -175,7 +178,9 @@ class AutopilotSuiteService:
             result = result.model_copy(update={"execution_mode": request.execution_mode})
             combined = result if combined is None else self._merge_batches(combined, result)
             pending = set(result.unstarted_test_ids)
-            if not pending or (previous_pending is not None and not pending < previous_pending):
+            if operator_stop_requested() or result.sign_in_required or not pending or (
+                previous_pending is not None and not pending < previous_pending
+            ):
                 return combined.model_copy(update={
                     "duration_seconds": round(time.perf_counter() - started, 2),
                 })
@@ -415,7 +420,7 @@ class AutopilotSuiteService:
                 all_prompt_results: list[AutopilotSuiteTestResult] = []
                 changed_discovery = False
                 prompt_limit = 64
-                while pending_tests and len(executed_ids) < prompt_limit:
+                while pending_tests and len(executed_ids) < prompt_limit and not operator_stop_requested():
                     wave = pending_tests[: prompt_limit - len(executed_ids)]
                     scheduled_runtime.update({test.test_id: test for test in wave})
                     unrun = pending_tests[len(wave):]
@@ -629,8 +634,11 @@ class AutopilotSuiteService:
 
         results = static_results + results
         result_map = {item.test_id: item for item in results}
+        sign_in_required = not request.skip_sign_in and not request.prompt_only and any(
+            item.status == "blocked" and self._sign_in_blocker(item.error) for item in results
+        )
         unstarted = []
-        if paused_between_cases.is_set():
+        if paused_between_cases.is_set() or operator_stop_requested() or sign_in_required:
             unstarted = [test.test_id for test in runtime_candidates if test.test_id not in result_map]
             remaining_count = len(unstarted)
         deferred_map = {item.test_id: item for item in deferred_results}
@@ -676,7 +684,19 @@ class AutopilotSuiteService:
             discovery_update=discovery_update,
             remaining_count=remaining_count,
             unstarted_test_ids=unstarted,
+            sign_in_required=sign_in_required,
         )
+
+    @staticmethod
+    def _sign_in_blocker(error: str | None) -> bool:
+        message = (error or "").casefold()
+        return any(reason in message for reason in (
+            "rejected the saved uat sign-in details",
+            "remained on the observed sign-in screen after one submission",
+            "approved saved credentials are unavailable",
+            "could not verify a signed-in screen",
+            "approved saved sign-in inputs are required",
+        ))
 
     def _replay_observed_entry_prompt_path(
         self,
@@ -1632,7 +1652,7 @@ class AutopilotSuiteService:
             target_foreground_failure: str | None = None
 
             for test_index, test in enumerate(execution_tests):
-                if stop_requested is not None and stop_requested.is_set():
+                if operator_stop_requested() or (stop_requested is not None and stop_requested.is_set()):
                     break
                 if paused_between_cases is not None and case_start_deadline is not None:
                     if results and time.perf_counter() >= case_start_deadline:
@@ -2071,6 +2091,8 @@ class AutopilotSuiteService:
                     status,
                     max(0, round((time.perf_counter() - test_started) * 1000)),
                 )
+                if not request.skip_sign_in and not request.prompt_only and status == "blocked" and self._sign_in_blocker(error):
+                    break
                 if local_interruption and paused_between_cases is not None:
                     # The interrupted action might have run. Keep its case
                     # blocked and let the next session run only untouched cases.

@@ -68,6 +68,8 @@ const activityLabels = {
   waiting_for_input: "Input required",
   completed: "Complete",
   failed: "Interrupted",
+  stopping: "Stopping",
+  stopped: "Stopped",
 };
 
 function buildWorkspaceNotices(data?: DashboardSummary): WorkspaceNotice[] {
@@ -145,11 +147,11 @@ export default function AppLayout() {
     refetchOnWindowFocus: "always",
     refetchOnReconnect: "always",
     refetchInterval: (query) => (
-      ["analyzing", "discovering", "queued", "running"].includes(query.state.data?.state || "") ? 4000 : 10000
+      ["analyzing", "discovering", "queued", "running", "stopping"].includes(query.state.data?.state || "") ? 4000 : 10000
     ),
   });
   const activity = activityQuery.data;
-  const activityBusy = activity && ["analyzing", "discovering", "queued", "running"].includes(activity.state);
+  const activityBusy = activity && ["analyzing", "discovering", "queued", "running", "stopping"].includes(activity.state);
   const activityProgress = activity?.percent != null
     ? `${activity.percent}%`
     : activity?.total_cases

@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, JSON, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, false
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -68,6 +68,7 @@ class AutopilotJob(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # compatibility with existing clients and dashboards.
     phase: Mapped[str] = mapped_column(String(40), nullable=False, default="draft", server_default="draft")
     progress: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    stop_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     analysis: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     discovery: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)

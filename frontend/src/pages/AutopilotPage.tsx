@@ -28,7 +28,7 @@ import {
   AutopilotRequestUnconfirmed, isTemporaryAutopilotError, readAutopilotWithRetry, startAutopilotOperation,
 } from "@/services/autopilotConnection";
 import type { UploadProgress } from "@/services/uploadRequest";
-import { DocumentContext } from "@/types/domain";
+import { AutopilotActivity, DocumentContext } from "@/types/domain";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
 import RepositoryDocumentsPicker from "@/components/RepositoryDocumentsPicker";
 import RepositoryAssetPicker from "@/components/RepositoryAssetPicker";
@@ -135,7 +135,7 @@ type ProviderStatus = {
   recommended_provider: Provider;
 };
 type AnalysisJob = {
-  job_id: string; filename: string; status: "uploaded" | "analyzing" | "waiting_for_input" | "analyzed" | "failed" | "superseded";
+  job_id: string; filename: string; status: "uploaded" | "analyzing" | "waiting_for_input" | "analyzed" | "failed" | "superseded" | "stopped";
   target_kind?: TargetKind; target_url?: string | null; profile_id?: string; report_tab_key?: string; surface_key?: string; surface_identity?: string; surface_version?: number; repository_asset_id?: string | null; stage: string; progress: number; context?: string; document_asset_ids?: string[]; document_analysis_run_id?: string | null; artifact_available?: boolean; error?: string; analysis?: Analysis | null;
   checkpoint_stage?: string; checkpoint_message?: string | null; input_requests?: AutopilotInputRequest[];
   phase?: WorkflowPhase; phase_updated_at?: string | null; generation_plan?: GenerationPlan | null;
@@ -247,7 +247,8 @@ type SuiteTestResult = {
   journey?: string | null; page_label?: string | null; page_url?: string | null;
 };
 type SuiteRunStatus = {
-  run_id: string; status: "queued" | "running" | "completed" | "failed";
+  run_id: string; status: "queued" | "running" | "completed" | "failed" | "stopped" | "waiting_for_input";
+  stop_requested?: boolean;
   request_id?: string | null;
   activity?: "discovery" | "execution";
   updated_at: string; completed_cases: number; remaining_cases: number; cases_checked?: number; error?: string | null;
@@ -1230,6 +1231,9 @@ export default function AutopilotPage() {
     refetchInterval: androidProvider === "local_runner" ? 15000 : false,
   });
   const [busy, setBusy] = useState(false);
+  const [analysisJobInProgress, setAnalysisJobInProgress] = useState<string | null>(null);
+  const [stopBusy, setStopBusy] = useState(false);
+  const [stopReceipt, setStopReceipt] = useState<{ jobId: string; runId: string | null } | null>(null);
   const [analysisProgress, setAnalysisProgress] = useState(0);
   const [analysisStage, setAnalysisStage] = useState("");
   const [artifactAvailable, setArtifactAvailable] = useState(true);
@@ -1285,6 +1289,8 @@ export default function AutopilotPage() {
     setSuite(null);
     setSuiteRequest(null);
     setSuiteProgress(null);
+    setAnalysisJobInProgress(null);
+    setStopReceipt(null);
     loadedSuiteRunId.current = null;
     resumedDiscovery.current = null;
     setSuiteDefects([]);
@@ -1485,6 +1491,8 @@ export default function AutopilotPage() {
 
   const applyJob = useCallback((job: AnalysisJob) => {
     if (activeProjectId.current !== selectedProjectId) return;
+    if (job.status === "uploaded" || job.status === "analyzing") setAnalysisJobInProgress(job.job_id);
+    else setAnalysisJobInProgress((current) => current === job.job_id ? null : current);
     setAnalysisProgress(job.progress); setAnalysisStage(job.stage);
     if (instructionsJobId.current !== job.job_id) {
       instructionsJobId.current = job.job_id;
@@ -1517,6 +1525,10 @@ export default function AutopilotPage() {
     setApplicationMap(job.application_map || job.analysis?.application_map || null);
     if (job.analysis?.scope?.sources) setContextSources(job.analysis.scope.sources);
     setArtifactAvailable(job.artifact_available !== false);
+    if (job.status === "stopped") {
+      setContextNotice("Analysis stopped.");
+      return;
+    }
     if (job.status === "failed") {
       // A failed/latest job has no valid report. Remove any prior completed
       // result before surfacing its actionable error so a refresh cannot make
@@ -1575,6 +1587,7 @@ export default function AutopilotPage() {
         setError("");
         clearReconnecting("analysis");
         applyJob(job);
+        if (job.status === "stopped") return job;
         if (job.status === "failed") throw new TerminalAutopilotJobError(job.error || "Autopilot analysis failed");
         if (["analyzed", "waiting_for_input", "superseded"].includes(job.status) && job.analysis) return job;
       } catch (err) {
@@ -1787,7 +1800,9 @@ export default function AutopilotPage() {
           setSuiteProgress(null);
           setSuiteRequest((current) => current?.jobId === jobId ? null : current);
           if (job.status === "fulfilled") applyJob(job.value.data);
-          if (run?.error) setError(run.error);
+          if (run?.status === "stopped") setContextNotice("Run stopped. Completed cases and evidence are saved.");
+          else if (run?.status === "waiting_for_input") setContextNotice(run.error || "Sign-in is required to continue.");
+          else if (run?.error) setError(run.error);
           await Promise.all([refreshSuiteDefects(jobId), refreshReport(jobId), refreshWorkflow(jobId)]);
         }
         connectionFailures = 0;
@@ -1824,7 +1839,7 @@ export default function AutopilotPage() {
 
   const restoredDiscoveryActive = Boolean(
     analysis && workspaceActivity?.job_id === analysis.job_id
-    && !workspaceActivity.run_id && workspaceActivity.state === "discovering",
+    && !workspaceActivity.run_id && ["discovering", "stopping"].includes(workspaceActivity.state),
   );
   useEffect(() => {
     const jobId = analysis?.job_id;
@@ -2432,6 +2447,7 @@ export default function AutopilotPage() {
     }
     if (suiteBusy || discoveryBusy) return;
     setScopeExpanded(false);
+    setStopReceipt(null);
     setDiscoveryBusy(true);
     setDiscoveryError("");
     setError("");
@@ -2541,7 +2557,7 @@ export default function AutopilotPage() {
   };
   const continueFirstPass = async (job: AnalysisJob, selectedTarget: ExecutionTarget) => {
     const analysis = job.analysis;
-    if (!analysis || job.status === "superseded") return;
+    if (!analysis || job.status === "superseded" || job.status === "stopped") return;
     const requests = concreteCheckpointRequests(job.input_requests?.length ? job.input_requests : analysis.input_requests);
     if (job.status === "waiting_for_input" && requests.some(isBlockingCheckpoint)) return;
     const phase = job.phase || analysis.phase;
@@ -2657,6 +2673,7 @@ export default function AutopilotPage() {
       && selectedTarget.target_kind !== "web" && !discovery?.skip_sign_in);
     const executionMode: SuiteMode = options.repeat?.execution_mode
       || (options.scopedSmoke ? "safe_navigation" : "functional");
+    setStopReceipt(null);
     setSuiteBusy(true); setError("");
     const stopKeepalive = startAutopilotKeepalive();
     const executingProjectId = selectedProjectId;
@@ -2945,13 +2962,48 @@ export default function AutopilotPage() {
     ? pairedRunners.flatMap((runner) => runner.last_seen_at ? [runner.last_seen_at] : []).sort().at(-1)
     : undefined;
   const suiteActive = Boolean(suiteProgress && suiteProgress.jobId === analysis?.job_id);
-  const deviceWorkBusy = busy || resumeBusy || discoveryBusy || restoredDiscoveryActive || suiteBusy || suiteActive || smokeBusy;
+  const currentJobId = analysisJobInProgress || analysis?.job_id || requestedJobId;
+  const currentActivity = workspaceActivity && (!currentJobId || currentJobId === workspaceActivity.job_id) ? workspaceActivity : null;
+  const activeActivity = currentActivity && ["queued", "analyzing", "discovering", "running", "stopping"].includes(currentActivity.state)
+    ? currentActivity : null;
+  const stopTarget = suiteProgress && suiteActive
+    ? { jobId: suiteProgress.jobId, runId: suiteProgress.run_id }
+    : activeActivity ? { jobId: activeActivity.job_id, runId: activeActivity.run_id } : null;
+  const stopping = Boolean(stopTarget && (activeActivity?.state === "stopping"
+    || (suiteActive && suiteProgress?.stop_requested)
+    || (stopReceipt?.jobId === stopTarget.jobId && stopReceipt.runId === stopTarget.runId)));
+  const deviceWorkBusy = busy || resumeBusy || discoveryBusy || restoredDiscoveryActive || suiteBusy || suiteActive || smokeBusy || Boolean(activeActivity);
+  const stopRun = async () => {
+    if (!stopTarget || stopBusy || stopping) return;
+    setStopBusy(true);
+    try {
+      const { data } = await apiClient.post<AutopilotActivity>(`/autopilot/${stopTarget.jobId}/stop`, null, {
+        params: { run_id: stopTarget.runId || undefined }, timeout: 15000,
+      });
+      if (data.state === "stopping") setStopReceipt(stopTarget);
+      else setContextNotice("Run stopped. Completed results are saved.");
+    } catch (err) {
+      if (isTemporaryAutopilotError(err)) {
+        setContextNotice("The stop request could not be confirmed. Checking the saved run status.");
+      } else {
+        setContextNotice(readableError(err, "Could not stop this run"));
+      }
+    } finally {
+      setStopBusy(false);
+      void queryClient.invalidateQueries({ queryKey: ["autopilot-activity", selectedProjectId] });
+    }
+  };
   const executionUnavailable = deviceWorkBusy || Boolean(runtimeTargetIssue) || !artifactAvailable;
   const canContinueDiscovery = Boolean(discovery?.can_continue && discovery.exploration_cursor
     && discovery.provider === currentExecutionTarget?.provider && discovery.device_name === currentExecutionTarget.device_name
     && (discovery.local_runner_id ?? null) === currentExecutionTarget.local_runner_id
     && Boolean(discovery.transaction_journey_mapping_requested) === !runSafeSmokeOnly);
-  const reportPending = report?.recommendation === "PENDING";
+  const releaseDecision = deviceWorkBusy || currentActivity?.state === "waiting_for_input" || currentActivity?.state === "stopped"
+    ? "PENDING" : report?.recommendation ?? "PENDING";
+  const reportPending = releaseDecision === "PENDING";
+  const releaseRationale = deviceWorkBusy ? "The release decision is pending until this run concludes."
+    : report?.recommendation === releaseDecision ? report.rationale
+    : "The release decision is pending until the run can be completed.";
   const effectivePlan = generationPlan || analysis?.generation_plan || null;
   const effectiveApplicationMap = applicationMap || analysis?.application_map || null;
   const workflowPhase: WorkflowPhase = analysis?.phase
@@ -3049,6 +3101,15 @@ export default function AutopilotPage() {
   const observedModules = Array.from(new Set(
     (discovery?.screens || []).map((screen) => screen.journey || screen.page_label).filter((value): value is string => Boolean(value)),
   )).sort((left, right) => left.localeCompare(right));
+  const analysisOutcomes = report?.metrics;
+  const outcomeSummary = analysisOutcomes ? [
+    `${analysisOutcomes.passed_count} passed`,
+    `${analysisOutcomes.failed_count} failed`,
+    `${analysisOutcomes.blocked_count} blocked`,
+    `${analysisOutcomes.skipped_count} skipped`,
+    `${Math.max(0, analysisOutcomes.designed_test_cases - analysisOutcomes.passed_count
+      - analysisOutcomes.failed_count - analysisOutcomes.blocked_count - analysisOutcomes.skipped_count)} not run`,
+  ].join(" · ") : null;
   const moduleOptions = [...new Set([...observedModules, ...(analysis?.scope_modules || [])])];
   const previousRuns = useQuery({
     queryKey: ["autopilot-repeat-selection", analysis?.job_id, suite?.run_id],
@@ -3311,9 +3372,10 @@ export default function AutopilotPage() {
     {(busy || deviceWorkBusy) && <Paper variant="outlined" role="status" aria-live="polite" sx={{ p: 2 }}>
       <Stack direction="row" spacing={1.25} alignItems="center">
         <CircularProgress size={19} />
-        <Box>
+        <Box sx={{ flex: 1 }}>
           <Typography fontWeight={750}>
-            {uploadProgress?.phase === "uploading" ? "Uploading app build"
+            {stopping ? "Stopping the run"
+              : uploadProgress?.phase === "uploading" ? "Uploading app build"
               : uploadProgress?.phase === "saving" ? "Saving app build"
               : busy && analysisStage === "reconnecting" ? "Checking for the saved analysis"
               : suiteActive && suiteProgress?.status === "queued" ? "Run queued"
@@ -3324,7 +3386,8 @@ export default function AutopilotPage() {
               : suiteBusy ? "Starting execution" : "Analyzing the target"}
           </Typography>
           <Typography variant="body2" color="text.secondary">
-            {uploadProgress?.phase === "uploading" && uploadProgress.percent != null
+            {stopping ? "The current step can finish before the run stops."
+              : uploadProgress?.phase === "uploading" && uploadProgress.percent != null
               ? `${uploadProgress.percent}% uploaded`
               : uploadProgress || (busy && analysisStage === "reconnecting") ? targetName
               : suiteActive && suiteProgress?.activity === "execution" && suiteProgress.cases_checked
@@ -3335,6 +3398,8 @@ export default function AutopilotPage() {
               : targetName}
           </Typography>
         </Box>
+        {stopTarget && <Button color="error" size="small" variant="outlined" disabled={stopBusy || stopping}
+          onClick={() => void stopRun()} sx={{ flexShrink: 0 }}>Stop run</Button>}
       </Stack>
     </Paper>}
     {analysis && !deviceWorkBusy && !busy && <Paper component="section" aria-labelledby="autopilot-review-title"
@@ -3658,7 +3723,9 @@ export default function AutopilotPage() {
             id="autopilot-report"
             title="Test & audit report"
             icon={<FactCheckOutlinedIcon fontSize="small" />}
-            action={<Chip size="small" label={`RELEASE: ${report.recommendation.replaceAll("_", "-")}`} color={report.recommendation === "NO_GO" ? "error" : reportPending ? "info" : "warning"} sx={{ fontWeight: 800 }} />}
+            action={<Chip size="small" label={`Release ${releaseDecision.replaceAll("_", "-")}`}
+              color={releaseDecision === "NO_GO" ? "error" : reportPending ? "info" : releaseDecision === "GO" ? "success" : "warning"}
+              sx={{ fontWeight: 800 }} />}
             expanded={resultSections["autopilot-report"] || false}
             onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-report": expanded }))}
           >
@@ -3669,12 +3736,13 @@ export default function AutopilotPage() {
                 </Typography>
                 <Tooltip title="Delete this report"><IconButton size="small" color="error" aria-label="Delete this Test and Audit Report" onClick={() => setDeleteReportOpen(true)} disabled={busy || deleteReportBusy}><CloseRoundedIcon /></IconButton></Tooltip>
               </Stack>
-              <Alert severity={report.recommendation === "NO_GO" ? "error" : reportPending ? "info" : "warning"} sx={{ mt: 2 }}><b>{report.recommendation.replaceAll("_", "-")}</b> — {report.rationale}</Alert>
-              {suite && report?.metrics && <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-                Latest outcomes across iterations · {report.metrics.passed_count} passed · {report.metrics.failed_count} failed · {report.metrics.blocked_count} blocked
-              </Typography>}
-              {reportPending ? <ResultDisclosure id="autopilot-report-pending" title="Assessment status" meta="Pending"><Typography variant="body2" color="text.secondary">Run outcomes appear in the coverage summary after execution.</Typography></ResultDisclosure>
-                : <Button sx={{ mt: 1.5 }} onClick={() => scrollToSection("autopilot-test-coverage")}>View cases and outcomes</Button>}
+              <Alert severity={releaseDecision === "NO_GO" ? "error" : reportPending ? "info" : releaseDecision === "GO" ? "success" : "warning"} sx={{ mt: 2 }}>
+                {releaseRationale}
+              </Alert>
+              <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+                Saved outcomes across iterations · {outcomeSummary}
+              </Typography>
+              <Button sx={{ mt: .5 }} onClick={() => scrollToSection("autopilot-test-coverage")}>View cases and outcomes</Button>
               {(report.evidence_assets || []).length > 0 && <Box component="details" id="autopilot-report-evidence" data-autopilot-section="autopilot-report-evidence" sx={{ mt: 1.5, p: 1.25, border: "1px solid", borderColor: "divider", borderRadius: 2, bgcolor: "action.hover", scrollMarginTop: 16, "& > summary::-webkit-details-marker": { display: "none" } }}>
                 <Stack component="summary" direction="row" spacing={.75} alignItems="center" sx={{ cursor: "pointer", listStyle: "none" }}><Typography variant="subtitle2" fontWeight={800} sx={{ flex: 1 }}>Evidence</Typography><Chip size="small" label={`${(report.evidence_assets || []).length} assets`} variant="outlined" /><ExpandMoreRoundedIcon fontSize="small" color="action" /></Stack>
                 <Stack id="autopilot-report-evidence-list" direction="row" spacing={.5} useFlexGap flexWrap="wrap" sx={{ mt: .9, scrollMarginTop: 16 }}>
@@ -3743,18 +3811,21 @@ export default function AutopilotPage() {
             </CardContent>
           </ResultSection>}
 
-          {(analysis.warnings.length > 0 || analysis.release_risks.length > 0) && <ResultDisclosure
-            id="autopilot-analysis-notes" title="Analysis notes">
+          <ResultDisclosure id="autopilot-analysis-notes" title="Analysis outcome">
             <Stack spacing={.65}>
-              {analysis.warnings.map((warning) => <Typography key={warning} variant="body2">{warning}</Typography>)}
-              {analysis.release_risks.length > 0 && <>
-                <Typography variant="subtitle2" sx={{ mt: .5 }}>Initial release risks</Typography>
-                <Box component="ul" sx={{ my: 0, pl: 2.5 }}>
-                  {analysis.release_risks.map((risk) => <Typography component="li" key={risk} variant="body2">{risk}</Typography>)}
-                </Box>
-              </>}
+              <Typography variant="body2"><strong>Scope</strong> · {analysis.scope_modules?.join(", ") || "Entire app"}</Typography>
+              <Typography variant="body2"><strong>Observed coverage</strong> · {discovery
+                ? `${discovery.screen_count} screens${observedModules.length ? ` across ${observedModules.join(", ")}` : ""}`
+                : "Runtime discovery pending"}</Typography>
+              <Typography variant="body2"><strong>Cases</strong> · {analysis.tests.length} designed{outcomeSummary ? ` · ${outcomeSummary}` : " · Execution pending"}</Typography>
+              {effectiveApplicationMap?.login_observed && !discovery?.authenticated_surface_observed &&
+                <Typography variant="body2"><strong>Open item</strong> · Sign-in needs verification before authenticated journeys can be covered.</Typography>}
+              {checkpointWaiting && pendingCheckpointRequests.some((item) => item.category !== "credential") &&
+                <Typography variant="body2"><strong>Open item</strong> · Review the required Test Data to continue the blocked journeys.</Typography>}
+              {discovery?.target_ready === false &&
+                <Typography variant="body2"><strong>Open item</strong> · The test device did not reach the app. See Discovery evidence.</Typography>}
             </Stack>
-          </ResultDisclosure>}
+          </ResultDisclosure>
           <ResultSection
             id="autopilot-app-intelligence"
             title="Application details"

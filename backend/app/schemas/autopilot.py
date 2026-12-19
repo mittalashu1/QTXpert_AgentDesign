@@ -703,7 +703,8 @@ class AutopilotSurface(BaseModel):
 class AutopilotJobStatus(BaseModel):
     job_id: str
     filename: str
-    status: Literal["uploaded", "analyzing", "waiting_for_input", "analyzed", "failed", "superseded"]
+    status: Literal["uploaded", "analyzing", "waiting_for_input", "analyzed", "failed", "superseded", "stopped"]
+    stop_requested: bool = False
     target_kind: AutopilotTargetKind = "android"
     target_url: Optional[str] = None
     profile_id: str = "uae_fintech"
@@ -1257,7 +1258,8 @@ class AutopilotSuiteRequest(AutopilotExecutionRequest):
 class AutopilotSuiteRunStatus(BaseModel):
     run_id: str
     request_id: Optional[str] = None
-    status: Literal["queued", "running", "completed", "failed"]
+    status: Literal["queued", "running", "completed", "failed", "stopped", "waiting_for_input"]
+    stop_requested: bool = False
     activity: Literal["discovery", "execution"] = "execution"
     updated_at: str
     completed_cases: int = 0
@@ -1269,7 +1271,7 @@ class AutopilotSuiteRunStatus(BaseModel):
 class AutopilotActivityStatus(BaseModel):
     job_id: str
     run_id: Optional[str] = None
-    state: Literal["analyzing", "discovering", "queued", "running", "waiting_for_input", "completed", "failed"]
+    state: Literal["analyzing", "discovering", "queued", "running", "waiting_for_input", "completed", "failed", "stopping", "stopped"]
     percent: Optional[int] = None
     cases_checked: Optional[int] = None
     total_cases: Optional[int] = None
@@ -1322,6 +1324,7 @@ class AutopilotSuiteResult(BaseModel):
     discovery_update: Optional[AutopilotDiscoveryResult] = Field(default=None, exclude=True)
     continuation_token: Optional[str] = None
     remaining_count: int = Field(default=0, ge=0)
+    sign_in_required: bool = False
     unstarted_test_ids: List[str] = Field(default_factory=list, exclude=True)
 
 
@@ -1343,7 +1346,7 @@ class AutopilotSuiteIterationSummary(BaseModel):
     run_id: str
     job_id: str
     iteration: int
-    status: Literal["queued", "running", "completed", "failed"]
+    status: Literal["queued", "running", "completed", "failed", "stopped", "waiting_for_input"]
     outcome: Optional[Literal["passed", "failed", "partial", "blocked"]] = None
     execution_mode: AutopilotSuiteMode = "functional"
     provider: AutopilotProvider

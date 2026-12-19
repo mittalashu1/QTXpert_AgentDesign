@@ -136,7 +136,9 @@ async def latest_case_outcomes(
     if current_case_ids.difference(outcomes):
         query = (
             select(iteration.result["tests"])
-            .where(iteration.job_id == latest.job_id, iteration.status.in_(["completed", "failed"]))
+            .where(iteration.job_id == latest.job_id, iteration.status.in_([
+                "completed", "failed", "stopped", "waiting_for_input",
+            ]))
             .order_by(iteration.started_at.desc(), iteration.run_id.desc())
         )
         rows = await db.stream_scalars(query.execution_options(yield_per=10))
