@@ -207,16 +207,18 @@ async def test_autopilot_start_reuses_plan_test_data_and_runtime_credentials(mon
     ], requests)
     monkeypatch.setattr(autopilot, "_safe_job_record", AsyncMock(return_value=current))
     service = SimpleNamespace(update_job=AsyncMock())
+    request_id = UUID(int=5)
 
     await autopilot._save_initial_autopilot_inputs(
         db=db, settings=settings, service=service, job_id=current.job_id, owner_id=owner_id,
         initial_inputs=[], save_for_reuse=True, reuse_existing_test_data=True, safe_authentication_approved=True,
-        execution_mode="functional", saved_run_instructions=None,
+        execution_mode="functional", saved_run_instructions=None, analysis_request_id=request_id,
     )
 
     prior_rows = {row.input_key: row for row in rows if row.job_id == previous.job_id}
     new_rows = {row.input_key: row for row in rows if row.job_id == current.job_id}
     assert current.setup_profile["safe_authentication_approved"] is True
+    assert current.setup_profile["analysis_request_id"] == str(request_id)
     assert current.setup_profile["input_decisions"] == dict.fromkeys(plaintext, "reuse")
     for key, request in requests.items():
         assert new_rows[key].source == request.source

@@ -429,7 +429,8 @@ class UploadRepositoryService:
         if category:
             query = query.where(UploadedAsset.category == category)
         if extension:
-            query = query.where(UploadedAsset.extension == extension.lower().lstrip("."))
+            extensions = [item.strip().lower().lstrip(".") for item in extension.split(",") if item.strip()]
+            query = query.where(UploadedAsset.extension.in_(extensions))
         if project_id:
             query = query.where(UploadedAsset.project_id == project_id)
         result = await db.scalars(query.order_by(UploadedAsset.created_at.desc()).limit(limit))

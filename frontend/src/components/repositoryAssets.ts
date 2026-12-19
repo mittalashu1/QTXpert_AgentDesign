@@ -69,8 +69,8 @@ export function useRepositoryAssets({
     queryKey: [cacheKey, projectId, normalizedCategories, normalizedExtensions, normalizedExcludedCategories, normalizedExcludedSources],
     queryFn: () => uploadsApi.list({
       project_id: projectId || undefined,
-      ...(normalizedCategories.length === 1 && !normalizedExtensions.length ? { category: normalizedCategories[0] } : {}),
-      ...(normalizedExtensions.length === 1 && !normalizedCategories.length ? { extension: normalizedExtensions[0] } : {}),
+      ...(normalizedCategories.length === 1 ? { category: normalizedCategories[0] } : {}),
+      ...(normalizedExtensions.length ? { extension: normalizedExtensions.join(",") } : {}),
     }).then((response) => response.data),
     enabled: Boolean(projectId) && enabled,
   });

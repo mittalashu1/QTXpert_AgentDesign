@@ -1,4 +1,5 @@
 import { apiClient } from "@/services/apiClient";
+import { postUpload } from "@/services/uploadRequest";
 import {
   GenerationRun,
   GenerationRunSummary,
@@ -202,10 +203,7 @@ export const uploadsApi = {
     if (projectId) form.append("project_id", projectId);
     if (options?.sourceModule) form.append("source_module", options.sourceModule);
     if (options?.category) form.append("category", options.category);
-    return apiClient.post<UploadedAsset>("/uploads", form, {
-      headers: { "Content-Type": "multipart/form-data" },
-      timeout: 300000,
-    });
+    return postUpload<UploadedAsset>("/uploads", form);
   },
   download: (id: string) => apiClient.get(`/uploads/${id}/content`, { responseType: "blob" }),
   remove: (id: string) => apiClient.delete(`/uploads/${id}`),

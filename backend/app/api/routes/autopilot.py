@@ -1466,6 +1466,7 @@ async def _save_initial_autopilot_inputs(
     execution_mode: AutopilotExecutionMode,
     saved_run_instructions: str | None,
     scope_modules: list[str] | None = None,
+    analysis_request_id: UUID | None = None,
     commit: bool = True,
 ) -> None:
     """Encrypt supplied values before analysis or device execution."""
@@ -1485,6 +1486,7 @@ async def _save_initial_autopilot_inputs(
             "scope_modules": scope_modules or [],
             "progressive_intake": scope_modules is not None,
             "saved_run_instructions": saved_run_instructions,
+            "analysis_request_id": str(analysis_request_id) if analysis_request_id else None,
         })
         return
 
@@ -1571,6 +1573,8 @@ async def _save_initial_autopilot_inputs(
             db, settings, record, submissions, requests, prefer_last_used_credentials=True,
         )
         profile = dict(record.setup_profile or {})
+        if analysis_request_id is not None:
+            profile["analysis_request_id"] = str(analysis_request_id)
         if scope_modules is not None:
             profile["scope_modules"] = scope_modules
             profile["progressive_intake"] = True
@@ -3398,6 +3402,7 @@ async def _start_analysis_from_asset(
     execution_mode: AutopilotExecutionMode = "functional",
     saved_run_instructions: str | None = None,
     scope_modules: list[str] | None = None,
+    analysis_request_id: UUID | None = None,
 ) -> AutopilotJobStatus:
     """Create an analysis job from a durable repository APK or IPA.
 
@@ -3443,6 +3448,7 @@ async def _start_analysis_from_asset(
         execution_mode=execution_mode,
         saved_run_instructions=saved_run_instructions,
         scope_modules=scope_modules,
+        analysis_request_id=analysis_request_id,
     )
     _queue_repository_materialization(background_tasks, settings, job_id, asset.id, user.id)
     result = await service.get_job_status(job_id)
@@ -3474,6 +3480,7 @@ async def _start_analysis_from_local_path(
     execution_mode: AutopilotExecutionMode = "functional",
     saved_run_instructions: str | None = None,
     scope_modules: list[str] | None = None,
+    analysis_request_id: UUID | None = None,
 ) -> AutopilotJobStatus:
     """Rerun a same-instance job while the durable database is unavailable."""
     if not source_path.is_file():
@@ -3521,6 +3528,7 @@ async def _start_analysis_from_local_path(
         execution_mode=execution_mode,
         saved_run_instructions=saved_run_instructions,
         scope_modules=scope_modules,
+        analysis_request_id=analysis_request_id,
     )
     background_tasks.add_task(service.analyze_safely, job_id)
     return await service.get_job_status(job_id)
@@ -4624,6 +4632,7 @@ async def analyze_autopilot_target(
     safe_authentication_approved: bool = Form(default=False),
     execution_mode: AutopilotExecutionMode = Form(default="functional"),
     x_qtxpert_project_id: Annotated[Optional[str], Header()] = None,
+    x_qtxpert_analysis_request_id: Annotated[Optional[UUID], Header()] = None,
 ):
     """Analyze a website URL, Android APK or iOS IPA as one Autopilot job."""
     project_id = await _active_project(db, user, x_qtxpert_project_id, settings)
@@ -4713,6 +4722,7 @@ async def analyze_autopilot_target(
             execution_mode=execution_mode,
             saved_run_instructions=saved_instructions,
             scope_modules=scope_modules,
+            analysis_request_id=x_qtxpert_analysis_request_id,
         )
         background_tasks.add_task(service.analyze_safely, job_id)
         result = await service.get_job_status(job_id)
@@ -4833,6 +4843,7 @@ async def analyze_autopilot_target(
         execution_mode=execution_mode,
         saved_run_instructions=saved_instructions,
         scope_modules=scope_modules,
+        analysis_request_id=x_qtxpert_analysis_request_id,
     )
     background_tasks.add_task(service.analyze_safely, job_id)
     result = await service.get_job_status(job_id)
@@ -4847,6 +4858,7 @@ async def analyze_existing_mobile_app(
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     x_qtxpert_project_id: Annotated[Optional[str], Header()] = None,
+    x_qtxpert_analysis_request_id: Annotated[Optional[UUID], Header()] = None,
 ):
     """Start a new mobile analysis from an APK or IPA in the active project."""
     project_id = await _active_project(db, user, x_qtxpert_project_id, settings)
@@ -4929,6 +4941,7 @@ async def analyze_existing_mobile_app(
         execution_mode=payload.execution_mode,
         saved_run_instructions=saved_instructions,
         scope_modules=scope_modules,
+        analysis_request_id=x_qtxpert_analysis_request_id,
     )
 
 
@@ -4953,6 +4966,7 @@ async def rerun_autopilot_analysis(
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     x_qtxpert_project_id: Annotated[Optional[str], Header()] = None,
+    x_qtxpert_analysis_request_id: Annotated[Optional[UUID], Header()] = None,
 ):
     """Create a new analysis from the previous APK or a replacement asset."""
     service = _service(settings)
@@ -5003,6 +5017,7 @@ async def rerun_autopilot_analysis(
     def setup_for_rerun(target_scope: str) -> dict | None:
         same_target = target_scope == (getattr(original_record, "surface_key", None) or original.get("surface_key"))
         profile = dict(setup_profile_to_copy or {}) if same_target and same_project else {}
+        profile.pop("analysis_request_id", None)
         profile["business_answers"] = original_setup.get("business_answers", []) if same_target and same_project else []
         return profile
 
@@ -5096,6 +5111,7 @@ async def rerun_autopilot_analysis(
             execution_mode=effective_execution_mode,
             saved_run_instructions=saved_instructions,
             scope_modules=scope_modules,
+            analysis_request_id=x_qtxpert_analysis_request_id,
         )
         background_tasks.add_task(service.analyze_safely, new_job_id)
         return await service.get_job_status(new_job_id)
@@ -5144,6 +5160,7 @@ async def rerun_autopilot_analysis(
             execution_mode=effective_execution_mode,
             saved_run_instructions=saved_instructions,
             scope_modules=scope_modules,
+            analysis_request_id=x_qtxpert_analysis_request_id,
         )
     asset_id = payload.upload_id
     if asset_id is None and original_record is not None:
@@ -5206,7 +5223,33 @@ async def rerun_autopilot_analysis(
         execution_mode=effective_execution_mode,
         saved_run_instructions=saved_instructions,
         scope_modules=scope_modules,
+        analysis_request_id=x_qtxpert_analysis_request_id,
     )
+
+
+@router.get("/jobs/by-request/{request_id}", response_model=AutopilotJobStatus | None)
+async def get_autopilot_job_by_request(
+    request_id: UUID,
+    project_id: UUID,
+    background_tasks: BackgroundTasks,
+    user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+):
+    """Find the job created by a start request whose response was lost."""
+    job_id = await db.scalar(
+        select(AutopilotJob.job_id)
+        .where(
+            AutopilotJob.owner_id == user.id,
+            AutopilotJob.project_id == project_id,
+            AutopilotJob.setup_profile["analysis_request_id"].as_string() == str(request_id),
+        )
+        .order_by(AutopilotJob.created_at.desc())
+        .limit(1)
+    )
+    if job_id is None:
+        return None
+    return await get_autopilot_job_status(job_id, background_tasks, user, settings, db, project_id)
 
 
 @router.get("/jobs/latest", response_model=AutopilotJobStatus | None)
@@ -5601,6 +5644,7 @@ async def _update_autopilot_setup(
     stored = payload.model_dump(exclude={"input_submissions"})
     stored["scope_modules"] = current_profile.scope_modules
     stored["saved_run_instructions"] = current_profile.saved_run_instructions
+    stored["analysis_request_id"] = str(current_profile.analysis_request_id) if current_profile.analysis_request_id else None
     stored["progressive_intake"] = current_profile.progressive_intake
     stored["business_answers"] = [answer.model_dump(mode="json") for answer in current_profile.business_answers]
     stored.update(normalized_references)
