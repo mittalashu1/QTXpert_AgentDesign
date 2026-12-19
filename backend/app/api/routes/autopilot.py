@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import shutil
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Awaitable, Callable, Optional, TypeVar
 from uuid import UUID, uuid4
@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
-from sqlalchemy import case, delete, func, or_, select
+from sqlalchemy import and_, case, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
@@ -180,6 +180,7 @@ def _log_checkpoint_submission_rejection(
 _REPOSITORY_MATERIALIZATION_TASKS: set[str] = set()
 _ACTIVE_SUITE_RUNS: set[str] = set()
 _SUITE_CASES_CHECKED: dict[str, int] = {}
+_RUN_STALE_AFTER = timedelta(minutes=30)
 
 
 def _suite_run_state(record: Optional[AutopilotJob]) -> Optional[AutopilotSuiteRunStatus]:
@@ -189,7 +190,7 @@ def _suite_run_state(record: Optional[AutopilotJob]) -> Optional[AutopilotSuiteR
     run = AutopilotSuiteRunStatus.model_validate(raw)
     if run.status in {"queued", "running"} and run.run_id not in _ACTIVE_SUITE_RUNS:
         updated = datetime.fromisoformat(run.updated_at)
-        if (datetime.now(timezone.utc) - updated).total_seconds() > 1800:
+        if datetime.now(timezone.utc) - updated > _RUN_STALE_AFTER:
             return run.model_copy(update={
                 "status": "failed",
                 "error": "The execution worker stopped responding. Completed results were kept.",
@@ -209,10 +210,18 @@ def _workspace_activity(record: AutopilotJob, now: datetime) -> AutopilotActivit
             cases_checked=checked if run.activity == "execution" else None,
             total_cases=selected if selected >= checked and selected > 0 else None,
         )
-    if record.phase == "exploring":
-        return AutopilotActivityStatus(job_id=record.job_id, state="discovering")
-    if record.status in {"uploaded", "analyzing"}:
-        return AutopilotActivityStatus(job_id=record.job_id, state="analyzing", percent=record.progress)
+    updated_at = record.updated_at
+    if updated_at.tzinfo is None:
+        updated_at = updated_at.replace(tzinfo=timezone.utc)
+    # Analysis and standalone discovery both have worker timeouts of at most
+    # 30 minutes. Old drafts can survive a restart in the database.
+    if now - updated_at <= _RUN_STALE_AFTER:
+        if record.phase == "exploring":
+            return AutopilotActivityStatus(job_id=record.job_id, state="discovering")
+        if record.status == "uploaded":
+            return AutopilotActivityStatus(job_id=record.job_id, state="queued")
+        if record.status == "analyzing":
+            return AutopilotActivityStatus(job_id=record.job_id, state="analyzing", percent=record.progress)
     if record.status == "waiting_for_input":
         return AutopilotActivityStatus(job_id=record.job_id, state="waiting_for_input")
     if run and run.status in {"completed", "failed"}:
@@ -3911,10 +3920,15 @@ async def get_workspace_autopilot_activity(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
     """Read current Autopilot progress without loading case data."""
-    active = or_(
+    now = datetime.now(timezone.utc)
+    active_record = or_(
         AutopilotJob.suite_run["status"].as_string().in_(("queued", "running")),
         AutopilotJob.status.in_(("uploaded", "analyzing")),
         AutopilotJob.phase == "exploring",
+    )
+    active = or_(
+        and_(AutopilotJob.updated_at >= now - _RUN_STALE_AFTER, active_record),
+        AutopilotJob.suite_run["run_id"].as_string().in_(tuple(_ACTIVE_SUITE_RUNS)),
     )
     records = await db.scalars(
         select(AutopilotJob)
@@ -3926,7 +3940,6 @@ async def get_workspace_autopilot_activity(
         .order_by(case((active, 0), else_=1), AutopilotJob.updated_at.desc())
         .limit(8)
     )
-    now = datetime.now(timezone.utc)
     for index, record in enumerate(records):
         activity = _workspace_activity(record, now)
         if activity and (index == 0 or activity.state in {"analyzing", "discovering", "queued", "running"}):
