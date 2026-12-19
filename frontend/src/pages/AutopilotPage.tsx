@@ -3833,7 +3833,9 @@ export default function AutopilotPage() {
                 : "Runtime discovery pending"}</Typography>
               <Typography variant="body2"><strong>Cases</strong> · {analysis.tests.length} designed{outcomeSummary ? ` · ${outcomeSummary}` : " · Execution pending"}</Typography>
               {effectiveApplicationMap?.login_observed && !discovery?.authenticated_surface_observed &&
-                <Typography variant="body2"><strong>Open item</strong> · Sign-in needs verification before authenticated journeys can be covered.</Typography>}
+                <Typography variant="body2"><strong>Open item</strong> · Sign-in verification is pending for cases that require it.</Typography>}
+              {!!discovery?.unvisited_edge_count &&
+                <Typography variant="body2"><strong>Open item</strong> · {discovery.unvisited_edge_count} observed controls still need exploration.</Typography>}
               {checkpointWaiting && pendingCheckpointRequests.some((item) => item.category !== "credential") &&
                 <Typography variant="body2"><strong>Open item</strong> · Review the required Test Data to continue the blocked journeys.</Typography>}
               {discovery?.target_ready === false &&
