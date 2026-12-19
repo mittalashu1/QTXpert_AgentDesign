@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -14,7 +14,9 @@ def test_workspace_activity_reads_the_same_saved_run():
         run_id="queued-run", status="running", activity="execution", updated_at=now.isoformat(),
         completed_cases=8, remaining_cases=4,
     )
-    job = SimpleNamespace(job_id="saved-analysis", status="analyzed", phase="running", suite_run=run.model_dump())
+    job = SimpleNamespace(
+        job_id="saved-analysis", status="analyzed", phase="running", updated_at=now, suite_run=run.model_dump(),
+    )
     activity = autopilot._workspace_activity(job, now)
     assert activity.job_id == "saved-analysis"
     assert activity.run_id == "queued-run"
@@ -24,6 +26,23 @@ def test_workspace_activity_reads_the_same_saved_run():
     assert autopilot._workspace_activity(job, now).state == "completed"
     job.phase = "exploring"
     assert autopilot._workspace_activity(job, now).state == "discovering"
+
+
+def test_workspace_activity_distinguishes_fresh_analysis_from_an_abandoned_job():
+    now = datetime.now(timezone.utc)
+    job = SimpleNamespace(
+        job_id="analysis", status="uploaded", phase="draft", progress=5, updated_at=now, suite_run=None,
+    )
+    assert autopilot._workspace_activity(job, now).state == "queued"
+    job.status = "analyzing"
+    job.progress = 15
+    assert autopilot._workspace_activity(job, now).percent == 15
+    job.updated_at = now - timedelta(days=1)
+    assert autopilot._workspace_activity(job, now) is None
+    job.phase = "exploring"
+    assert autopilot._workspace_activity(job, now) is None
+    job.status = "waiting_for_input"
+    assert autopilot._workspace_activity(job, now).state == "waiting_for_input"
 
 
 @pytest.mark.asyncio
