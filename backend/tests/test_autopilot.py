@@ -1905,6 +1905,7 @@ def test_failed_retry_keeps_last_usable_discovery_snapshot():
     """A provider/system-UI retry must not erase the authenticated map."""
     previous = AutopilotDiscoveryResult(
         job_id="33333333-3333-4333-8333-333333333333",
+        request_id="44444444-4444-4444-8444-444444444444",
         status="completed",
         provider="appium",
         started_at="2026-09-04T00:00:00+00:00",
@@ -1923,6 +1924,7 @@ def test_failed_retry_keeps_last_usable_discovery_snapshot():
     )
     latest = AutopilotDiscoveryResult(
         job_id=previous.job_id,
+        request_id="55555555-5555-4555-8555-555555555555",
         status="blocked",
         provider="appium",
         started_at="2026-09-04T00:01:00+00:00",
@@ -1942,6 +1944,7 @@ def test_failed_retry_keeps_last_usable_discovery_snapshot():
     assert [screen.screen_id for screen in merged.screens] == ["screen-001"]
     assert merged.target_ready is True
     assert merged.last_attempt_status == "blocked"
+    assert merged.request_id == latest.request_id
     assert "system UI" in (merged.last_attempt_reason or "")
     assert any("Latest discovery attempt blocked" in warning for warning in merged.warnings)
     assert _discovery_target_is_verified(merged) is False

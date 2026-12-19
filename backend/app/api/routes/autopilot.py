@@ -1785,6 +1785,7 @@ def _merge_discovery_snapshot(
             "warnings": warnings[-20:],
             "runtime_prompts": merged_prompts,
             "last_attempt_status": latest.status,
+            "request_id": latest.request_id,
             "last_attempt_reason": str(reason)[:1200],
             "last_attempt_at": latest.finished_at,
             "last_attempt_screens": latest.screens,
@@ -5856,6 +5857,7 @@ async def run_autopilot_discovery(
     user: Annotated[User, Depends(get_current_user)],
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
+    x_qtxpert_run_request_id: Annotated[Optional[UUID], Header()] = None,
 ):
     if not payload.continuation_token and not payload.observe_only and (
         payload.run_instructions is not None or payload.reuse_existing_test_data is not None
@@ -5871,7 +5873,10 @@ async def run_autopilot_discovery(
         _ensure_runtime_operation_available(job, record, "start Runtime Discovery")
         await _prepare_runtime_test_data(db, settings, service, record, payload, commit=True)
         payload = AutopilotDiscoveryRequest.model_validate(payload.model_dump())
-    return await _discover_autopilot_target(job_id, payload, user, settings, db)
+    return await _discover_autopilot_target(
+        job_id, payload, user, settings, db,
+        request_id=str(x_qtxpert_run_request_id) if x_qtxpert_run_request_id else None,
+    )
 
 
 async def _discover_autopilot_target(
@@ -5882,6 +5887,7 @@ async def _discover_autopilot_target(
     db: AsyncSession,
     *,
     run_id: Optional[str] = None,
+    request_id: Optional[str] = None,
 ) -> AutopilotDiscoveryResult:
     """Perform bounded safe navigation and persist the discovered app map."""
     service = _service(settings)
@@ -6042,6 +6048,7 @@ async def _discover_autopilot_target(
         if current_checkpoint is None or current_checkpoint.exploration_cursor != continuation.exploration_cursor:
             raise HTTPException(status_code=409, detail="A newer discovery pass was saved. Refresh this run to continue from it.")
     result = result.model_copy(update={
+        "request_id": request_id,
         "transaction_journey_mapping_requested": payload.include_transaction_journeys,
         "discovery_modules": payload.scope_modules,
         "skip_sign_in": payload.skip_sign_in,
@@ -7116,6 +7123,7 @@ async def start_autopilot_suite(
     user: Annotated[User, Depends(get_current_user)],
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
+    x_qtxpert_run_request_id: Annotated[Optional[UUID], Header()] = None,
 ):
     """Schedule a single report's suite without a long HTTP connection."""
     owner_id = user.id
@@ -7129,6 +7137,9 @@ async def start_autopilot_suite(
     if record is None:
         raise HTTPException(status_code=503, detail="The saved Autopilot run is unavailable. Try again when storage is online.")
     current = _suite_run_state(record)
+    request_id = str(x_qtxpert_run_request_id) if x_qtxpert_run_request_id else None
+    if current and request_id and current.request_id == request_id:
+        return current
     if current and current.status in {"queued", "running"}:
         return current
     _ensure_runtime_operation_available(job, record, "start case execution")
@@ -7137,6 +7148,7 @@ async def start_autopilot_suite(
     await _prepare_runtime_test_data(db, settings, service, record, payload, commit=False)
     run = AutopilotSuiteRunStatus(
         run_id=str(uuid4()), status="queued", updated_at=datetime.now(timezone.utc).isoformat(),
+        request_id=request_id,
         activity="discovery" if payload.discover_first else "execution",
     )
     record.suite_run = run.model_dump(mode="json")

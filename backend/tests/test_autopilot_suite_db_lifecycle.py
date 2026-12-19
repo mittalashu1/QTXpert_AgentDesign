@@ -37,11 +37,21 @@ async def test_start_suite_queues_once_and_returns_before_device_execution(monke
     monkeypatch.setattr(autopilot, "_service", lambda settings: object())
     monkeypatch.setattr(autopilot, "_require_owned_job", AsyncMock(return_value={"phase": "cases_approved"}))
 
-    first = await autopilot.start_autopilot_suite("job", request, background, user, None, db)
+    request_id = uuid4()
+    first = await autopilot.start_autopilot_suite(
+        "job", request, background, user, None, db, x_qtxpert_run_request_id=request_id,
+    )
     try:
         second = await autopilot.start_autopilot_suite("job", request, background, user, None, db)
         assert first.status == "queued"
         assert second.run_id == first.run_id
+        assert second.request_id == str(request_id)
+        record.suite_run = {**record.suite_run, "status": "completed"}
+        recovered = await autopilot.start_autopilot_suite(
+            "job", request, background, user, None, db, x_qtxpert_run_request_id=request_id,
+        )
+        assert recovered.run_id == first.run_id
+        assert recovered.status == "completed"
         assert record.suite_run["run_id"] == first.run_id
         assert [(row.run_id, row.status) for row in iterations] == [(first.run_id, "queued")]
         assert len(background.tasks) == 1

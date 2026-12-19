@@ -1158,6 +1158,7 @@ class RuntimePromptObservation(BaseModel):
 
 class AutopilotDiscoveryResult(BaseModel):
     job_id: str
+    request_id: Optional[str] = None
     status: Literal["completed", "partial", "blocked", "failed"]
     target_kind: AutopilotTargetKind = "android"
     target_url: Optional[str] = None
@@ -1255,6 +1256,7 @@ class AutopilotSuiteRequest(AutopilotExecutionRequest):
 
 class AutopilotSuiteRunStatus(BaseModel):
     run_id: str
+    request_id: Optional[str] = None
     status: Literal["queued", "running", "completed", "failed"]
     activity: Literal["discovery", "execution"] = "execution"
     updated_at: str
