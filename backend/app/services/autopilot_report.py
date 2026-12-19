@@ -447,6 +447,7 @@ def build_test_audit_report(
     suite: Optional[AutopilotSuiteResult] = None,
     executions: Optional[list[AutopilotExecutionRecord]] = None,
     defect_count: int | None = None,
+    pending_reason: str | None = None,
 ) -> AutopilotTestAuditReport:
     executions = executions or []
     metrics = _metrics(analysis, suite, executions, defect_count)
@@ -558,9 +559,9 @@ def build_test_audit_report(
     if not has_runtime:
         risks = []
 
-    if not has_runtime:
+    if pending_reason or not has_runtime or suite is None:
         recommendation = "PENDING"
-        rationale = "Decision pending: execution is yet to be completed."
+        rationale = pending_reason or "The release decision is pending until the test run concludes."
     elif metrics.failed_count or metrics.blocked_count or analysis.debuggable is True:
         recommendation = "NO_GO"
         rationale = "Do not release: one or more release-blocking findings exist."

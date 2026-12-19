@@ -33,6 +33,7 @@ from app.schemas.autopilot import (
 )
 from app.services.autopilot_field_probes import visible_copy_issue
 from app.services.autopilot import AutopilotPrototypeService
+from app.services.autopilot_stop import stop_requested
 from app.services.appium_compat import ProviderLifecycleUnavailable
 from app.services.autopilot_instructions import is_transit, matches_module, route_path, scope_allows_navigation
 from app.services.autopilot_labels import observed_journey_label, observed_page_label
@@ -669,7 +670,7 @@ class AutopilotWebService:
             window = self.settings.AUTOPILOT_DISCOVERY_TIMEOUT_SECONDS
             crawl_deadline = started + window - min(30, window / 4)
             try:
-                while queue and len(screens) < screen_limit and time.perf_counter() < crawl_deadline:
+                while queue and len(screens) < screen_limit and time.perf_counter() < crawl_deadline and not stop_requested():
                     current_url = queue.pop(0)
                     current_url = urldefrag(urljoin(target_url, current_url))[0]
                     if current_url in visited or not _same_origin(target_url, current_url):
@@ -963,6 +964,8 @@ class AutopilotWebService:
         evidence_root = self.prototype._job_dir(job_id) / "evidence" / "web-suite" / uuid4().hex
         async with self._playwright_context() as (manager, browser):
             for test in tests:
+                if stop_requested() or (sign_in_unavailable and not request.skip_sign_in):
+                    break
                 test_started = time.perf_counter()
                 status_value = "passed"
                 error = None
@@ -1336,6 +1339,8 @@ class AutopilotWebService:
             duration_seconds=round(time.perf_counter() - started, 2),
             device_name="Chromium (headless)",
             selected_count=len(tests),
+            remaining_count=len(tests) - len(results),
+            sign_in_required=sign_in_unavailable and not request.skip_sign_in,
             executed_count=passed + failed,
             passed_count=passed,
             failed_count=failed,

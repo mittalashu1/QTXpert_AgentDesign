@@ -362,7 +362,7 @@ export interface LocalDeviceRunner {
 export interface AutopilotActivity {
   job_id: string;
   run_id: string | null;
-  state: "analyzing" | "discovering" | "queued" | "running" | "waiting_for_input" | "completed" | "failed";
+  state: "analyzing" | "discovering" | "queued" | "running" | "waiting_for_input" | "completed" | "failed" | "stopping" | "stopped";
   percent: number | null;
   cases_checked: number | null;
   total_cases: number | null;

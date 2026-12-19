@@ -112,6 +112,7 @@ from app.services.autopilot_test_data_workbook import (
     pending_fixture_requests,
 )
 from app.services.autopilot_suite import AutopilotSuiteService
+from app.services.autopilot_stop import AutopilotStopped, check_stop_requested, stop_requested, watch_stop_request
 from app.services.autopilot_suite_history import (
     get_suite_iteration,
     latest_case_outcomes,
@@ -181,6 +182,7 @@ _REPOSITORY_MATERIALIZATION_TASKS: set[str] = set()
 _ACTIVE_SUITE_RUNS: set[str] = set()
 _SUITE_CASES_CHECKED: dict[str, int] = {}
 _RUN_STALE_AFTER = timedelta(minutes=30)
+_ACTIVE_SUITE_STATUSES = frozenset({"queued", "running"})
 
 
 def _suite_run_state(record: Optional[AutopilotJob]) -> Optional[AutopilotSuiteRunStatus]:
@@ -188,9 +190,13 @@ def _suite_run_state(record: Optional[AutopilotJob]) -> Optional[AutopilotSuiteR
     if not raw:
         return None
     run = AutopilotSuiteRunStatus.model_validate(raw)
-    if run.status in {"queued", "running"} and run.run_id not in _ACTIVE_SUITE_RUNS:
+    if run.status in _ACTIVE_SUITE_STATUSES:
+        run = run.model_copy(update={"stop_requested": bool(getattr(record, "stop_requested", False))})
+    if run.status in _ACTIVE_SUITE_STATUSES and run.run_id not in _ACTIVE_SUITE_RUNS:
         updated = datetime.fromisoformat(run.updated_at)
         if datetime.now(timezone.utc) - updated > _RUN_STALE_AFTER:
+            if run.stop_requested:
+                return run.model_copy(update={"status": "stopped"})
             return run.model_copy(update={
                 "status": "failed",
                 "error": "The execution worker stopped responding. Completed results were kept.",
@@ -200,13 +206,15 @@ def _suite_run_state(record: Optional[AutopilotJob]) -> Optional[AutopilotSuiteR
 
 def _workspace_activity(record: AutopilotJob, now: datetime) -> AutopilotActivityStatus | None:
     run = _suite_run_state(record)
-    if run and run.status in {"queued", "running"}:
+    if run and run.status in _ACTIVE_SUITE_STATUSES:
         checked = max(run.completed_cases, _SUITE_CASES_CHECKED.get(run.run_id, 0))
         selected = run.completed_cases + run.remaining_cases
         return AutopilotActivityStatus(
             job_id=record.job_id,
             run_id=run.run_id,
-            state="discovering" if run.activity == "discovery" and run.status == "running" else run.status,
+            state="stopping" if run.stop_requested else (
+                "discovering" if run.activity == "discovery" and run.status == "running" else run.status
+            ),
             cases_checked=checked if run.activity == "execution" else None,
             total_cases=selected if selected >= checked and selected > 0 else None,
         )
@@ -216,6 +224,10 @@ def _workspace_activity(record: AutopilotJob, now: datetime) -> AutopilotActivit
     # Analysis and standalone discovery both have worker timeouts of at most
     # 30 minutes. Old drafts can survive a restart in the database.
     if now - updated_at <= _RUN_STALE_AFTER:
+        if getattr(record, "stop_requested", False) and (
+            record.phase == "exploring" or record.status in {"uploaded", "analyzing"}
+        ):
+            return AutopilotActivityStatus(job_id=record.job_id, state="stopping")
         if record.phase == "exploring":
             return AutopilotActivityStatus(job_id=record.job_id, state="discovering")
         if record.status == "uploaded":
@@ -223,8 +235,15 @@ def _workspace_activity(record: AutopilotJob, now: datetime) -> AutopilotActivit
         if record.status == "analyzing":
             return AutopilotActivityStatus(job_id=record.job_id, state="analyzing", percent=record.progress)
     if record.status == "waiting_for_input":
-        return AutopilotActivityStatus(job_id=record.job_id, state="waiting_for_input")
-    if run and run.status in {"completed", "failed"}:
+        return AutopilotActivityStatus(
+            job_id=record.job_id, state="waiting_for_input",
+            run_id=run.run_id if run and run.status == "waiting_for_input" else None,
+        )
+    if (record.status == "stopped" or getattr(record, "stage", None) == "stopped") and (
+        now - updated_at <= timedelta(minutes=10)
+    ):
+        return AutopilotActivityStatus(job_id=record.job_id, state="stopped")
+    if run and run.status in {"completed", "failed", "stopped", "waiting_for_input"}:
         if (now - datetime.fromisoformat(run.updated_at)).total_seconds() <= 600:
             return AutopilotActivityStatus(job_id=record.job_id, run_id=run.run_id, state=run.status)
     return None
@@ -303,6 +322,10 @@ def _repository_materialization_needs_initial_analysis(job: dict[str, Any]) -> b
 
 def _apply_durable_suite_phase(result: AutopilotJobStatus, job: dict[str, Any], record: Optional[AutopilotJob]) -> AutopilotJobStatus:
     """Use the durable database suite snapshot when a manifest still says running."""
+    if getattr(record, "status", None) == "stopped":
+        return result.model_copy(update={"status": "stopped", "stage": "stopped", "stop_requested": True})
+    if getattr(record, "stop_requested", False):
+        result = result.model_copy(update={"stop_requested": True})
     if str(job.get("phase") or "") != "running":
         return result
     recovered_phase = _resolved_autopilot_phase(job, record)
@@ -454,7 +477,12 @@ async def _resume_analysis_background(
         # The live target is what reveals the concrete login and field
         # checkpoints. The service still hard-stops when a discovered
         # credential request is pending.
-        await service.resume_analysis(job_id, allow_runtime_discovery=True)
+        async with watch_stop_request(job_id):
+            check_stop_requested()
+            await service.resume_analysis(job_id, allow_runtime_discovery=True)
+            check_stop_requested()
+    except AutopilotStopped:
+        await service.update_job(job_id, status="analyzed", stage="stopped", error=None)
     except Exception as exc:  # pragma: no cover - provider/storage specific
         logger.exception("Autopilot background resume failed job_id=%s", job_id)
         try:
@@ -2725,6 +2753,26 @@ def _discovery_observed_credential_rejection(discovery: AutopilotDiscoveryResult
     return "rejected the saved uat sign-in details" in f"{diagnostics} {warnings}"
 
 
+class AutopilotSignInRequired(HTTPException):
+    def __init__(self, discovery: AutopilotDiscoveryResult):
+        super().__init__(
+            status_code=409,
+            detail=discovery.checkpoint_message or "Sign-in could not be verified. Review the saved Test Data to continue.",
+        )
+
+
+def _require_verified_sign_in(
+    discovery: Optional[AutopilotDiscoveryResult], request: AutopilotSuiteRequest,
+) -> None:
+    if discovery is None or request.skip_sign_in or request.prompt_only:
+        return
+    rejected = _discovery_observed_credential_rejection(discovery)
+    if (not discovery.authenticated_surface_observed and (
+        rejected or any(item.category == "credential" for item in discovery.input_requests)
+    )) or (rejected and discovery.last_attempt_status in {"partial", "blocked", "failed"}):
+        raise AutopilotSignInRequired(discovery)
+
+
 def _saved_authentication_was_rejected(
     discovery: Optional[AutopilotDiscoveryResult],
     setup: Optional[AutopilotSetupProfile],
@@ -2991,6 +3039,16 @@ async def _resume_and_discover_background(
     settings: Settings,
     resume_payload: AutopilotResumeRequest,
 ) -> None:
+    async with watch_stop_request(job_id):
+        await _resume_and_discover(job_id, owner_id, settings, resume_payload)
+
+
+async def _resume_and_discover(
+    job_id: str,
+    owner_id: UUID,
+    settings: Settings,
+    resume_payload: AutopilotResumeRequest,
+) -> None:
     """Resume a validated checkpoint and immediately map the target safely.
 
     This runs in a background task so the resume endpoint remains responsive.
@@ -3001,12 +3059,14 @@ async def _resume_and_discover_background(
     """
     service = _service(settings)
     try:
+        check_stop_requested()
         await _prepare_resume_target(settings, job_id, owner_id)
         # Static UAT/SIT references are intentionally collected after the live
         # target has revealed its real sign-in and form controls. The resume
         # gate still stops on any pending credential field, but it must not
         # prevent this first Runtime Discovery pass from starting.
         await service.resume_analysis(job_id, allow_runtime_discovery=True)
+        check_stop_requested()
         current = await service.get_job_status(job_id)
         if current.status != "analyzed":
             logger.info(
@@ -3118,6 +3178,9 @@ async def _resume_and_discover_background(
                 )
                 result = result.model_copy(update={"transaction_journey_mapping_requested": request.include_transaction_journeys})
             record = await _safe_job_record(db, job_id, owner_id)
+            stopped = stop_requested() or bool(getattr(record, "stop_requested", False))
+            if stopped:
+                result = _stopped_discovery(result)
             # Do not replace a real screen graph with an empty provider/system
             # UI response.  The latest attempt is still returned to the
             # caller through its job diagnostic, while the durable report
@@ -3249,7 +3312,7 @@ async def _resume_and_discover_background(
             latest_target_blocked = not _discovery_target_is_verified(result)
             latest_surface_blocked = _discovery_target_is_verified(result) and not latest_discovery_ready
             discovery_phase = (
-                "cases_pending_review" if latest_discovery_ready
+                "partial" if stopped else "cases_pending_review" if latest_discovery_ready
                 else "partial" if latest_surface_blocked
                 else "blocked"
             )
@@ -3309,8 +3372,11 @@ async def _resume_and_discover_background(
             await service.update_job(
                 job_id,
                 **job_changes,
-                status="waiting_for_input" if pending_checkpoints and latest_discovery_ready else "analyzed",
-                stage="input_collection" if pending_checkpoints and latest_discovery_ready else "ready_for_execution" if latest_discovery_ready else "runtime_discovery",
+                status="waiting_for_input" if not stopped and pending_checkpoints and latest_discovery_ready else "analyzed",
+                stage="stopped" if stopped else (
+                    "input_collection" if pending_checkpoints and latest_discovery_ready
+                    else "ready_for_execution" if latest_discovery_ready else "runtime_discovery"
+                ),
                 progress=85 if (pending_checkpoints and latest_discovery_ready) or latest_surface_blocked else 100,
                 phase=discovery_phase,
                 checkpoint_stage="input_collection" if pending_checkpoints and latest_discovery_ready else "ready" if latest_discovery_ready else "runtime_discovery",
@@ -3344,6 +3410,8 @@ async def _resume_and_discover_background(
             # Runtime Discovery has completed and no live credential field is
             # still unresolved. The suite compiler keeps those dependent
             # cases deferred and reports their exact dependencies.
+            if stopped:
+                return
             if (
                 resume_payload.auto_run_full_uat
                 and resume_payload.confirm_isolated_uat
@@ -3365,6 +3433,10 @@ async def _resume_and_discover_background(
                     ),
                     user, settings, db,
                 )
+    except AutopilotStopped:
+        await service.update_job(job_id, status="analyzed", stage="stopped", error=None)
+    except AutopilotSignInRequired:
+        logger.info("Autopilot resume paused at sign-in job_id=%s", job_id)
     except Exception as exc:  # pragma: no cover - provider-specific background path
         logger.exception("Autopilot chained resume/discovery failed job_id=%s", job_id)
         try:
@@ -3942,8 +4014,8 @@ async def get_workspace_autopilot_activity(
     records = await db.scalars(
         select(AutopilotJob)
         .options(load_only(
-            AutopilotJob.job_id, AutopilotJob.status, AutopilotJob.phase,
-            AutopilotJob.progress, AutopilotJob.suite_run, AutopilotJob.updated_at,
+            AutopilotJob.job_id, AutopilotJob.status, AutopilotJob.phase, AutopilotJob.stage,
+            AutopilotJob.progress, AutopilotJob.suite_run, AutopilotJob.updated_at, AutopilotJob.stop_requested,
         ))
         .where(AutopilotJob.owner_id == user.id, AutopilotJob.project_id == project_id)
         .order_by(case((active, 0), else_=1), AutopilotJob.updated_at.desc())
@@ -3951,7 +4023,7 @@ async def get_workspace_autopilot_activity(
     )
     for index, record in enumerate(records):
         activity = _workspace_activity(record, now)
-        if activity and (index == 0 or activity.state in {"analyzing", "discovering", "queued", "running"}):
+        if activity and (index == 0 or activity.state in {"analyzing", "discovering", "queued", "running", "stopping"}):
             return activity
     return None
 
@@ -5370,6 +5442,7 @@ async def get_autopilot_job_status(
         raise HTTPException(status_code=404, detail="This analysis is outside the current project.")
     if (
         _repository_materialization_needs_initial_analysis(job)
+        and not getattr(record, "stop_requested", False)
         and str(job.get("target_kind") or "android") != "web"
         and record is not None
         and record.repository_asset_id is not None
@@ -5822,6 +5895,9 @@ async def resume_autopilot_checkpoint(
         current.checkpoint_message = "Choose Enter, Skip, Reuse or Random for each pending input before continuing."
         current.input_requests = pending_inputs
         return current
+    if record is not None:
+        record.stop_requested = False
+        await db.commit()
     await service.update_job(
         job_id,
         status="analyzing",
@@ -5859,24 +5935,36 @@ async def run_autopilot_discovery(
     db: Annotated[AsyncSession, Depends(get_db_session)],
     x_qtxpert_run_request_id: Annotated[Optional[UUID], Header()] = None,
 ):
-    if not payload.continuation_token and not payload.observe_only and (
+    has_runtime_inputs = not payload.continuation_token and not payload.observe_only and (
         payload.run_instructions is not None or payload.reuse_existing_test_data is not None
-    ):
-        service = _service(settings)
-        owner_id = user.id
-        job = await _require_owned_job(service, job_id, user, owner_id=owner_id)
-        record = await db.scalar(select(AutopilotJob).where(
-            AutopilotJob.job_id == job_id, AutopilotJob.owner_id == owner_id,
-        ).with_for_update())
-        if record is None:
-            raise HTTPException(status_code=503, detail="Secure Test Data storage is unavailable. Try again when storage is online.")
-        _ensure_runtime_operation_available(job, record, "start Runtime Discovery")
+    )
+    service = _service(settings)
+    job = await _require_owned_job(service, job_id, user)
+    record = await db.scalar(select(AutopilotJob).where(
+        AutopilotJob.job_id == job_id, AutopilotJob.owner_id == user.id,
+    ).with_for_update())
+    _ensure_runtime_operation_available(job, record, "start Runtime Discovery")
+    if has_runtime_inputs and record is None:
+        raise HTTPException(status_code=503, detail="Secure Test Data storage is unavailable. Try again when storage is online.")
+    if record is not None:
+        record.stop_requested = False
+    if has_runtime_inputs and record is not None:
         await _prepare_runtime_test_data(db, settings, service, record, payload, commit=True)
         payload = AutopilotDiscoveryRequest.model_validate(payload.model_dump())
-    return await _discover_autopilot_target(
-        job_id, payload, user, settings, db,
-        request_id=str(x_qtxpert_run_request_id) if x_qtxpert_run_request_id else None,
-    )
+    elif record is not None:
+        await db.commit()
+    async with watch_stop_request(job_id, enabled=record is not None):
+        return await _discover_autopilot_target(
+            job_id, payload, user, settings, db,
+            request_id=str(x_qtxpert_run_request_id) if x_qtxpert_run_request_id else None,
+        )
+
+
+def _stopped_discovery(result: AutopilotDiscoveryResult) -> AutopilotDiscoveryResult:
+    message = "Discovery stopped. Observed screens and evidence were saved."
+    return result.model_copy(update={
+        "status": "partial", "stop_reason": message, "checkpoint_message": message, "can_continue": False,
+    })
 
 
 async def _discover_autopilot_target(
@@ -6053,6 +6141,9 @@ async def _discover_autopilot_target(
         "discovery_modules": payload.scope_modules,
         "skip_sign_in": payload.skip_sign_in,
     })
+    stopped = stop_requested() or bool(getattr(record, "stop_requested", False))
+    if stopped:
+        result = _stopped_discovery(result)
     # A transient provider failure (or a session stuck on Android system UI)
     # must not erase a previously successful screen graph. Keep the prior map
     # for reports/execution and expose the failed attempt through the durable
@@ -6179,7 +6270,7 @@ async def _discover_autopilot_target(
         latest_target_blocked = not _discovery_target_is_verified(result)
         latest_surface_blocked = _discovery_target_is_verified(result) and not latest_discovery_ready
         discovery_phase = (
-            "cases_pending_review" if latest_discovery_ready
+            "partial" if stopped else "cases_pending_review" if latest_discovery_ready
             else "partial" if latest_surface_blocked
             else "blocked"
         )
@@ -6239,8 +6330,11 @@ async def _discover_autopilot_target(
         await service.update_job(
             job_id,
             **job_changes,
-            status="waiting_for_input" if pending_checkpoints and latest_discovery_ready else "analyzed",
-            stage="input_collection" if pending_checkpoints and latest_discovery_ready else "ready_for_execution" if latest_discovery_ready else "runtime_discovery",
+            status="waiting_for_input" if not stopped and pending_checkpoints and latest_discovery_ready else "analyzed",
+            stage="stopped" if stopped else (
+                "input_collection" if pending_checkpoints and latest_discovery_ready
+                else "ready_for_execution" if latest_discovery_ready else "runtime_discovery"
+            ),
             progress=85 if (pending_checkpoints and latest_discovery_ready) or latest_surface_blocked else 100,
             phase=discovery_phase,
             checkpoint_stage="input_collection" if pending_checkpoints and latest_discovery_ready else "ready" if latest_discovery_ready else "runtime_discovery",
@@ -6584,6 +6678,7 @@ async def _execute_autopilot_suite(
         _ensure_runtime_operation_available(job, record, "start case execution")
     phase = _resolved_autopilot_phase(job, record)
     latest_discovery = discovery_for_replay or _record_discovery(record, job)
+    _require_verified_sign_in(latest_discovery, payload)
     prior_suite = getattr(record, "suite_execution", None) or job.get("suite_execution")
     retrying_local_suite = (
         phase == "blocked"
@@ -6869,14 +6964,17 @@ async def _execute_autopilot_suite(
     if record is not None:
         try:
             record.suite_execution = result.model_dump(mode="json")
-            await save_suite_iteration(db, job_id, result.run_id, "completed", result=result)
+            if run_id is None:
+                await save_suite_iteration(db, job_id, result.run_id, "completed", result=result)
             await db.commit()
         except Exception:
             await db.rollback()
             logger.warning("Autopilot suite durable write skipped", exc_info=True)
     try:
         result_phase = (
-            "completed"
+            "partial"
+            if stop_requested() or result.sign_in_required
+            else "completed"
             if result.status == "passed"
             else "partial"
             if result.status == "partial"
@@ -6978,12 +7076,15 @@ async def _discover_for_queued_suite(
     previous = None
     local_recoveries = 0
     while True:
+        check_stop_requested()
         actor = await db.get(User, owner_id)
         if actor is None:
             raise HTTPException(status_code=404, detail="The saved run no longer has an owner.")
         result = await _discover_autopilot_target(
             job_id, discovery_request, actor, settings, db, run_id=run_id,
         )
+        check_stop_requested()
+        _require_verified_sign_in(result, request)
         advanced = previous is None or (
             result.screen_count > previous.screen_count
             or result.control_count > previous.control_count
@@ -7054,8 +7155,16 @@ async def _discover_for_queued_suite(
 async def _execute_queued_suite(
     job_id: str, owner_id: UUID, run_id: str, request: AutopilotSuiteRequest, settings: Settings,
 ) -> None:
+    async with watch_stop_request(job_id):
+        await _run_queued_suite(job_id, owner_id, run_id, request, settings)
+
+
+async def _run_queued_suite(
+    job_id: str, owner_id: UUID, run_id: str, request: AutopilotSuiteRequest, settings: Settings,
+) -> None:
     result = None
     error = None
+    run_status = "completed"
     discovery_for_replay = None
     try:
         async with AsyncSessionLocal() as db:
@@ -7063,6 +7172,7 @@ async def _execute_queued_suite(
             current = _suite_run_state(record)
             if record is None or current is None or current.run_id != run_id or current.status != "queued":
                 return
+            check_stop_requested()
             record.suite_run = current.model_copy(update={
                 "status": "running", "updated_at": datetime.now(timezone.utc).isoformat(),
             }).model_dump(mode="json")
@@ -7080,15 +7190,26 @@ async def _execute_queued_suite(
                     "activity": "execution", "updated_at": datetime.now(timezone.utc).isoformat(),
                 }).model_dump(mode="json")
                 await db.commit()
+            check_stop_requested()
             user = await db.get(User, owner_id)
             if user is None:
                 return
             result = await _execute_autopilot_suite(
                 job_id, request, user, settings, db, run_id=run_id, discovery_for_replay=discovery_for_replay,
             )
+            if result.sign_in_required:
+                run_status = "waiting_for_input"
+                error = "Sign-in could not be verified. Review the saved Test Data, then run discovery again."
+    except AutopilotStopped:
+        run_status = "stopped"
+    except AutopilotSignInRequired as exc:
+        run_status = "waiting_for_input"
+        error = str(exc.detail)
     except HTTPException as exc:
+        run_status = "failed"
         error = str(exc.detail)
     except Exception:
+        run_status = "failed"
         error = "Execution was interrupted. Completed results are available in the report."
         logger.exception("Autopilot background suite interrupted job_id=%s", job_id)
     finally:
@@ -7096,17 +7217,24 @@ async def _execute_queued_suite(
         _SUITE_CASES_CHECKED.pop(run_id, None)
 
     async with AsyncSessionLocal() as db:
-        record = await _safe_job_record(db, job_id, owner_id)
+        record = await db.scalar(
+            select(AutopilotJob).where(
+                AutopilotJob.job_id == job_id, AutopilotJob.owner_id == owner_id,
+            ).with_for_update()
+        )
         current = _suite_run_state(record)
         if record is None or current is None or current.run_id != run_id:
             return
+        if record.stop_requested:
+            run_status = "stopped"
+            error = None
         if result is not None:
             record.suite_execution = result.model_dump(mode="json")
         await save_suite_iteration(
-            db, job_id, run_id, "failed" if error else "completed", result=result, error=error,
+            db, job_id, run_id, run_status, result=result, error=error,
         )
         record.suite_run = current.model_copy(update={
-            "status": "failed" if error else "completed",
+            "status": run_status,
             "error": error,
             "completed_cases": result.executed_count if result else current.completed_cases,
             "remaining_cases": result.remaining_count if result else current.remaining_cases,
@@ -7145,6 +7273,7 @@ async def start_autopilot_suite(
     _ensure_runtime_operation_available(job, record, "start case execution")
     if current and current.status == "failed" and current.error:
         await save_suite_iteration(db, job_id, current.run_id, "failed", error=current.error)
+    record.stop_requested = False
     await _prepare_runtime_test_data(db, settings, service, record, payload, commit=False)
     run = AutopilotSuiteRunStatus(
         run_id=str(uuid4()), status="queued", updated_at=datetime.now(timezone.utc).isoformat(),
@@ -7175,6 +7304,46 @@ async def get_autopilot_suite_run(
             "cases_checked": max(run.completed_cases, _SUITE_CASES_CHECKED.get(run.run_id, 0)),
         })
     return run
+
+
+@router.post("/{job_id}/stop", response_model=AutopilotActivityStatus)
+async def stop_autopilot_run(
+    job_id: str,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    run_id: Optional[UUID] = None,
+):
+    record = await db.scalar(
+        select(AutopilotJob).where(
+            AutopilotJob.job_id == job_id, AutopilotJob.owner_id == user.id,
+        ).with_for_update()
+    )
+    if record is None:
+        raise HTTPException(status_code=404, detail="Autopilot run not found.")
+    now = datetime.now(timezone.utc)
+    activity = _workspace_activity(record, now)
+    if activity and activity.run_id != (str(run_id) if run_id else None):
+        raise HTTPException(status_code=409, detail="The active run changed. Check its current status before stopping it.")
+    if activity and activity.state in {"stopping", "stopped"}:
+        return activity
+    if not activity or activity.state not in {"queued", "analyzing", "discovering", "running"}:
+        raise HTTPException(status_code=409, detail="This Autopilot run has already finished or is waiting for input.")
+
+    record.stop_requested = True
+    state = "stopping"
+    run = _suite_run_state(record)
+    if activity.state == "queued":
+        state = "stopped"
+        if run and run.status == "queued":
+            record.suite_run = run.model_copy(update={
+                "status": "stopped", "updated_at": now.isoformat(),
+            }).model_dump(mode="json")
+            await save_suite_iteration(db, job_id, run.run_id, "stopped")
+        else:
+            record.status = "stopped"
+            record.stage = "stopped"
+    await db.commit()
+    return activity.model_copy(update={"state": state})
 
 
 @router.get("/{job_id}/suite", response_model=AutopilotSuiteResult | None)
@@ -7603,12 +7772,23 @@ async def get_autopilot_report(
 
     discovery = await _sanitize_discovery_assets(db, user, record, _record_discovery(record, job))
     suite = None
+    latest_suite = None
     if record is not None and record.suite_execution is not None:
         try:
-            suite = AutopilotSuiteResult.model_validate(record.suite_execution)
-            suite = await latest_case_outcomes(db, suite, {test.id for test in analysis.tests})
+            latest_suite = AutopilotSuiteResult.model_validate(record.suite_execution)
+            suite = await latest_case_outcomes(db, latest_suite, {test.id for test in analysis.tests})
         except ValueError:
             suite = None
+    run = _suite_run_state(record)
+    activity = _workspace_activity(record, datetime.now(timezone.utc)) if record is not None else None
+    stopped = bool(getattr(record, "stop_requested", False))
+    setup = _record_setup(record, job_id, analysis, discovery)
+    new_discovery = False
+    if discovery and latest_suite:
+        try:
+            new_discovery = _parse_iso_datetime(discovery.last_attempt_at or discovery.finished_at) > _parse_iso_datetime(latest_suite.finished_at)
+        except (AttributeError, TypeError, ValueError):
+            pass
     executions = await _execution_records_for_job(job_id, user, settings, db)
     defect_count: int | None = None
     if record is not None:
@@ -7625,6 +7805,24 @@ async def get_autopilot_report(
         except Exception as exc:  # pragma: no cover - migration/degraded DB fallback
             await db.rollback()
             logger.warning("Autopilot defect count unavailable job_id=%s: %s", job_id, exc)
+    pending_reason = None
+    if activity and activity.state in {"queued", "analyzing", "discovering", "running", "stopping"}:
+        pending_reason = "The release decision is pending until this run concludes."
+    elif (
+        (activity and activity.state == "waiting_for_input")
+        or (run and run.status == "waiting_for_input")
+        or (discovery and not discovery.authenticated_surface_observed and any(
+            item.category == "credential" for item in discovery.input_requests
+        ))
+    ):
+        pending_reason = "The release decision is pending while the run needs input to continue."
+    elif (
+        stopped
+        or new_discovery
+        or (run and run.status in {"stopped", "failed"})
+        or (latest_suite and latest_suite.remaining_count > 0)
+    ):
+        pending_reason = "The release decision is pending until the unfinished execution is completed."
     report = build_test_audit_report(
         analysis,
         str(job.get("context", "")),
@@ -7632,8 +7830,8 @@ async def get_autopilot_report(
         suite=suite,
         executions=executions,
         defect_count=defect_count,
+        pending_reason=pending_reason,
     )
-    setup = _record_setup(record, job_id, analysis, discovery)
     return report.model_copy(update={"business_findings": build_business_findings(
         analysis, discovery, suite, setup.business_answers,
         AutopilotPrototypeService._redact_context, report.evidence_assets,

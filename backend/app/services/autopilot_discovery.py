@@ -33,6 +33,7 @@ from app.schemas.autopilot import (
 )
 from app.services.autopilot_field_probes import requires_seeded_value, visible_copy_issue
 from app.services.autopilot import AutopilotPrototypeService
+from app.services.autopilot_stop import stop_requested
 from app.services.appium_compat import (
     AndroidDeviceDisconnected,
     activate_verified_target_surface,
@@ -3205,7 +3206,7 @@ class AutopilotDiscoveryService:
                 nonlocal actions_attempted, authenticated_surface_observed, successful_authentications
                 auth_rounds = 0
                 password_step_followed = False
-                while screen is not None:
+                while screen is not None and not stop_requested():
                     credential_controls = self._credential_controls(screen)
                     if not credential_controls:
                         has_dismissal = any(
@@ -3683,7 +3684,7 @@ class AutopilotDiscoveryService:
             if not authentication_blocked and current is not None and not launch_surface_incomplete:
                 while (
                     len(screens) < screen_limit and actions_attempted < request.max_actions
-                    and time.monotonic() < crawl_deadline
+                    and time.monotonic() < crawl_deadline and not stop_requested()
                 ):
                     visited_for_screen = {
                         control_id for screen_id, control_id in visited_edges if screen_id == current.screen_id

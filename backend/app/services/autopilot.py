@@ -84,6 +84,7 @@ from app.services.autopilot_scope import (
     requested_journey_names,
     update_scope_with_discovery,
 )
+from app.services.autopilot_stop import AutopilotStopped, check_stop_requested, watch_stop_request
 from app.services.autopilot_workflow import (
     build_application_map,
     build_generation_plan,
@@ -1476,11 +1477,17 @@ class AutopilotPrototypeService:
         return latest[1] if latest else None
 
     async def analyze_safely(self, job_id: str) -> None:
+        async with watch_stop_request(job_id, enabled=self._durable_results_enabled):
+            await self._run_initial_analysis(job_id)
+
+    async def _run_initial_analysis(self, job_id: str) -> None:
         started = time.perf_counter()
         acquired = False
         try:
+            check_stop_requested()
             await asyncio.to_thread(_ANALYSIS_SLOT.acquire)
             acquired = True
+            check_stop_requested()
             job = await self.load_job(job_id)
             target_kind = str(job.get("target_kind") or "android")
             await self.update_job(
@@ -1492,6 +1499,7 @@ class AutopilotPrototypeService:
                 error=None,
             )
             await asyncio.wait_for(self.analyze(job_id), timeout=self.settings.AUTOPILOT_ANALYSIS_TIMEOUT_SECONDS)
+            check_stop_requested()
             analysis = await self.load_analysis(job_id)
             has_deferred_cases = any(
                 test.requires_auth
@@ -1614,6 +1622,8 @@ class AutopilotPrototypeService:
                     checkpoint_message=None,
                 )
                 logger.info("Autopilot analysis completed job_id=%s duration_seconds=%.2f", job_id, time.perf_counter() - started)
+        except AutopilotStopped:
+            await self.update_job(job_id, status="stopped", stage="stopped", error=None)
         except asyncio.TimeoutError:
             message = (
                 f"Autopilot analysis exceeded {self.settings.AUTOPILOT_ANALYSIS_TIMEOUT_SECONDS}s. "
@@ -1754,6 +1764,8 @@ class AutopilotPrototypeService:
                 job_id,
                 time.perf_counter() - started,
             )
+        except AutopilotStopped:
+            await self.update_job(job_id, status="analyzed", stage="stopped", error=None)
         except Exception as exc:
             logger.exception("Autopilot checkpoint resume failed job_id=%s", job_id)
             await self.update_job(
@@ -1797,12 +1809,14 @@ class AutopilotPrototypeService:
             metadata = await asyncio.to_thread(self._analyze_ipa_sync, Path(job["apk_path"]))
         else:
             metadata = await asyncio.to_thread(self._analyze_apk_sync, Path(job["apk_path"]))
+        check_stop_requested()
         await self.update_job(job_id, status="analyzing", stage="designing_tests", progress=65)
         deterministic_tests = self._build_deterministic_tests(metadata)
         deterministic_tests = self._filter_tests_for_requested_scope(deterministic_tests, context_text)
         confirmed = business_context(AutopilotBusinessAnswer.model_validate(item) for item in setup.get("business_answers") or [])
         planning_context = f"{context_text[:5200]}\n\nConfirmed business outcomes\n{confirmed}" if confirmed else context_text
         enrichment = await self._enrich_with_ai(metadata, planning_context)
+        check_stop_requested()
         ai_enrichment_used = bool(enrichment.pop("_ai_used", False))
         await self.update_job(job_id, status="analyzing", stage="finalizing", progress=90)
 
