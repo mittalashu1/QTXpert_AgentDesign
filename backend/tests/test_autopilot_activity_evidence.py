@@ -1,8 +1,10 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from fastapi import BackgroundTasks
 
 from app.api.routes import autopilot
 from app.schemas.autopilot import AutopilotSuiteResult, AutopilotSuiteRunStatus, AutopilotSuiteTestResult
@@ -43,6 +45,25 @@ def test_workspace_activity_distinguishes_fresh_analysis_from_an_abandoned_job()
     assert autopilot._workspace_activity(job, now) is None
     job.status = "waiting_for_input"
     assert autopilot._workspace_activity(job, now).state == "waiting_for_input"
+
+
+@pytest.mark.asyncio
+async def test_recover_analysis_start_uses_the_exact_owner_project_and_request(monkeypatch):
+    user = SimpleNamespace(id=uuid4())
+    project_id, request_id = uuid4(), uuid4()
+    db = SimpleNamespace(scalar=AsyncMock(return_value="accepted-job"))
+    settings, background_tasks = SimpleNamespace(), BackgroundTasks()
+    job_status = AsyncMock(return_value=SimpleNamespace(job_id="accepted-job"))
+    monkeypatch.setattr(autopilot, "get_autopilot_job_status", job_status)
+
+    recovered = await autopilot.get_autopilot_job_by_request(
+        request_id, project_id, background_tasks, user, settings, db,
+    )
+
+    assert recovered.job_id == "accepted-job"
+    query = db.scalar.await_args.args[0]
+    assert {user.id, project_id, str(request_id)} <= set(query.compile().params.values())
+    job_status.assert_awaited_once_with("accepted-job", background_tasks, user, settings, db, project_id)
 
 
 @pytest.mark.asyncio

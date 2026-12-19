@@ -1,5 +1,6 @@
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -73,6 +74,17 @@ def test_object_storage_key_is_project_scoped_and_path_safe():
 def test_object_storage_requires_all_credentials():
     settings = Settings(UPLOAD_STORAGE_BACKEND="object_store", OBJECT_STORAGE_BUCKET="bucket")
     assert settings.object_storage_configured is False
+
+
+@pytest.mark.asyncio
+async def test_listing_filters_both_mobile_extensions_before_limiting_results():
+    db = SimpleNamespace(scalars=AsyncMock(return_value=SimpleNamespace(all=lambda: [])))
+
+    await UploadRepositoryService.list_owned(db, uuid4(), project_id=uuid4(), extension="apk, .IPA")
+
+    query = db.scalars.await_args.args[0]
+    assert ["apk", "ipa"] in query.compile().params.values()
+    assert "LIMIT" in str(query)
 
 
 @pytest.mark.asyncio

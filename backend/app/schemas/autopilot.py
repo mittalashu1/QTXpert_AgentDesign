@@ -796,6 +796,7 @@ class AutopilotSetupProfile(AutopilotSetupUpdateRequest):
     """Durable setup metadata; passwords and tokens are intentionally excluded."""
 
     job_id: str
+    analysis_request_id: Optional[UUID] = None
     scope_modules: List[str] = Field(default_factory=list)
     saved_run_instructions: Optional[str] = None
     sign_in_bundle_bound_at: Optional[datetime] = None

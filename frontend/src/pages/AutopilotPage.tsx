@@ -23,6 +23,8 @@ import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
 import { apiClient } from "@/services/apiClient";
 import { autopilotActivityApi, autopilotDefectsApi, documentIntelligenceApi, localRunnersApi, uploadsApi } from "@/services/api";
+import { startAutopilotAnalysis } from "@/services/autopilotStart";
+import type { UploadProgress } from "@/services/uploadRequest";
 import { DocumentContext } from "@/types/domain";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
 import RepositoryDocumentsPicker from "@/components/RepositoryDocumentsPicker";
@@ -1177,6 +1179,7 @@ export default function AutopilotPage() {
   const [setup, setSetup] = useState<SetupProfile | null>(null);
   const [setupDraft, setSetupDraft] = useState<SetupProfile>(emptySetup());
   const [runInstructions, setRunInstructions] = useState(DEFAULT_RUN_INSTRUCTIONS);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
   const instructionsJobId = useRef<string | null>(null);
   const activeProjectId = useRef(selectedProjectId);
   const [saveInitialInputsForReuse, setSaveInitialInputsForReuse] = useState(true);
@@ -1967,16 +1970,24 @@ export default function AutopilotPage() {
     setAnalysisProgress(3); setAnalysisStage("queued");
     setBusy(true); setError(""); setContextNotice(""); setSetupOpen(false); setExecution(null); setExecutionHistory([]); setDiscovery(null); setAutomation(null); setSuite(null); setReport(null);
     const stopKeepalive = startAutopilotKeepalive();
+    const startOptions = {
+      projectId: selectedProjectId,
+      onUploadProgress: setUploadProgress,
+      onRecovery: () => {
+        setUploadProgress(null);
+        setAnalysisStage("reconnecting");
+      },
+    };
     try {
-      let response;
+      let job: AnalysisJob;
       if (selectedUploadId && !isWebsite) {
-        response = await apiClient.post<AnalysisJob>("/autopilot/analyze-existing", {
+        job = await startAutopilotAnalysis<AnalysisJob>("/autopilot/analyze-existing", {
           upload_id: selectedUploadId, context, profile_id: profileId, surface_action: surfaceAction,
           document_asset_ids: selectedDocumentAssetIds, document_analysis_run_id: documentAnalysisRunId || undefined,
           run_instructions: instructions, save_initial_inputs_for_reuse: saveInitialInputsForReuse,
           reuse_existing_test_data: reuseExistingTestData,
           execution_mode: runMode,
-        }, { timeout: 300000 });
+        }, startOptions);
       } else {
         const form = new FormData();
         if (isWebsite) form.append("target_url", targetUrl.trim());
@@ -1989,22 +2000,23 @@ export default function AutopilotPage() {
         form.append("reuse_existing_test_data", String(reuseExistingTestData));
         form.append("execution_mode", runMode);
         if (documentAnalysisRunId) form.append("document_analysis_run_id", documentAnalysisRunId);
-        response = await apiClient.post<AnalysisJob>("/autopilot/analyze", form, { headers: { "Content-Type": "multipart/form-data" }, timeout: 300000 });
+        job = await startAutopilotAnalysis<AnalysisJob>("/autopilot/analyze", form, startOptions);
         if (!isWebsite) {
           // Repository refresh is convenience metadata; a successful analysis
           // must remain usable if the list endpoint has a transient failure.
-          try { await mobileAssets.refetch(); } catch { /* keep the analysis result */ }
+          void mobileAssets.refetch();
         }
       }
-      applyJob(response.data);
+      setUploadProgress(null);
+      applyJob(job);
       void queryClient.invalidateQueries({ queryKey: ["autopilot-activity", selectedProjectId] });
-      const completed = await pollAnalysis(response.data.job_id);
+      const completed = await pollAnalysis(job.job_id);
       await Promise.all([
         continueFirstPass(completed, selectedTarget),
         refreshReportTabs(selectedProjectId),
-        refreshAutomation(response.data.job_id),
-        refreshReport(response.data.job_id),
-        refreshWorkflow(response.data.job_id),
+        refreshAutomation(job.job_id),
+        refreshReport(job.job_id),
+        refreshWorkflow(job.job_id),
       ]);
     } catch (err) {
       const duplicate = duplicateReportTabDetails(err);
@@ -2014,7 +2026,7 @@ export default function AutopilotPage() {
         setError(readableError(err, "Autopilot analysis failed"));
       }
     }
-    finally { stopKeepalive(); setBusy(false); }
+    finally { stopKeepalive(); setUploadProgress(null); setBusy(false); }
   };
 
   const selectReportTab = (reportTab: ReportTab) => {
@@ -2675,7 +2687,7 @@ export default function AutopilotPage() {
     setBusy(true); setError(""); setSetupOpen(false); setExecution(null); setExecutionHistory([]); setReport(null);
     const stopKeepalive = startAutopilotKeepalive();
     try {
-      const response = await apiClient.post<AnalysisJob>(
+      const job = await startAutopilotAnalysis<AnalysisJob>(
         `/autopilot/${analysis.job_id}/rerun-analysis`,
         {
           upload_id: selectedUploadId || undefined, profile_id: profileId, surface_action: "new",
@@ -2685,19 +2697,20 @@ export default function AutopilotPage() {
           execution_mode: runMode, target_url: targetKind === "web" ? targetUrl.trim() || undefined : undefined,
           document_asset_ids: selectedDocumentAssetIds, document_analysis_run_id: documentAnalysisRunId || undefined,
         },
-        { timeout: 300000 },
+        { projectId: selectedProjectId, onRecovery: () => setAnalysisStage("reconnecting") },
       );
       // Keep the last completed analysis visible while the replacement job
       // is being persisted/polled. The new result replaces it atomically.
       setDiscovery(null); setAutomation(null); setSuite(null);
-      applyJob(response.data);
-      const completed = await pollAnalysis(response.data.job_id);
+      applyJob(job);
+      void queryClient.invalidateQueries({ queryKey: ["autopilot-activity", selectedProjectId] });
+      const completed = await pollAnalysis(job.job_id);
       await Promise.all([
         continueFirstPass(completed, selectedTarget),
         refreshReportTabs(selectedProjectId),
-        refreshAutomation(response.data.job_id),
-        refreshReport(response.data.job_id),
-        refreshWorkflow(response.data.job_id),
+        refreshAutomation(job.job_id),
+        refreshReport(job.job_id),
+        refreshWorkflow(job.job_id),
       ]);
     } catch (err) { setError(readableError(err, "Autopilot rerun failed")); }
     finally { stopKeepalive(); setBusy(false); }
@@ -3126,7 +3139,10 @@ export default function AutopilotPage() {
         <CircularProgress size={19} />
         <Box>
           <Typography fontWeight={750}>
-            {suiteActive && suiteProgress?.status === "queued" ? "Run queued"
+            {uploadProgress?.phase === "uploading" ? "Uploading app build"
+              : uploadProgress?.phase === "saving" ? "Saving app build"
+              : busy && analysisStage === "reconnecting" ? "Checking for the saved analysis"
+              : suiteActive && suiteProgress?.status === "queued" ? "Run queued"
               : suiteActive && suiteProgress?.activity === "execution"
                 ? suiteProgress.cases_checked ? "Testing the app" : "Preparing cases and connecting to the target"
               : suiteActive && suiteProgress?.activity === "discovery" ? "Discovering screens and journeys"
@@ -3134,7 +3150,10 @@ export default function AutopilotPage() {
               : suiteBusy ? "Starting execution" : "Analyzing the target"}
           </Typography>
           <Typography variant="body2" color="text.secondary">
-            {suiteActive && suiteProgress?.activity === "execution" && suiteProgress.cases_checked
+            {uploadProgress?.phase === "uploading" && uploadProgress.percent != null
+              ? `${uploadProgress.percent}% uploaded`
+              : uploadProgress || (busy && analysisStage === "reconnecting") ? targetName
+              : suiteActive && suiteProgress?.activity === "execution" && suiteProgress.cases_checked
               ? `${suiteProgress.cases_checked} cases checked · Evidence saves as each batch finishes`
               : suiteActive ? targetName
               : discovery ? `${discovery.screen_count} screens observed`
