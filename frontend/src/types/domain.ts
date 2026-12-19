@@ -359,6 +359,15 @@ export interface LocalDeviceRunner {
   created_at: string;
 }
 
+export interface AutopilotActivity {
+  job_id: string;
+  run_id: string | null;
+  state: "analyzing" | "discovering" | "queued" | "running" | "waiting_for_input" | "completed" | "failed";
+  percent: number | null;
+  cases_checked: number | null;
+  total_cases: number | null;
+}
+
 export interface Defect {
   id: string;
   defect_key: string;

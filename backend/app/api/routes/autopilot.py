@@ -13,8 +13,9 @@ from urllib.parse import urlparse
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import case, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.api.deps.auth_deps import get_current_user
 from app.config import Settings, get_settings
@@ -73,6 +74,7 @@ from app.schemas.autopilot import (
     AutopilotSuiteRequest,
     AutopilotSuiteHistory,
     AutopilotSuiteResult,
+    AutopilotActivityStatus,
     AutopilotSuiteRunStatus,
     AutopilotSuiteTestResult,
 )
@@ -193,6 +195,30 @@ def _suite_run_state(record: Optional[AutopilotJob]) -> Optional[AutopilotSuiteR
                 "error": "The execution worker stopped responding. Completed results were kept.",
             })
     return run
+
+
+def _workspace_activity(record: AutopilotJob, now: datetime) -> AutopilotActivityStatus | None:
+    run = _suite_run_state(record)
+    if run and run.status in {"queued", "running"}:
+        checked = max(run.completed_cases, _SUITE_CASES_CHECKED.get(run.run_id, 0))
+        selected = run.completed_cases + run.remaining_cases
+        return AutopilotActivityStatus(
+            job_id=record.job_id,
+            run_id=run.run_id,
+            state="discovering" if run.activity == "discovery" and run.status == "running" else run.status,
+            cases_checked=checked if run.activity == "execution" else None,
+            total_cases=selected if selected >= checked and selected > 0 else None,
+        )
+    if record.phase == "exploring":
+        return AutopilotActivityStatus(job_id=record.job_id, state="discovering")
+    if record.status in {"uploaded", "analyzing"}:
+        return AutopilotActivityStatus(job_id=record.job_id, state="analyzing", percent=record.progress)
+    if record.status == "waiting_for_input":
+        return AutopilotActivityStatus(job_id=record.job_id, state="waiting_for_input")
+    if run and run.status in {"completed", "failed"}:
+        if (now - datetime.fromisoformat(run.updated_at)).total_seconds() <= 600:
+            return AutopilotActivityStatus(job_id=record.job_id, run_id=run.run_id, state=run.status)
+    return None
 
 
 def _service(settings: Settings) -> AutopilotPrototypeService:
@@ -3878,6 +3904,36 @@ async def get_autopilot_profiles(
     return list_profiles()
 
 
+@router.get("/activity", response_model=AutopilotActivityStatus | None)
+async def get_workspace_autopilot_activity(
+    project_id: UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+):
+    """Read current Autopilot progress without loading case data."""
+    active = or_(
+        AutopilotJob.suite_run["status"].as_string().in_(("queued", "running")),
+        AutopilotJob.status.in_(("uploaded", "analyzing")),
+        AutopilotJob.phase == "exploring",
+    )
+    records = await db.scalars(
+        select(AutopilotJob)
+        .options(load_only(
+            AutopilotJob.job_id, AutopilotJob.status, AutopilotJob.phase,
+            AutopilotJob.progress, AutopilotJob.suite_run, AutopilotJob.updated_at,
+        ))
+        .where(AutopilotJob.owner_id == user.id, AutopilotJob.project_id == project_id)
+        .order_by(case((active, 0), else_=1), AutopilotJob.updated_at.desc())
+        .limit(8)
+    )
+    now = datetime.now(timezone.utc)
+    for index, record in enumerate(records):
+        activity = _workspace_activity(record, now)
+        if activity and (index == 0 or activity.state in {"analyzing", "discovering", "queued", "running"}):
+            return activity
+    return None
+
+
 @router.get("/report-tabs", response_model=list[AutopilotSurface])
 @router.get("/surfaces", response_model=list[AutopilotSurface], include_in_schema=False)
 async def get_autopilot_report_tabs(
@@ -5247,11 +5303,14 @@ async def get_autopilot_job_status(
     user: Annotated[User, Depends(get_current_user)],
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
+    project_id: Optional[UUID] = None,
 ):
     service = _service(settings)
     job = await _require_owned_job(service, job_id, user)
     local_path = job.get("apk_path")
     record = await _safe_job_record(db, job_id, user.id)
+    if project_id is not None and str(record.project_id if record else job.get("project_id")) != str(project_id):
+        raise HTTPException(status_code=404, detail="This analysis is outside the current project.")
     if (
         _repository_materialization_needs_initial_analysis(job)
         and str(job.get("target_kind") or "android") != "web"
@@ -6202,13 +6261,14 @@ async def _persist_suite_evidence(
             if raw_path:
                 direct_paths.append(Path(str(raw_path)))
         assets = list(evidence.get("evidence_assets") or [])
+        failure_image_saved = any(isinstance(asset, dict) and asset.get("kind") == "screenshot" for asset in assets)
         candidates: list[Path] = []
         if directory is not None and directory.is_dir():
             try:
                 candidates = sorted(
-                    path
-                    for path in directory.iterdir()
-                    if path.is_file() and path.suffix.lower() in {".png", ".xml", ".html", ".mp4", ".webm", ".mov"}
+                    (path for path in directory.iterdir()
+                     if path.is_file() and path.suffix.lower() in {".png", ".xml", ".html", ".mp4", ".webm", ".mov"}),
+                    key=lambda path: (path.name != "failure.png", path.name),
                 )[:8]
             except OSError:
                 candidates = []
@@ -6257,13 +6317,14 @@ async def _persist_suite_evidence(
                     persistence_failed = True
             observed_prompts.append(prompt.model_copy(update=prompt_updates))
         for path in [*direct_paths, *candidates[:8]]:
-            if total_assets >= max_assets or not path.is_file():
-                break
+            suffix = path.suffix.lower()
+            is_failure_image = test.status == "failed" and suffix == ".png" and not failure_image_saved
+            if (total_assets >= max_assets and not is_failure_image) or not path.is_file():
+                continue
             resolved_path = str(path.resolve())
             if resolved_path in seen_paths:
                 continue
             seen_paths.add(resolved_path)
-            suffix = path.suffix.lower()
             if suffix not in {".png", ".xml", ".html", ".mp4", ".webm", ".mov"}:
                 continue
             is_video = suffix in {".mp4", ".webm", ".mov"}
@@ -6310,12 +6371,15 @@ async def _persist_suite_evidence(
                     "kind": "video" if is_video else "screenshot" if suffix == ".png" else "page_source",
                 })
                 total_assets += 1
+                failure_image_saved = failure_image_saved or suffix == ".png"
                 if is_video:
                     video_assets += 1
             else:
                 persistence_failed = True
         if assets:
             evidence["evidence_assets"] = assets
+        if test.status == "failed" and not failure_image_saved:
+            evidence.setdefault("screenshot_status", "not_saved" if persistence_failed else "capture_unavailable")
         # Evidence is staged locally only long enough to copy it into the
         # configured repository. Leave it for the retention sweep if an upload
         # failed so a transient storage outage does not destroy the only copy.

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { AppBar, Avatar, Badge, Box, Button, Chip, Collapse, Dialog, DialogContent, DialogTitle, Divider, Drawer, IconButton, InputAdornment, List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Stack, TextField, Toolbar, Tooltip, Typography, useMediaQuery, useTheme } from "@mui/material";
+import { AppBar, Avatar, Badge, Box, Button, Chip, CircularProgress, Collapse, Dialog, DialogContent, DialogTitle, Divider, Drawer, IconButton, InputAdornment, List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Stack, TextField, Toolbar, Tooltip, Typography, useMediaQuery, useTheme } from "@mui/material";
 import DashboardOutlinedIcon from "@mui/icons-material/DashboardOutlined";
 import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
 import ArchitectureOutlinedIcon from "@mui/icons-material/ArchitectureOutlined";
@@ -24,7 +24,7 @@ import CheckCircleOutlineOutlinedIcon from "@mui/icons-material/CheckCircleOutli
 import { useAuth } from "@/contexts/AuthContext";
 import { useThemeMode } from "@/contexts/ThemeModeContext";
 import ProjectSelector from "@/components/ProjectSelector";
-import { dashboardApi } from "@/services/api";
+import { autopilotActivityApi, dashboardApi } from "@/services/api";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
 import type { DashboardSummary } from "@/types/domain";
 import { qtxpertColors, qtxpertEffects } from "@/theme/theme";
@@ -35,8 +35,8 @@ const compactDrawerWidth = 60;
 const COST_ADMIN_EMAIL = "admin@qtxpert.com";
 const navigation = [
   { to: "/", label: "Dashboard", icon: <DashboardOutlinedIcon />, end: true },
-  { to: "/autopilot", label: "Autopilot", icon: <AutoAwesomeIcon />, badge: "NEW" },
-  { to: "/documents", label: "Document Intelligence", icon: <DescriptionOutlinedIcon />, badge: "AI" },
+  { to: "/autopilot", label: "Autopilot", icon: <AutoAwesomeIcon /> },
+  { to: "/documents", label: "Document Intelligence", icon: <DescriptionOutlinedIcon /> },
   { to: "/design", label: "Test design", icon: <ArchitectureOutlinedIcon /> },
   { to: "/execution", label: "Test execution", icon: <PlayCircleOutlineIcon /> },
   { to: "/reports", label: "Test reports", icon: <AssessmentOutlinedIcon /> },
@@ -57,6 +57,16 @@ const searchablePages = [
   { to: "/test-data/uploads", label: "Test data repository", icon: <CloudUploadOutlinedIcon /> },
   { to: "/test-data/documents", label: "Document repository", icon: <DescriptionOutlinedIcon /> },
 ];
+
+const activityLabels = {
+  analyzing: "Analyzing",
+  discovering: "Discovering",
+  queued: "Queued",
+  running: "Running",
+  waiting_for_input: "Input required",
+  completed: "Complete",
+  failed: "Interrupted",
+};
 
 function buildWorkspaceNotices(data?: DashboardSummary): WorkspaceNotice[] {
   if (!data) return [];
@@ -124,6 +134,28 @@ export default function AppLayout() {
   const [navHovered, setNavHovered] = useState(false);
   const [testDataOpen, setTestDataOpen] = useState(location.pathname.startsWith("/test-data"));
   const canViewCosts = user?.role === "admin" && user.email.trim().toLowerCase() === COST_ADMIN_EMAIL;
+  const activityQuery = useQuery({
+    queryKey: ["autopilot-activity", selectedProjectId],
+    queryFn: async () => (await autopilotActivityApi.current(selectedProjectId)).data,
+    enabled: Boolean(selectedProject),
+    refetchOnWindowFocus: "always",
+    refetchOnReconnect: "always",
+    refetchInterval: (query) => (
+      ["analyzing", "discovering", "queued", "running"].includes(query.state.data?.state || "") ? 4000 : 10000
+    ),
+  });
+  const activity = activityQuery.data;
+  const activityBusy = activity && ["analyzing", "discovering", "queued", "running"].includes(activity.state);
+  const activityProgress = activity?.percent != null
+    ? `${activity.percent}%`
+    : activity?.total_cases
+      ? `${activity.cases_checked ?? 0}/${activity.total_cases}`
+      : activity?.cases_checked ? `${activity.cases_checked} checked` : null;
+  const activityLabel = activity && [activityLabels[activity.state], activityProgress].filter(Boolean).join(" · ");
+  const activityPath = new URLSearchParams(activity ? {
+    job: activity.job_id,
+    ...(activity.run_id ? { run: activity.run_id } : {}),
+  } : {}).toString();
   const attentionQuery = useQuery({
     queryKey: ["dashboard", selectedProjectId],
     queryFn: () => dashboardApi.summary(selectedProjectId).then((response) => response.data),
@@ -215,6 +247,28 @@ export default function AppLayout() {
           />
           <Box sx={{ minWidth: 0, flex: { xs: "1 1 150px", sm: "0 1 340px" }, maxWidth: { sm: 380 } }}><ProjectSelector topLevel /></Box>
           <Box sx={{ flex: 1, minWidth: 0 }} />
+          {activity && <Tooltip title={`Autopilot · ${activityLabel}`}>
+            <Button
+              component={Link}
+              to={`/autopilot?${activityPath}`}
+              size="small"
+              variant="outlined"
+              color={activity.state === "waiting_for_input" ? "warning" : "primary"}
+              aria-label={`Open Autopilot run. ${activityLabel}`}
+              startIcon={activityBusy ? <CircularProgress size={13} color="inherit" /> : <AutoAwesomeIcon fontSize="small" />}
+              sx={{
+                minWidth: 0, flexShrink: 0, px: { xs: .65, sm: 1 }, whiteSpace: "nowrap",
+                "& .MuiButton-startIcon": { mr: .5, ml: 0 },
+                "@media (max-width: 419px)": { "& .MuiButton-startIcon": { mr: 0 } },
+              }}
+            >
+              <Box component="span" sx={{ display: { xs: "none", md: "inline" }, mr: .5 }}>Autopilot</Box>
+              <Box component="span" aria-live="polite" sx={{ "@media (max-width: 419px)": { display: "none" } }}>
+                <Box component="span">{activityLabels[activity.state]}</Box>
+                {activityProgress && <Box component="span" sx={{ display: { xs: "none", sm: "inline" } }}> · {activityProgress}</Box>}
+              </Box>
+            </Button>
+          </Tooltip>}
           <Tooltip title="Search pages and tools · Ctrl/⌘ K">
             <Button
               variant="outlined"
@@ -352,7 +406,6 @@ export default function AppLayout() {
               <ListItemButton key={item.to} component={NavLink} to={item.to} end={item.end} title={!navExpanded ? item.label : undefined} sx={{ ...navSx, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
                 <ListItemIcon sx={{ minWidth: navExpanded ? 38 : "auto", color: "text.secondary", justifyContent: "center" }}>{item.icon}</ListItemIcon>
                 {navExpanded && <ListItemText primary={item.label} primaryTypographyProps={{ fontWeight: 600, fontSize: 14 }} />}
-                {navExpanded && item.badge && <Chip label={item.badge} size="small" sx={{ height: 20, fontSize: 10, fontWeight: 800 }} />}
               </ListItemButton>
             ))}
             <ListItemButton onClick={() => setTestDataOpen((open) => !open)} title={!navExpanded ? "Repositories" : undefined} sx={{ borderRadius: 1.5, mb: 0.5, bgcolor: location.pathname.startsWith("/test-data") ? (isDesignModule ? designColors.primarySoft : "action.selected") : undefined, color: location.pathname.startsWith("/test-data") ? (isDesignModule ? designColors.primary : "primary.main") : undefined, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>

@@ -191,7 +191,6 @@ export default function CostCenterPage() {
 
   return <Box>
     <PageHeader
-      eyebrow="OWNER · FINOPS"
       title="Cost Center"
       description="Actual spend, QTXpert usage estimates and every known platform cost surface that is not yet connected to a billing feed."
       actions={

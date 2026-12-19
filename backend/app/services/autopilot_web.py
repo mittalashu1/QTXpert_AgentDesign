@@ -1260,6 +1260,17 @@ class AutopilotWebService:
                 except Exception as exc:
                     status_value, error = "failed", f"{type(exc).__name__}: {str(exc)[:1200]}"
                 finally:
+                    if status_value == "failed" and not evidence.get("screenshot_path"):
+                        if sensitive_case:
+                            evidence["screenshot_status"] = "suppressed_sensitive_input"
+                        elif page is not None:
+                            captured, warning = await _capture_screenshot(page, evidence_dir / "failure.png")
+                            if captured:
+                                evidence["screenshot_path"] = captured
+                            else:
+                                evidence["screenshot_status"] = "capture_unavailable"
+                            if warning:
+                                evidence["screenshot_warning"] = warning
                     if dialogs:
                         evidence["browser_dialogs"] = list(dict.fromkeys(dialogs))
                     if signed_in_context is not None and context is signed_in_context:

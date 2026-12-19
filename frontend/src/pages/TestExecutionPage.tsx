@@ -540,7 +540,6 @@ export default function TestExecutionPage() {
   return (
     <Box>
       <PageHeader
-        eyebrow="M4 · EXECUTION FABRIC"
         title="Test execution"
         description="Run selected Test Design cases on a paired Android device, BrowserStack, or Playwright and review their evidence."
       />

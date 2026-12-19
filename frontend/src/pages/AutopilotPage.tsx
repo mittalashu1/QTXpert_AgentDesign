@@ -1,17 +1,16 @@
 import { ChangeEvent, Fragment, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Card, CardContent, Checkbox, Chip, CircularProgress, Dialog, DialogActions,
-  DialogContent, DialogTitle, Divider, FormControl, FormControlLabel, Grid, InputLabel,
+  DialogContent, DialogTitle, Divider, FormControl, FormControlLabel, Grid, InputAdornment, InputLabel,
   IconButton, MenuItem, Paper, Radio, RadioGroup, Select, Stack, Switch, Table, TableBody, TableCell, TableContainer,
-  TableHead, TableRow, TextField, Tooltip, Typography,
+  TableHead, TableRow, Tab, Tabs, TextField, Tooltip, Typography,
 } from "@mui/material";
 import AutoAwesomeIcon from "@mui/icons-material/AutoAwesome";
 import CloudUploadOutlinedIcon from "@mui/icons-material/CloudUploadOutlined";
 import DownloadOutlinedIcon from "@mui/icons-material/DownloadOutlined";
 import PlayArrowRoundedIcon from "@mui/icons-material/PlayArrowRounded";
-import SecurityOutlinedIcon from "@mui/icons-material/SecurityOutlined";
 import AccountTreeOutlinedIcon from "@mui/icons-material/AccountTreeOutlined";
 import BugReportOutlinedIcon from "@mui/icons-material/BugReportOutlined";
 import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
@@ -23,7 +22,7 @@ import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
 import { apiClient } from "@/services/apiClient";
-import { autopilotDefectsApi, documentIntelligenceApi, localRunnersApi, uploadsApi } from "@/services/api";
+import { autopilotActivityApi, autopilotDefectsApi, documentIntelligenceApi, localRunnersApi, uploadsApi } from "@/services/api";
 import { DocumentContext } from "@/types/domain";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
 import RepositoryDocumentsPicker from "@/components/RepositoryDocumentsPicker";
@@ -32,6 +31,8 @@ import LocalRunnerPairing from "@/components/LocalRunnerPairing";
 import { repositoryAssetExtension, useRepositoryAssets } from "@/components/repositoryAssets";
 import DefectLogDialog, { type DefectSubmission } from "@/components/DefectLogDialog";
 import AutopilotFixtureDialog from "@/components/AutopilotFixtureDialog";
+import { FieldHint } from "@/components/FieldHint";
+import { RunEvidencePreview, type VisualEvidence } from "@/components/RunEvidencePreview";
 import type { Defect } from "@/types/domain";
 
 const AUTOPILOT_KEEPALIVE_INTERVAL_MS = 60_000;
@@ -464,9 +465,7 @@ const DEFAULT_RUN_INSTRUCTIONS = [
   "Modules: All",
   "Execution scope: Full functional regression",
   SIGN_IN_LINES,
-  "Transactions: Complete UAT journeys and verify their outcomes.",
-  "Test sign-in, both choices on prompts, and positive, negative and boundary cases.",
-  "Generate missing test values where possible. Record blockers and continue.",
+  "Transactions: Complete UAT journeys",
 ].join("\n");
 
 function instructionsForEditor(saved?: string | null) {
@@ -858,23 +857,27 @@ function suiteVideoNote(value: unknown) {
 }
 
 function SuiteExecutionResults({
-  jobId, suite, progress, visible, defects, onDownload, onLogDefect, onRetry, retryDisabled,
+  jobId, initialRunId, suite, progress, visible, defects, onEvidence, onLogDefect, onRetry, retryDisabled,
 }: {
   jobId: string;
+  initialRunId: string;
   suite: SuiteResult | null;
   progress: SuiteRunStatus | null;
   visible: boolean;
   defects: Defect[];
-  onDownload: (asset: SuiteEvidenceAsset) => Promise<void>;
+  onEvidence: (asset: SuiteEvidenceAsset) => void;
   onLogDefect: (test: SuiteTestResult) => void;
   onRetry: (tests: SuiteTestResult[], selection?: SuiteSelection | null) => void;
   retryDisabled: boolean;
 }) {
   const pageSize = 20;
   const [offset, setOffset] = useState(0);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialRunId || null);
   const [historyCase, setHistoryCase] = useState<SuiteTestResult | null>(null);
   const [caseOffset, setCaseOffset] = useState(0);
+  const [outcome, setOutcome] = useState<"all" | "passed" | "failed" | "blocked">("all");
+  const [resultJourney, setResultJourney] = useState("");
+  const [resultType, setResultType] = useState("");
   const history = useQuery({
     queryKey: ["autopilot-suite-history", jobId, offset, suite?.run_id, progress?.run_id, progress?.status],
     enabled: visible,
@@ -902,6 +905,13 @@ function SuiteExecutionResults({
   const result = isCurrent ? suite : historical.data;
   const failed = result?.tests.filter((test) => test.status === "failed") || [];
   const blocked = result?.tests.filter((test) => test.status === "blocked") || [];
+  const resultJourneys = [...new Set(result?.tests.flatMap((test) => test.journey ? [test.journey] : []) ?? [])].sort();
+  const resultTypes = [...new Set(result?.tests.map(normalizedBucket) ?? [])];
+  const shownTests = result?.tests.filter((test) => (
+    (outcome === "all" || test.status === outcome)
+    && (!resultJourneys.includes(resultJourney) || test.journey === resultJourney)
+    && (!resultTypes.some((type) => type === resultType) || normalizedBucket(test) === resultType)
+  )) ?? [];
   const blockerGroups = blocked.reduce((groups, test) => {
     const reason = test.error || test.dependency || "More investigation required";
     groups.set(reason, (groups.get(reason) || 0) + 1);
@@ -911,6 +921,9 @@ function SuiteExecutionResults({
   const changePage = (next: number) => {
     setSelectedId(null);
     setOffset(next);
+    setOutcome("all");
+    setResultJourney("");
+    setResultType("");
   };
 
   if (!suite && !history.isLoading && !history.isError && iterations.length === 0 && offset === 0) return null;
@@ -940,16 +953,36 @@ function SuiteExecutionResults({
     </Alert>}
     {selected?.error && selected.error !== result?.error && <Alert severity="warning">{selected.error}</Alert>}
     {result ? <>
-      <Alert severity={result.status === "passed" ? "success" : result.status === "failed" ? "error" : "warning"}>
-        <strong>{result.passed_count} passed · {result.failed_count} failed · {blocked.length} blocked</strong>
-        <Typography variant="body2">
-          {result.passed_count + result.failed_count} completed with a pass or fail · {result.selected_count} selected · {Math.round(result.duration_seconds)}s
-        </Typography>
-        {result.execution_counts && Object.keys(result.execution_counts).length > 0 && <Typography variant="body2">
-          {result.execution_counts.reused_sign_in_cases || 0} cases reused sign-in · {result.execution_counts.application_resets || 0} app resets
-        </Typography>}
-        {result.error && <Typography variant="body2">{result.error}</Typography>}
-      </Alert>
+      <Stack direction="row" alignItems="center" spacing={.65} useFlexGap flexWrap="wrap">
+        {([
+          ["passed", result.passed_count, "success"],
+          ["failed", result.failed_count, "error"],
+          ["blocked", blocked.length, "warning"],
+        ] as const).map(([status, count, color]) => (
+          <Chip key={status} label={`${count} ${status}`} size="small" color={color}
+            variant={outcome === status ? "filled" : "outlined"} aria-pressed={outcome === status}
+            onClick={() => setOutcome((current) => current === status ? "all" : status)} />
+        ))}
+        <FieldHint label="Run totals">
+          {result.selected_count} cases selected · {Math.round(result.duration_seconds)} seconds
+          {result.execution_counts && Object.keys(result.execution_counts).length > 0 && <>
+            <br />{result.execution_counts.reused_sign_in_cases || 0} cases reused sign-in · {result.execution_counts.application_resets || 0} app resets
+          </>}
+        </FieldHint>
+      </Stack>
+      {result.error && <Alert severity="warning">{result.error}</Alert>}
+      {(resultJourneys.length > 1 || resultTypes.length > 1) && <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
+        {resultJourneys.length > 1 && <TextField select size="small" label="Journey" sx={{ minWidth: 150 }}
+          value={resultJourneys.includes(resultJourney) ? resultJourney : ""} onChange={(event) => setResultJourney(event.target.value)}>
+          <MenuItem value="">All journeys</MenuItem>
+          {resultJourneys.map((journey) => <MenuItem key={journey} value={journey}>{journey}</MenuItem>)}
+        </TextField>}
+        {resultTypes.length > 1 && <TextField select size="small" label="Test type" sx={{ minWidth: 155 }}
+          value={resultTypes.some((type) => type === resultType) ? resultType : ""} onChange={(event) => setResultType(event.target.value)}>
+          <MenuItem value="">All types</MenuItem>
+          {resultTypes.map((type) => <MenuItem key={type} value={type}>{testBucketLabel[type]}</MenuItem>)}
+        </TextField>}
+      </Stack>}
       {(failed.length > 0 || blocked.length > 0) && <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
         {failed.length > 0 && <Button size="small" variant="outlined" disabled={retryDisabled}
           onClick={() => onRetry(failed, selected?.selection)}>Retry failed ({failed.length})</Button>}
@@ -969,7 +1002,7 @@ function SuiteExecutionResults({
             <TableCell>Test</TableCell><TableCell>Status</TableCell><TableCell>Evidence or blocker</TableCell>
             <TableCell align="right">Actions</TableCell>
           </TableRow></TableHead>
-          <TableBody>{result.tests.map((test) => {
+          <TableBody>{shownTests.map((test) => {
             const assets = suiteEvidenceAssets(test);
             const videoNote = suiteVideoNote(test.evidence?.video_status);
             const issue = test.status === "passed" ? "" : test.error || test.dependency;
@@ -977,9 +1010,7 @@ function SuiteExecutionResults({
             return <TableRow key={test.test_id}>
               <TableCell>
                 <Typography variant="body2" fontWeight={700}>{test.title}</Typography>
-                <Typography variant="caption" color="text.secondary">
-                  {[test.journey, test.page_label, test.bucket && testBucketLabel[test.bucket], test.test_id].filter(Boolean).join(" · ")}
-                </Typography>
+                {test.journey && <Typography variant="caption" color="text.secondary">{test.journey}</Typography>}
               </TableCell>
               <TableCell><Chip size="small" label={test.status} variant="outlined"
                 color={test.status === "passed" ? "success" : test.status === "failed" ? "error" : "warning"} /></TableCell>
@@ -990,11 +1021,18 @@ function SuiteExecutionResults({
                 </Typography>}
                 {assets.length > 0 && <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
                   {assets.map((asset) => <Button key={asset.asset_id} size="small" variant="text"
-                    startIcon={<DownloadOutlinedIcon />} onClick={() => void onDownload(asset)}>
+                    onClick={() => onEvidence(asset)}>
                     {evidenceAssetLabel(asset.kind)}
                   </Button>)}
                 </Stack>}
-                {videoNote && <Typography variant="caption" display="block" color="text.secondary">{videoNote}</Typography>}
+                {(videoNote || (test.status === "failed" && !assets.some((asset) => asset.kind === "screenshot"))) &&
+                  <FieldHint label="Evidence availability">
+                    {test.status === "failed" && !assets.some((asset) => asset.kind === "screenshot") && (
+                      test.evidence?.screenshot_status === "suppressed_sensitive_input"
+                        ? "Screenshot capture was withheld during sensitive input. "
+                        : "A screenshot is unavailable for this failure. "
+                    )}{videoNote}
+                  </FieldHint>}
               </TableCell>
               <TableCell align="right">
                 {iterations.length > 0 && <Button size="small" onClick={() => {
@@ -1006,7 +1044,9 @@ function SuiteExecutionResults({
                   onClick={() => onLogDefect(test)}>{logged ? "Logged" : "Log defect"}</Button>}
               </TableCell>
             </TableRow>;
-          })}</TableBody>
+          })}
+            {!shownTests.length && <TableRow><TableCell colSpan={4}>No cases match these filters.</TableCell></TableRow>}
+          </TableBody>
         </Table>
       </TableContainer>}
     </> : selected && !historical.isLoading && !historical.isError &&
@@ -1033,7 +1073,7 @@ function SuiteExecutionResults({
                 <TableCell>
                   <Typography variant="body2">{test?.error || test?.dependency || run.error}</Typography>
                   {test && suiteEvidenceAssets(test).map((asset) => <Button key={asset.asset_id} size="small"
-                    startIcon={<DownloadOutlinedIcon />} onClick={() => void onDownload(asset)}>
+                    onClick={() => onEvidence(asset)}>
                     {evidenceAssetLabel(asset.kind)}
                   </Button>)}
                 </TableCell>
@@ -1074,7 +1114,7 @@ function ResultSection({ id, title, description, icon, action, expanded, onExpan
         {action && <Box sx={{ flexShrink: 0, mr: .5 }}>{action}</Box>}
       </Stack>
     </AccordionSummary>
-    <AccordionDetails id={`${id}-content`} sx={{ px: { xs: 1.25, md: 1.75 }, pt: 0, pb: 1.5 }}>{children}</AccordionDetails>
+    <AccordionDetails sx={{ px: { xs: 1.25, md: 1.75 }, pt: 0, pb: 1.5 }}>{children}</AccordionDetails>
   </Accordion>;
 }
 
@@ -1087,8 +1127,16 @@ function ResultDisclosure({ id, title, meta, children }: { id: string; title: st
 
 export default function AutopilotPage() {
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedJobId = searchParams.get("job") || "";
+  const requestedRunId = searchParams.get("run") || "";
+  const queryClient = useQueryClient();
   const { selectedProjectId, selectedProject } = useSelectedProject();
+  const { data: workspaceActivity } = useQuery({
+    queryKey: ["autopilot-activity", selectedProjectId],
+    queryFn: async () => (await autopilotActivityApi.current(selectedProjectId)).data,
+    enabled: false,
+  });
   const [file, setFile] = useState<File | null>(null);
   const [selectedDocumentAssetIds, setSelectedDocumentAssetIds] = useState<string[]>([]);
   const [documentAnalysisRunId, setDocumentAnalysisRunId] = useState("");
@@ -1104,7 +1152,8 @@ export default function AutopilotPage() {
   const [contextNotice, setContextNotice] = useState("");
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [resultSections, setResultSections] = useState<Record<string, boolean>>({});
-  useEffect(() => { setResultSections({}); }, [analysis?.job_id]);
+  const [caseView, setCaseView] = useState<"plan" | "results" | null>(null);
+  useEffect(() => { setResultSections({}); setCaseView(null); }, [analysis?.job_id]);
   const [generationPlan, setGenerationPlan] = useState<GenerationPlan | null>(null);
   const [applicationMap, setApplicationMap] = useState<ApplicationMap | null>(null);
   const [contextSources, setContextSources] = useState<ScopeSource[]>([]);
@@ -1120,6 +1169,7 @@ export default function AutopilotPage() {
   const [discovery, setDiscovery] = useState<Discovery | null>(null);
   const [automation, setAutomation] = useState<AutomationBundle | null>(null);
   const [suite, setSuite] = useState<SuiteResult | null>(null);
+  const [visualEvidence, setVisualEvidence] = useState<VisualEvidence | null>(null);
   const [suiteDefects, setSuiteDefects] = useState<Defect[]>([]);
   const [defectTarget, setDefectTarget] = useState<SuiteTestResult | null>(null);
   const [defectError, setDefectError] = useState("");
@@ -1177,6 +1227,7 @@ export default function AutopilotPage() {
   const [suiteSubmitting, setSuiteBusy] = useState(false);
   const [suiteRequest, setSuiteRequest] = useState<{ jobId: string; runId: string } | null>(null);
   const [suiteProgress, setSuiteProgress] = useState<(SuiteRunStatus & { jobId: string }) | null>(null);
+  const resumedDiscovery = useRef<string | null>(null);
   const suiteBusy = suiteSubmitting || Boolean(suiteProgress && suiteProgress.jobId === analysis?.job_id);
   const [runSafeSmokeOnly, setRunSafeSmokeOnly] = useState(false);
   const runMode: RunMode = runSafeSmokeOnly ? "safe_smoke" : "functional";
@@ -1534,8 +1585,24 @@ export default function AutopilotPage() {
       // sees a clean pending view instead of the previous job's report.
       clearRunState({ clearSurface: true });
       try {
-        await refreshReportTabs(selectedProjectId);
-        const job = (await apiClient.get<AnalysisJob | null>("/autopilot/jobs/latest", { timeout: 15000 })).data;
+        void refreshReportTabs(selectedProjectId);
+        let jobId = requestedJobId;
+        if (!jobId) {
+          const activity = await queryClient.fetchQuery({
+            queryKey: ["autopilot-activity", selectedProjectId],
+            queryFn: async () => (await autopilotActivityApi.current(selectedProjectId)).data,
+            retry: false,
+          }).catch(() => null);
+          if (activity && activity.state !== "completed" && activity.state !== "failed") jobId = activity.job_id;
+        }
+        const savedJob = jobId ? await apiClient.get<AnalysisJob>(`/autopilot/jobs/${encodeURIComponent(jobId)}`, {
+          params: { project_id: selectedProjectId },
+          timeout: 15000,
+        }).then((response) => response.data).catch((err) => {
+          if ((err as { response?: { status?: number } })?.response?.status === 404) return null;
+          throw err;
+        }) : null;
+        const job = savedJob ?? (await apiClient.get<AnalysisJob | null>("/autopilot/jobs/latest", { timeout: 15000 })).data;
         if (!active) return;
         if (!job) {
           setBusy(false);
@@ -1557,7 +1624,7 @@ export default function AutopilotPage() {
     };
     void restore();
     return () => { active = false; };
-  }, [selectedProjectId, applyJob, clearRunState, pollAnalysis, refreshReportTabs]);
+  }, [selectedProjectId, requestedJobId, applyJob, clearRunState, pollAnalysis, queryClient, refreshReportTabs]);
 
   useEffect(() => {
     let active = true;
@@ -1643,7 +1710,11 @@ export default function AutopilotPage() {
     let observedActive = suiteRequest?.jobId === jobId;
     let lastCompleted = 0;
     let connectionFailures = 0;
+    let checking = false;
     const check = async () => {
+      if (checking || !watching) return;
+      checking = true;
+      window.clearTimeout(timer);
       try {
         const { data: run } = await apiClient.get<SuiteRunStatus | null>(`/autopilot/${jobId}/suite/run`, { timeout: 15000 });
         if (!watching) return;
@@ -1673,15 +1744,57 @@ export default function AutopilotPage() {
           await Promise.all([refreshSuiteDefects(jobId), refreshReport(jobId), refreshWorkflow(jobId)]);
         }
       } catch {
-        if (watching && observedActive) {
+        if (watching) {
           connectionFailures += 1;
           timer = window.setTimeout(check, Math.min(30000, 5000 * connectionFailures));
         }
+      } finally {
+        checking = false;
       }
     };
+    const resumePolling = () => {
+      if (!document.hidden) void check();
+    };
+    window.addEventListener("focus", resumePolling);
+    document.addEventListener("visibilitychange", resumePolling);
     void check();
-    return () => { watching = false; window.clearTimeout(timer); };
+    return () => {
+      watching = false;
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", resumePolling);
+      document.removeEventListener("visibilitychange", resumePolling);
+    };
   }, [analysis?.job_id, suiteRequest, applyJob, refreshSuiteDefects, refreshReport, refreshWorkflow]);
+
+  const restoredDiscoveryActive = Boolean(
+    analysis && workspaceActivity?.job_id === analysis.job_id
+    && !workspaceActivity.run_id && workspaceActivity.state === "discovering",
+  );
+  useEffect(() => {
+    const jobId = analysis?.job_id;
+    if (!jobId) return;
+    if (restoredDiscoveryActive) {
+      if (!busy && !discoveryBusy && !resumeBusy) resumedDiscovery.current = jobId;
+      return;
+    }
+    if (resumedDiscovery.current !== jobId) return;
+    let current = true;
+    resumedDiscovery.current = null;
+    void Promise.all([
+      apiClient.get<AnalysisJob>(`/autopilot/jobs/${jobId}`, { params: { project_id: selectedProjectId } }),
+      apiClient.get<Discovery | null>(`/autopilot/${jobId}/discovery`),
+      apiClient.get<SetupProfile>(`/autopilot/${jobId}/setup`),
+    ]).then(([job, observed, setupResponse]) => {
+      if (!current) return;
+      applyJob(job.data);
+      setDiscovery(observed.data);
+      setSetup(setupResponse.data);
+      void refreshWorkflow(jobId);
+    }).catch((err) => {
+      if (current) setDiscoveryError(readableError(err, "Could not refresh discovery results"));
+    });
+    return () => { current = false; };
+  }, [analysis?.job_id, applyJob, busy, discoveryBusy, refreshWorkflow, restoredDiscoveryActive, resumeBusy, selectedProjectId]);
 
   const stats = useMemo(() => analysis ? {
     tests: analysis.tests.length,
@@ -1884,6 +1997,7 @@ export default function AutopilotPage() {
         }
       }
       applyJob(response.data);
+      void queryClient.invalidateQueries({ queryKey: ["autopilot-activity", selectedProjectId] });
       const completed = await pollAnalysis(response.data.job_id);
       await Promise.all([
         continueFirstPass(completed, selectedTarget),
@@ -1903,18 +2017,12 @@ export default function AutopilotPage() {
     finally { stopKeepalive(); setBusy(false); }
   };
 
-  const selectReportTab = async (reportTab: ReportTab) => {
+  const selectReportTab = (reportTab: ReportTab) => {
     if (busy || !selectedProjectId || reportTab.latest_job_id === analysis?.job_id) return;
     resetRunInstructions();
     setFile(null);
-    setBusy(true); setError(""); resetResult(); setActiveReportTabKey(reportTabKey(reportTab));
-    try {
-      const job = (await apiClient.get<AnalysisJob>(`/autopilot/jobs/${reportTab.latest_job_id}`, { timeout: 20000 })).data;
-      applyJob(job);
-      if (job.status === "uploaded" || job.status === "analyzing") await pollAnalysis(job.job_id);
-    } catch (err) {
-      setError(readableError(err, "Unable to open this report tab"));
-    } finally { setBusy(false); }
+    setError("");
+    setSearchParams({ job: reportTab.latest_job_id }, { replace: true });
   };
 
   const executionPayload = (
@@ -2464,6 +2572,8 @@ export default function AutopilotPage() {
       }, { timeout: 20000 });
       setSuiteProgress({ ...response.data, jobId });
       setSuiteRequest({ jobId, runId: response.data.run_id });
+      setCaseView("results");
+      void queryClient.invalidateQueries({ queryKey: ["autopilot-activity", selectedProjectId] });
       if (!options.target && !options.review) void refreshSavedRunInstructions(jobId);
     } catch (err) { setError(readableError(err, "Autopilot suite execution failed")); }
     finally { stopKeepalive(); setSuiteBusy(false); }
@@ -2481,6 +2591,13 @@ export default function AutopilotPage() {
       window.URL.revokeObjectURL(objectUrl);
     } catch (err) {
       setError(readableError(err, "Evidence download failed"));
+    }
+  };
+  const openSuiteEvidence = (asset: SuiteEvidenceAsset) => {
+    if (asset.kind === "screenshot" || asset.kind === "video") {
+      setVisualEvidence({ asset_id: asset.asset_id, kind: asset.kind, filename: asset.filename });
+    } else {
+      void downloadSuiteEvidence(asset);
     }
   };
   const submitSuiteDefect = async (payload: DefectSubmission) => {
@@ -2641,7 +2758,7 @@ export default function AutopilotPage() {
     ? pairedRunners.flatMap((runner) => runner.last_seen_at ? [runner.last_seen_at] : []).sort().at(-1)
     : undefined;
   const suiteActive = Boolean(suiteProgress && suiteProgress.jobId === analysis?.job_id);
-  const deviceWorkBusy = busy || resumeBusy || discoveryBusy || suiteBusy || suiteActive || smokeBusy;
+  const deviceWorkBusy = busy || resumeBusy || discoveryBusy || restoredDiscoveryActive || suiteBusy || suiteActive || smokeBusy;
   const executionUnavailable = deviceWorkBusy || Boolean(runtimeTargetIssue) || !artifactAvailable;
   const canContinueDiscovery = Boolean(discovery?.can_continue && discovery.exploration_cursor
     && discovery.provider === currentExecutionTarget?.provider && discovery.device_name === currentExecutionTarget.device_name
@@ -2669,16 +2786,6 @@ export default function AutopilotPage() {
     : 0;
   const usedContextSourceCount = contextSources.filter((source) => source.used !== false).length;
   const unusedContextSourceCount = Math.max(0, contextSources.length - usedContextSourceCount);
-  const contextBadge = analysis?.context_considered === true
-    ? { label: "Profile context considered", color: "success" as const }
-    : analysis?.context_considered === false
-      ? { label: "Context not supplied", color: "warning" as const }
-      : { label: "Context provenance unavailable", color: "default" as const };
-  const aiBadge = analysis?.ai_enrichment_used === true
-    ? { label: "AI enrichment used", color: "primary" as const }
-    : analysis?.ai_enrichment_used === false
-      ? { label: "Deterministic fallback", color: "default" as const }
-      : { label: "AI provenance unavailable", color: "default" as const };
   const setupCandidates = analysis
     ? [setup, setupDraft].filter((candidate): candidate is SetupProfile => candidate?.job_id === analysis.job_id)
     : [];
@@ -2746,7 +2853,7 @@ export default function AutopilotPage() {
       ? "Inspecting target…"
       : resumeBusy
         ? "Resuming Autopilot…"
-        : "Start Autopilot";
+        : analysis ? "Analyze target" : "Start discovery";
 
   const targetIsSelected = targetKind === "web" ? Boolean(targetUrl.trim()) : Boolean(file || selectedUploadId);
   const targetName = targetKind === "web"
@@ -2773,6 +2880,9 @@ export default function AutopilotPage() {
   } satisfies SuiteSelection : null);
   const observedCheckpoint = checkpointWaiting && !discovery?.skip_sign_in;
   const hasResults = Boolean(suite || execution || workflowPhase === "failed" || workflowPhase === "partial");
+  const showResultCases = hasResults || suiteActive || executionHistory.length > 0;
+  const visibleCaseView = showResultCases ? caseView ?? "results" : "plan";
+  const casesExpanded = resultSections["autopilot-cases"] ?? showResultCases;
   const planReady = Boolean(analysis && (discoveryVerifiedForExecution(discovery) || discoverySupportsPromptReplay(discovery, analysis.tests)));
   const showTransactions = activeTargetKind !== "web" && Boolean(executionProviders.data?.full_uat_sandbox_verified);
   const activeSafeSmoke = runSafeSmokeOnly && runScope !== "repeat";
@@ -2780,6 +2890,8 @@ export default function AutopilotPage() {
     : runScope === "repeat" ? "Repeat last run"
       : runScope === "modules" ? "Run selected modules" : "Run complete app";
   const scrollToSection = (sectionId: string) => {
+    if (sectionId === "autopilot-test-coverage") setCaseView("plan");
+    if (sectionId === "autopilot-results" || sectionId === "autopilot-smoke") setCaseView("results");
     const target = document.getElementById(sectionId);
     const accordionIds: string[] = [];
     let ancestor = target;
@@ -2823,9 +2935,6 @@ export default function AutopilotPage() {
       justifyContent="space-between" alignItems={{ sm: "center" }} sx={{ py: 1 }}>
       <Box>
         <Typography id="autopilot-page-title" component="h1" variant="h4" fontWeight={800}>Autopilot</Typography>
-        {!analysis && !busy && <Typography variant="body2" color="text.secondary" sx={{ mt: .35 }}>
-          Choose an app or website to test.
-        </Typography>}
       </Box>
       <Button variant="outlined" startIcon={<FolderOutlinedIcon />} disabled={deviceWorkBusy}
         onClick={() => setSavedAnalysesOpen(true)}>Saved analyses</Button>
@@ -2840,9 +2949,9 @@ export default function AutopilotPage() {
           </Box>
         </Stack>
       </AccordionSummary>
-      <AccordionDetails id="autopilot-scope-content" sx={{ px: { xs: 1.25, md: 1.75 }, pt: 0, pb: 1.5 }}>
-      <Grid container spacing={1.25} sx={{ mb: 1.5 }}>
-        <Grid item xs={12} md={4}>
+      <AccordionDetails sx={{ px: { xs: 1.25, md: 1.75 }, pt: 0, pb: 1.5 }}>
+      <Grid container spacing={1} sx={{ mb: 1 }}>
+        <Grid item xs={12} sm={6} md={3}>
           <FormControl fullWidth size="small" disabled={busy || contextBusy}>
             <InputLabel id="autopilot-target-label">Target type</InputLabel>
             <Select labelId="autopilot-target-label" label="Target type" value={targetKind} onChange={(event) => {
@@ -2862,7 +2971,7 @@ export default function AutopilotPage() {
             </Select>
           </FormControl>
         </Grid>
-        {targetKind === "web" && <Grid item xs={12} md={8}><TextField fullWidth size="small" label="Website URL" placeholder="https://qa.example.com" value={targetUrl} disabled={busy} onChange={(event) => {
+        {targetKind === "web" && <Grid item xs={12} md={9}><TextField fullWidth size="small" label="Website URL" placeholder="https://qa.example.com" value={targetUrl} disabled={busy} onChange={(event) => {
           const nextUrl = event.target.value;
           setTargetUrl(nextUrl);
           if (contextSource === "default" || instructionsJobId.current) {
@@ -2872,8 +2981,41 @@ export default function AutopilotPage() {
           if (instructionsJobId.current) resetRunInstructions();
           resetResult();
         }} /></Grid>}
-        {targetKind === "android" && <Grid item xs={12} md={8}>
-          <TextField select fullWidth size="small" id="autopilot-execution-provider" label="Execution provider"
+        {targetKind !== "web" && <Grid item xs={12} sm={6} md={5}><Stack spacing={.65}>
+          <RepositoryAssetPicker
+            projectId={selectedProjectId}
+            value={selectedUploadId}
+            assets={storedApks}
+            assetsLoading={repositoryLoading}
+            assetsError={mobileAssets.isError}
+            extensions={["apk", "ipa"]}
+            cacheKey="autopilot-mobile-assets"
+            label="App build"
+            emptyLabel="Upload a new build"
+            noAssetsMessage="Upload an APK or IPA to get started."
+            helperText=""
+            showSelectedDetails={false}
+            onChange={(value, selected) => {
+               setSelectedUploadId(value);
+               if (selected) {
+                 setFile(null);
+                 const nextTarget = repositoryAssetExtension(selected) === "ipa" ? "ios" : "android";
+                 setTargetKind(nextTarget);
+                 setContext(contextForTarget(selectedProfile, nextTarget, selected.filename.replace(/\.(apk|ipa)$/i, "")));
+                 setContextSource("default");
+               }
+              if (!analysis) resetResult(); else setError("");
+            }}
+            disabled={busy || contextBusy}
+          />
+          <Button component="label" size="small" variant="outlined"
+            startIcon={<CloudUploadOutlinedIcon />} disabled={busy}>
+            {file ? file.name : "Upload app build"}
+            <input hidden type="file" accept=".apk,.ipa,application/vnd.android.package-archive,application/octet-stream" onChange={onFile} />
+          </Button>
+        </Stack></Grid>}
+        {targetKind === "android" && <Grid item xs={12} sm={6} md={4}>
+          <TextField select fullWidth size="small" id="autopilot-execution-provider" label="Run on"
             value={androidProvider} disabled={deviceWorkBusy} SelectProps={{ displayEmpty: true }} InputLabelProps={{ shrink: true }}
             onChange={(event) => {
               setAndroidProvider(event.target.value as AndroidProvider);
@@ -2884,8 +3026,8 @@ export default function AutopilotPage() {
             <MenuItem value="browserstack">BrowserStack</MenuItem>
           </TextField>
         </Grid>}
-        {targetKind === "ios" && <Grid item xs={12} md={8}>
-          <TextField fullWidth size="small" label="Execution provider" value="BrowserStack" InputProps={{ readOnly: true }} />
+        {targetKind === "ios" && <Grid item xs={12} sm={6} md={8}>
+          <TextField fullWidth size="small" label="Run on" value="BrowserStack" InputProps={{ readOnly: true }} />
         </Grid>}
         {startExecutionTarget?.provider === "local_runner" && <Grid item xs={12}>
           <Stack spacing={.65}>
@@ -2901,10 +3043,12 @@ export default function AutopilotPage() {
                 onClick={() => void localRunners.refetch()}>Refresh devices</Button>
               {pairRunner}
             </Stack>
-            <Typography variant="body2" color="text.secondary" role="status">
-              {startTargetIssue || "Android device ready for discovery."}
-              {startTargetIssue && offlineRunnerLastSeen && ` Last seen ${new Date(offlineRunnerLastSeen).toLocaleString()}.`}
-            </Typography>
+            {startTargetIssue && <Stack direction="row" alignItems="center" spacing={.5}>
+              <Typography variant="body2" color="text.secondary" role="status">{startTargetIssue}</Typography>
+              {offlineRunnerLastSeen && <FieldHint label="Last runner connection">
+                Last seen {new Date(offlineRunnerLastSeen).toLocaleString()}.
+              </FieldHint>}
+            </Stack>}
           </Stack>
         </Grid>}
         {targetKind !== "web" && startExecutionTarget?.provider === "browserstack" && <Grid item xs={12} md={8}>
@@ -2921,48 +3065,20 @@ export default function AutopilotPage() {
           </Box>
         </Grid>}
       </Grid>
-      <Grid container spacing={2}>
-        {targetKind !== "web" && <Grid item xs={12} md={5}><Stack spacing={1.25}>
-          <RepositoryAssetPicker
-            projectId={selectedProjectId}
-            value={selectedUploadId}
-            assets={storedApks}
-            assetsLoading={repositoryLoading}
-            assetsError={mobileAssets.isError}
-            extensions={["apk", "ipa"]}
-            cacheKey="autopilot-mobile-assets"
-            label="App build"
-            emptyLabel="Upload a new build"
-            helperText=""
-            showSelectedDetails={false}
-            onChange={(value, selected) => {
-               setSelectedUploadId(value);
-               if (selected) {
-                 setFile(null);
-                 const nextTarget = repositoryAssetExtension(selected) === "ipa" ? "ios" : "android";
-                 setTargetKind(nextTarget);
-                 setContext(contextForTarget(selectedProfile, nextTarget, selected.filename.replace(/\.(apk|ipa)$/i, "")));
-                 setContextSource("default");
-               }
-              if (!analysis) resetResult(); else setError("");
-            }}
-            disabled={busy || contextBusy}
-          />
-          {!selectedStoredApk && <Button component="label" variant="outlined"
-            startIcon={<CloudUploadOutlinedIcon />} disabled={busy}>
-            {file ? file.name : "Upload app build"}
-            <input hidden type="file" accept=".apk,.ipa,application/vnd.android.package-archive,application/octet-stream" onChange={onFile} />
-          </Button>}
-        </Stack></Grid>}
-        <Grid item xs={12} md={targetKind === "web" ? 12 : 7}>
-          <TextField fullWidth multiline minRows={5} maxRows={10} inputProps={{ maxLength: 8000, spellCheck: false }}
-            label="Run instructions" autoComplete="off" disabled={deviceWorkBusy}
+      <Grid container spacing={1.25}>
+        <Grid item xs={12} md={8}>
+          <TextField fullWidth size="small" multiline minRows={3} maxRows={6} inputProps={{ maxLength: 8000, spellCheck: false }}
+            label="Run instructions (optional)" autoComplete="off" disabled={deviceWorkBusy}
             placeholder={DEFAULT_RUN_INSTRUCTIONS}
             value={runInstructions} onChange={(event) => setRunInstructions(event.target.value)}
-            helperText="Enter UAT sign-in details if needed. For other inputs, use Test data: Field = Value." />
+            InputProps={{ endAdornment: <InputAdornment position="end" sx={{ alignSelf: "flex-start", mt: 1 }}>
+              <FieldHint label="Help with run instructions">
+                Supply a UAT User ID and Password when needed. For other inputs, use <code>Test data: Field = Value</code>.
+                Autopilot covers positive and negative cases, including available prompt choices.
+              </FieldHint>
+            </InputAdornment> }} />
           <Stack direction="row" alignItems="center" flexWrap="wrap" sx={{ mt: .5 }}>
             <FormControlLabel control={<Checkbox size="small" checked={reuseExistingTestData} disabled={deviceWorkBusy} onChange={(event) => setReuseExistingTestData(event.target.checked)} />} label="Use saved Test Data" />
-            <Button size="small" onClick={resetToDefaultBrief} disabled={deviceWorkBusy || contextBusy}>Reset brief</Button>
           </Stack>
         </Grid>
       </Grid>
@@ -2972,10 +3088,8 @@ export default function AutopilotPage() {
       </Alert>}
       <Stack direction={{ xs: "column", sm: "row" }} spacing={1} useFlexGap flexWrap="wrap" sx={{ mt: 1.5 }}>
         <Button disabled={!targetIsSelected || deviceWorkBusy || !selectedProjectId || (!checkpointWaiting && Boolean(startAnalysisIssue))}
-          onClick={checkpointWaiting ? () => openSetup() : () => void analyze()} variant="contained"
+          onClick={checkpointWaiting ? () => openSetup() : () => void analyze()} variant={analysis ? "outlined" : "contained"}
           startIcon={busy || resumeBusy ? <CircularProgress size={16} color="inherit" /> : <AutoAwesomeIcon />}>{analysisButtonLabel}</Button>
-        {analysis && <Button disabled={deviceWorkBusy || !selectedProjectId || Boolean(startAnalysisIssue)}
-          onClick={startRerun}>Rerun this analysis</Button>}
       </Stack>
       <Box component="details" sx={{ mt: 1.5 }}>
         <Typography component="summary" variant="body2" sx={{ cursor: "pointer" }}>Setup options</Typography>
@@ -2983,6 +3097,9 @@ export default function AutopilotPage() {
           <FormControlLabel control={<Checkbox size="small" checked={saveInitialInputsForReuse} disabled={deviceWorkBusy}
             onChange={(event) => setSaveInitialInputsForReuse(event.target.checked)} />} label="Save other inputs to Test Data" />
           <Button size="small" onClick={() => navigate("/test-data/uploads")}>Open Test Data</Button>
+          <Button size="small" onClick={resetToDefaultBrief} disabled={deviceWorkBusy || contextBusy}>Reset brief</Button>
+          {analysis && <Button size="small" disabled={deviceWorkBusy || !selectedProjectId || Boolean(startAnalysisIssue)}
+            onClick={startRerun}>Reanalyze build</Button>}
           <Button size="small" onClick={() => void generateContext(context.trim() ? "improve" : "generate")} disabled={deviceWorkBusy || contextBusy}
             startIcon={contextBusy ? <CircularProgress size={14} /> : <AutoAwesomeIcon />}>{contextBusy ? "Writing context…" : context.trim() ? "Improve context with AI" : "Generate context with AI"}</Button>
         </Stack>
@@ -3013,7 +3130,7 @@ export default function AutopilotPage() {
               : suiteActive && suiteProgress?.activity === "execution"
                 ? suiteProgress.cases_checked ? "Testing the app" : "Preparing cases and connecting to the target"
               : suiteActive && suiteProgress?.activity === "discovery" ? "Discovering screens and journeys"
-              : discoveryBusy || resumeBusy ? "Checking the target and mapping navigation"
+              : discoveryBusy || restoredDiscoveryActive || resumeBusy ? "Discovering screens and journeys"
               : suiteBusy ? "Starting execution" : "Analyzing the target"}
           </Typography>
           <Typography variant="body2" color="text.secondary">
@@ -3043,7 +3160,6 @@ export default function AutopilotPage() {
               {discovery.authenticated_surface_observed ? " · Signed in" : discovery.skip_sign_in ? " · Continued without sign-in" : ""}
             </Typography>}
           </Box>
-          {hasResults && <Button size="small" onClick={() => scrollToSection(execution && !suite ? "autopilot-smoke" : "autopilot-results")}>View results</Button>}
         </Stack>
         {observedCheckpoint ? <Stack spacing={1}>
           <Typography variant="body2">Discovery found {pendingCheckpointRequests[0]?.field_label || pendingCheckpointRequests[0]?.label || "a sign-in requirement"}.</Typography>
@@ -3053,7 +3169,7 @@ export default function AutopilotPage() {
           </Stack>
         </Stack> : planReady ? <>
           <FormControl>
-            <Typography id="autopilot-run-scope-label" variant="subtitle2">What do you want to run?</Typography>
+            <Typography id="autopilot-run-scope-label" variant="subtitle2">Test scope</Typography>
             <RadioGroup row aria-labelledby="autopilot-run-scope-label" value={runScope}
               onChange={(event) => {
                 const next = event.target.value as RunScope;
@@ -3081,7 +3197,9 @@ export default function AutopilotPage() {
               </MenuItem>)}
             </Select>
           </FormControl>}
-          {runScope !== "repeat" && <><TextField select size="small" fullWidth label="Coverage"
+          {runScope !== "repeat" && <Box component="details">
+          <Typography component="summary" variant="body2" sx={{ cursor: "pointer" }}>Run options</Typography>
+          <TextField select size="small" fullWidth label="Coverage" sx={{ mt: 1, maxWidth: 280 }}
             value={runScope === "complete" && coverageReview.coverage === "quick" ? "regression" : coverageReview.coverage}
             disabled={runSafeSmokeOnly}
             onChange={(event) => setCoverageReview((current) => ({ ...current, coverage: event.target.value as RunCoverage }))}>
@@ -3107,7 +3225,7 @@ export default function AutopilotPage() {
               }))} />} label="Include UAT transaction submissions" />}
             <FormControlLabel control={<Checkbox size="small" checked={runSafeSmokeOnly}
               onChange={(event) => setRunSafeSmokeOnly(event.target.checked)} />} label="Run safe smoke only" />
-          </Stack></>}
+          </Stack></Box>}
           {discovery?.skip_sign_in && <Typography variant="body2" color="text.secondary">Sign-in-dependent cases may need another discovery pass.</Typography>}
           <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
             <Button variant="contained" startIcon={<PlayArrowRoundedIcon />}
@@ -3121,7 +3239,6 @@ export default function AutopilotPage() {
               }}>{discoveryVerifiedForExecution(discovery) || activeSafeSmoke || runScope === "repeat" ? startReviewLabel : "Test observed prompts"}</Button>
             {fixtureRequests.length > 0 && <Button onClick={() => setFixtureDialogOpen(true)}>Supply Test Data</Button>}
             {discovery?.skip_sign_in && checkpointWaiting && <Button onClick={() => openSetup()}>Add sign-in</Button>}
-            {effectivePlan?.editable && <Button onClick={openPlanEditor}>Edit plan</Button>}
             {continueDiscoveryButton}
           </Stack>
         </> : <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
@@ -3141,47 +3258,52 @@ export default function AutopilotPage() {
     {contextNotice && <Alert severity="info">{contextNotice}</Alert>}
 
     {analysis && stats && <>
-      {(hasResults || suiteActive) && <ResultSection id="autopilot-results" title="Results"
-        icon={<FactCheckOutlinedIcon fontSize="small" />}
-        expanded={resultSections["autopilot-results"] ?? Boolean(suite)}
-        onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-results": expanded }))}>
-        {suite && report?.metrics && <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-          Latest outcomes across iterations · {report.metrics.passed_count} passed · {report.metrics.failed_count} failed · {report.metrics.blocked_count} blocked
-        </Typography>}
-        <SuiteExecutionResults key={analysis.job_id} jobId={analysis.job_id} suite={suite} progress={suiteProgress}
-          visible={resultSections["autopilot-results"] ?? Boolean(suite)} defects={suiteDefects}
-          onDownload={downloadSuiteEvidence}
-          onLogDefect={(test) => { setDefectError(""); setDefectTarget(test); }}
-          retryDisabled={executionUnavailable || activeSafeSmoke}
-          onRetry={(tests, retrySelection) => {
-            const currentIds = new Set(analysis.tests.map((test) => test.id));
-            const testIds = tests.filter((test) => currentIds.has(test.test_id)).map((test) => test.test_id);
-            if (testIds.length) void runSuite(analysis.job_id, { testIds, review: true, retrySelection });
-            else setContextNotice("These cases belong to an earlier build. Open that analysis to rerun them.");
-          }} />
-      </ResultSection>}
-
-      {(runSafeSmokeOnly || execution || executionHistory.length > 0) && <ResultSection id="autopilot-smoke" title="Smoke runs" icon={<PlayArrowRoundedIcon fontSize="small" />} expanded={resultSections["autopilot-smoke"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-smoke": expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
-      {execution && <Alert sx={{ mt: 2 }} severity={execution.status === "passed" ? "success" : execution.status === "blocked" ? "warning" : "error"}>Smoke: <b>{execution.status.toUpperCase()}</b> · {execution.provider} · {execution.duration_seconds}s{execution.current_package ? ` · ${execution.current_package}` : ""}{execution.error ? ` · ${execution.error}` : ""}</Alert>}
-      {execution && (execution.screenshot_asset_id || execution.page_source_asset_id) && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>Evidence is retained with this run and is available in Test Reports.</Typography>}
-      {executionHistory.length > 0 && <Box sx={{ mt: 2 }}><Typography variant="subtitle2" fontWeight={800}>Previous smoke runs</Typography><Stack spacing={1} sx={{ mt: 1 }}>{executionHistory.map((item) => <Paper key={item.execution_id} variant="outlined" sx={{ p: 1.25 }}><Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }} justifyContent="space-between"><Box><Typography variant="body2" fontWeight={700}>{item.status.toUpperCase()} · {item.request.provider} · {item.request.device_name}</Typography><Typography variant="caption" color="text.secondary">{new Date(item.created_at).toLocaleString()} · {item.duration_seconds}s</Typography></Box><Button size="small" variant="outlined" disabled={!runSafeSmokeOnly || smokeBusy} onClick={() => rerunSmoke(item.execution_id)}>Rerun</Button></Stack></Paper>)}</Stack></Box>}
-       </CardContent></ResultSection>}
-
-      <ResultSection id="autopilot-test-coverage" title="Test cases" action={<Chip size="small" label={analysis.tests.length} variant="outlined" />} icon={<BugReportOutlinedIcon fontSize="small" />} expanded={resultSections["autopilot-test-coverage"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-test-coverage": expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
+      <ResultSection id="autopilot-cases" title="Cases" icon={<BugReportOutlinedIcon fontSize="small" />}
+        expanded={casesExpanded}
+        onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-cases": expanded }))}>
+        {showResultCases && <Tabs value={visibleCaseView} onChange={(_, view: "results" | "plan") => setCaseView(view)}
+          aria-label="Case view" sx={{ minHeight: 40 }}>
+          <Tab value="results" label="Results" sx={{ minHeight: 40 }} />
+          <Tab value="plan" label="Test plan" sx={{ minHeight: 40 }} />
+        </Tabs>}
+        {showResultCases && <Box id="autopilot-results" hidden={visibleCaseView !== "results"} sx={{ scrollMarginTop: 16 }}>
+          <SuiteExecutionResults key={`${analysis.job_id}:${requestedRunId}`} jobId={analysis.job_id} initialRunId={requestedRunId} suite={suite} progress={suiteProgress}
+            visible={casesExpanded && visibleCaseView === "results"} defects={suiteDefects}
+            onEvidence={openSuiteEvidence}
+            onLogDefect={(test) => { setDefectError(""); setDefectTarget(test); }}
+            retryDisabled={executionUnavailable || activeSafeSmoke}
+            onRetry={(tests, retrySelection) => {
+              const currentIds = new Set(analysis.tests.map((test) => test.id));
+              const testIds = tests.filter((test) => currentIds.has(test.test_id)).map((test) => test.test_id);
+              if (testIds.length) void runSuite(analysis.job_id, { testIds, review: true, retrySelection });
+              else setContextNotice("These cases belong to an earlier build. Open that analysis to rerun them.");
+            }} />
+          {(execution || executionHistory.length > 0) && <ResultSection id="autopilot-smoke" title="Smoke runs" icon={<PlayArrowRoundedIcon fontSize="small" />} expanded={resultSections["autopilot-smoke"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-smoke": expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
+          {execution && <Alert sx={{ mt: 2 }} severity={execution.status === "passed" ? "success" : execution.status === "blocked" ? "warning" : "error"}>Smoke: <b>{execution.status.toUpperCase()}</b> · {execution.provider} · {execution.duration_seconds}s{execution.current_package ? ` · ${execution.current_package}` : ""}{execution.error ? ` · ${execution.error}` : ""}</Alert>}
+      {execution?.screenshot_asset_id && <Button size="small" onClick={() => openSuiteEvidence({
+        asset_id: execution.screenshot_asset_id!, kind: "screenshot",
+      })}>Screenshot</Button>}
+          {executionHistory.length > 0 && <Box sx={{ mt: 2 }}><Typography variant="subtitle2" fontWeight={800}>Previous smoke runs</Typography><Stack spacing={1} sx={{ mt: 1 }}>{executionHistory.map((item) => <Paper key={item.execution_id} variant="outlined" sx={{ p: 1.25 }}><Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }} justifyContent="space-between"><Box><Typography variant="body2" fontWeight={700}>{item.status.toUpperCase()} · {item.request.provider} · {item.request.device_name}</Typography><Typography variant="caption" color="text.secondary">{new Date(item.created_at).toLocaleString()} · {item.duration_seconds}s</Typography></Box><Button size="small" variant="outlined" disabled={!runSafeSmokeOnly || smokeBusy} onClick={() => rerunSmoke(item.execution_id)}>Rerun</Button></Stack></Paper>)}</Stack></Box>}
+           </CardContent></ResultSection>}
+        </Box>}
+        <Box id="autopilot-test-coverage" hidden={visibleCaseView !== "plan"} sx={{ scrollMarginTop: 16 }}>
+          <CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
         <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" sx={{ mt: 1.5 }}>
-          <Chip size="small" label="All cases" color={testBucketFilter === "all" ? "primary" : "default"} variant={testBucketFilter === "all" ? "filled" : "outlined"} onClick={() => { setTestBucketFilter("all"); setSuiteOutcomeFilter("all"); setJourneyFilter("all"); }} />
-          {Object.prototype.hasOwnProperty.call(COVERAGE_GROUP_LABELS, testBucketFilter) && <Chip size="small" label={`Coverage: ${COVERAGE_GROUP_LABELS[testBucketFilter as keyof typeof COVERAGE_GROUP_LABELS]}`} color="primary" variant="outlined" onDelete={() => setTestBucketFilter("all")} />}
-          {TEST_BUCKETS.filter((bucket) => bucketCounts[bucket]).map((bucket) => (
-            <Chip
-              key={bucket}
-              size="small"
-              label={testBucketLabel[bucket]}
-              color={testBucketFilter === bucket ? "primary" : "default"}
-              variant={testBucketFilter === bucket ? "filled" : "outlined"}
-              onClick={() => setTestBucketFilter(bucket)}
-            />
-          ))}
-          {suiteOutcomeFilter !== "all" && <Chip size="small" label={`Outcome: ${suiteOutcomeFilter === "incomplete" ? "not complete" : suiteOutcomeFilter}`} color="info" variant="outlined" onDelete={() => setSuiteOutcomeFilter("all")} />}
+          <TextField select size="small" label="Test type" value={testBucketFilter} sx={{ minWidth: 160 }}
+            onChange={(event) => setTestBucketFilter(event.target.value as TestBucketFilter)}>
+            <MenuItem value="all">All types</MenuItem>
+            {Object.entries(COVERAGE_GROUP_LABELS).map(([key, label]) => <MenuItem key={key} value={key}>{label}</MenuItem>)}
+            {TEST_BUCKETS.filter((bucket) => bucketCounts[bucket]).map((bucket) => (
+              <MenuItem key={bucket} value={bucket}>{testBucketLabel[bucket]}</MenuItem>
+            ))}
+          </TextField>
+          {hasResults && <TextField select size="small" label="Outcome" value={suiteOutcomeFilter} sx={{ minWidth: 140 }}
+            onChange={(event) => setSuiteOutcomeFilter(event.target.value as typeof suiteOutcomeFilter)}>
+            <MenuItem value="all">All outcomes</MenuItem>
+            <MenuItem value="passed">Passed</MenuItem>
+            <MenuItem value="failed">Failed</MenuItem>
+            <MenuItem value="incomplete">Incomplete</MenuItem>
+          </TextField>}
           {journeyOptions.length > 0 && <FormControl size="small" sx={{ minWidth: 190 }}>
             <InputLabel id="autopilot-journey-filter-label">Journey</InputLabel>
             <Select labelId="autopilot-journey-filter-label" label="Journey" value={journeyOptions.includes(journeyFilter) ? journeyFilter : "all"} onChange={(event) => setJourneyFilter(event.target.value)}>
@@ -3190,15 +3312,8 @@ export default function AutopilotPage() {
             </Select>
           </FormControl>}
         </Stack>
-        <Tooltip title="Generated cases are plans until run. Sign-in secrets are stored separately and never sent to the model."><InfoOutlinedIcon sx={{ mt: 1, fontSize: 18, color: "text.secondary" }} /></Tooltip>
-        <Box sx={{ mt: 1.5, p: 1.5, border: "1px solid", borderColor: "divider", borderRadius: 2, bgcolor: "action.hover" }}>
-          <Stack direction={{ xs: "column", sm: "row" }} spacing={1} justifyContent="space-between" alignItems={{ sm: "center" }}>
-            <Box>
-              <Typography variant="subtitle2" fontWeight={800}>Plan at a glance</Typography>
-              <Typography variant="caption" color="text.secondary">The plan is generated from the selected profile, target evidence and optional documents. Execution status is reported separately.</Typography>
-            </Box>
-            <Chip size="small" label={analysis.ai_enrichment_used ? "AI-enriched plan" : "Evidence/rules baseline"} color={analysis.ai_enrichment_used ? "primary" : "default"} variant="outlined" />
-           </Stack>
+        <Box component="details" sx={{ mt: 1.25, px: 1, py: .75, border: "1px solid", borderColor: "divider", borderRadius: 2 }}>
+          <Typography component="summary" variant="body2" sx={{ cursor: "pointer" }}>Generation plan</Typography>
            {effectivePlan && <Box sx={{ mt: 1.25, p: 1.25, border: "1px solid", borderColor: planAwaitingApproval ? "warning.light" : "divider", borderRadius: 1.5, bgcolor: "background.paper" }}>
              <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }} justifyContent="space-between">
                <Box sx={{ minWidth: 0 }}>
@@ -3206,7 +3321,6 @@ export default function AutopilotPage() {
                    <Typography variant="body2" fontWeight={800}>Generation plan v{effectivePlan.version}</Typography>
                    <Chip size="small" label={workflowPhaseLabel(workflowPhase)} color={planAwaitingApproval ? "warning" : "success"} variant="outlined" />
                  </Stack>
-                 <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .35 }}>Selected coverage areas for this run. Current case totals and outcomes appear above.</Typography>
                </Box>
                <Stack direction="row" spacing={.75} flexShrink={0}>
                  {effectivePlan.editable && <Button size="small" variant="text" onClick={openPlanEditor} disabled={workflowBusy || discoveryBusy}>Edit plan</Button>}
@@ -3214,7 +3328,6 @@ export default function AutopilotPage() {
                </Stack>
              </Stack>
              <Stack direction="row" spacing={.5} useFlexGap flexWrap="wrap" sx={{ mt: .9 }}>
-               <Button size="small" variant="text" onClick={openPlanEditor} disabled={!effectivePlan.editable || workflowBusy || discoveryBusy}>{effectivePlan.items.filter((item) => item.status !== "skipped").length} scope areas · edit</Button>
                
                <Tooltip title={effectivePlan.runtime_gate}><InfoOutlinedIcon sx={{ fontSize: 16, color: "text.secondary" }} /></Tooltip>
              </Stack>
@@ -3338,9 +3451,11 @@ export default function AutopilotPage() {
             </TableBody>
           </Table>
         </TableContainer>
-       </CardContent></ResultSection>
+       </CardContent>
+        </Box>
+      </ResultSection>
 
-      <ResultSection id="autopilot-run-details" title="Run details" icon={<InfoOutlinedIcon fontSize="small" />}
+      <ResultSection id="autopilot-run-details" title="More details" icon={<InfoOutlinedIcon fontSize="small" />}
         expanded={resultSections["autopilot-run-details"] || false}
         onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-run-details": expanded }))}>
         <Stack spacing={.75}>
@@ -3355,17 +3470,20 @@ export default function AutopilotPage() {
             <CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
               <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
                 <Typography variant="caption" color="text.secondary">
-                  {report.role} · {report.prepared_for}{report.last_run_at ? ` · ${new Date(report.last_run_at).toLocaleString()}` : ""}
+                  {report.last_run_at ? `Updated ${new Date(report.last_run_at).toLocaleString()}` : ""}
                 </Typography>
                 <Tooltip title="Delete this report"><IconButton size="small" color="error" aria-label="Delete this Test and Audit Report" onClick={() => setDeleteReportOpen(true)} disabled={busy || deleteReportBusy}><CloseRoundedIcon /></IconButton></Tooltip>
               </Stack>
               <Alert severity={report.recommendation === "NO_GO" ? "error" : reportPending ? "info" : "warning"} sx={{ mt: 2 }}><b>{report.recommendation.replaceAll("_", "-")}</b> — {report.rationale}</Alert>
+              {suite && report?.metrics && <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+                Latest outcomes across iterations · {report.metrics.passed_count} passed · {report.metrics.failed_count} failed · {report.metrics.blocked_count} blocked
+              </Typography>}
               {reportPending ? <ResultDisclosure id="autopilot-report-pending" title="Assessment status" meta="Pending"><Typography variant="body2" color="text.secondary">Run outcomes appear in the coverage summary after execution.</Typography></ResultDisclosure>
                 : <Button sx={{ mt: 1.5 }} onClick={() => scrollToSection("autopilot-test-coverage")}>View cases and outcomes</Button>}
               {(report.evidence_assets || []).length > 0 && <Box component="details" id="autopilot-report-evidence" data-autopilot-section="autopilot-report-evidence" sx={{ mt: 1.5, p: 1.25, border: "1px solid", borderColor: "divider", borderRadius: 2, bgcolor: "action.hover", scrollMarginTop: 16, "& > summary::-webkit-details-marker": { display: "none" } }}>
                 <Stack component="summary" direction="row" spacing={.75} alignItems="center" sx={{ cursor: "pointer", listStyle: "none" }}><Typography variant="subtitle2" fontWeight={800} sx={{ flex: 1 }}>Evidence</Typography><Chip size="small" label={`${(report.evidence_assets || []).length} assets`} variant="outlined" /><ExpandMoreRoundedIcon fontSize="small" color="action" /></Stack>
                 <Stack id="autopilot-report-evidence-list" direction="row" spacing={.5} useFlexGap flexWrap="wrap" sx={{ mt: .9, scrollMarginTop: 16 }}>
-                  {(report.evidence_assets || []).map((asset) => <Button key={asset.asset_id} size="small" variant="outlined" startIcon={<DownloadOutlinedIcon />} onClick={() => { void downloadSuiteEvidence(asset); }} title={asset.title || asset.filename}>{evidenceAssetLabel(asset.kind)}{asset.bucket ? ` · ${testBucketLabel[asset.bucket]}` : ""}</Button>)}
+                  {(report.evidence_assets || []).map((asset) => <Button key={asset.asset_id} size="small" variant="outlined" onClick={() => openSuiteEvidence(asset)} title={asset.title || asset.filename}>{evidenceAssetLabel(asset.kind)}{asset.bucket ? ` · ${testBucketLabel[asset.bucket]}` : ""}</Button>)}
                 </Stack>
               </Box>}
               {report.scope && <Button size="small" sx={{ mt: 1 }} onClick={() => scrollToSection("autopilot-scope-summary")}>Review scope and sources</Button>}
@@ -3449,10 +3567,23 @@ export default function AutopilotPage() {
             expanded={resultSections["autopilot-app-intelligence"] || false}
             onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-app-intelligence": expanded }))}
           >
-            <Grid container spacing={2}>
-             <Grid item xs={12} lg={8}><Card variant="outlined" sx={{ height: "100%" }}><CardContent><Stack direction="row" spacing={1} alignItems="center"><AccountTreeOutlinedIcon color="primary" /><Typography variant="h6" fontWeight={800}>Application intelligence</Typography></Stack><Typography sx={{ mt: 1.5 }}>{analysis.app_summary}</Typography><Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" sx={{ mt: 1.5 }}><Chip size="small" label={contextBadge.label} color={contextBadge.color} variant="outlined" /><Chip size="small" label={aiBadge.label} color={aiBadge.color} variant="outlined" /></Stack>{analysis.analysis_basis && analysis.analysis_basis.length > 0 && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>Basis: {analysis.analysis_basis.join(" · ")}</Typography>}<Divider sx={{ my: 2 }} /><Grid container spacing={2}><Grid item xs={6} md={4}><Typography variant="caption" color="text.secondary">Application</Typography><Typography fontWeight={700}>{analysis.app_name || "Unknown"}</Typography></Grid><Grid item xs={6} md={4}><Typography variant="caption" color="text.secondary">Domain</Typography><Typography fontWeight={700}>{analysis.inferred_domain}</Typography></Grid><Grid item xs={6} md={4}><Typography variant="caption" color="text.secondary">Version</Typography><Typography fontWeight={700}>{analysis.version_name || "—"}</Typography></Grid><Grid item xs={12} md={6}><Typography variant="caption" color="text.secondary">Package</Typography><Typography sx={{ wordBreak: "break-all" }}>{analysis.package_name || "—"}</Typography></Grid><Grid item xs={12} md={6}><Typography variant="caption" color="text.secondary">Main activity</Typography><Typography sx={{ wordBreak: "break-all" }}>{analysis.main_activity || "—"}</Typography></Grid></Grid></CardContent></Card></Grid>
-            <Grid item xs={12} lg={4}><Card variant="outlined" sx={{ height: "100%" }}><CardContent><Stack direction="row" spacing={1} alignItems="center"><SecurityOutlinedIcon color="primary" /><Typography variant="h6" fontWeight={800}>Guardrails</Typography></Stack><Stack spacing={1} sx={{ mt: 1.5 }}><Chip label="Safe discovery: enabled" color="success" variant="outlined" /><Chip label="Transactions / destructive actions: blocked" color="warning" variant="outlined" /><Chip label={`Debuggable: ${analysis.debuggable === true ? "YES" : analysis.debuggable === false ? "No" : "Unknown"}`} variant="outlined" /></Stack></CardContent></Card></Grid>
-          </Grid>
+            <Stack spacing={1.5}>
+              {analysis.app_summary && <Typography variant="body2">{analysis.app_summary}</Typography>}
+              <Grid container spacing={1.5}>
+                {[
+                  ["Application", analysis.app_name],
+                  ["Domain", analysis.inferred_domain],
+                  ["Version", analysis.version_name],
+                  ["Package", analysis.package_name],
+                  ["Main activity", analysis.main_activity],
+                ].filter(([, value]) => Boolean(value)).map(([label, value]) => (
+                  <Grid item xs={12} sm={6} lg={4} key={label}>
+                    <Typography variant="caption" color="text.secondary">{label}</Typography>
+                    <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{value}</Typography>
+                  </Grid>
+                ))}
+              </Grid>
+            </Stack>
           </ResultSection>
           {analysis.scope && (analysis.scope.summary || analysis.scope.sources.length > 0 || analysis.scope.scope_sections.length > 0) && <ResultSection id="autopilot-scope-summary" title="Scope & sources" icon={<FactCheckOutlinedIcon fontSize="small" />} action={<Chip size="small" label={`${analysis.scope.sources.length} sources`} variant="outlined" />} expanded={resultSections["autopilot-scope-summary"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-scope-summary": expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
             <Stack direction={{ xs: "column", sm: "row" }} spacing={1} justifyContent="space-between" alignItems={{ sm: "center" }}>
@@ -3497,7 +3628,7 @@ export default function AutopilotPage() {
             </Stack>
           </CardContent></ResultSection>}
 
-           <ResultSection id="autopilot-runtime-discovery" title="Runtime discovery" description={"Observed screens, controls and navigation evidence."} icon={<TravelExploreOutlinedIcon fontSize="small" />} action={discovery && <Chip size="small" label={discovery.status.toUpperCase()} color={discovery.status === "completed" ? "success" : discovery.status === "failed" || discovery.status === "blocked" ? "warning" : "default"} variant="outlined" />} expanded={resultSections["autopilot-runtime-discovery"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, ["autopilot-runtime-discovery"]: expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
+           <ResultSection id="autopilot-runtime-discovery" title="Discovery evidence" icon={<TravelExploreOutlinedIcon fontSize="small" />} action={discovery && <Chip size="small" label={discovery.status.toUpperCase()} color={discovery.status === "completed" ? "success" : discovery.status === "failed" || discovery.status === "blocked" ? "warning" : "default"} variant="outlined" />} expanded={resultSections["autopilot-runtime-discovery"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, ["autopilot-runtime-discovery"]: expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
             <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" spacing={2} alignItems={{ md: "center" }}>
               <Box>
                 <Stack direction="row" spacing={1} alignItems="center"><TravelExploreOutlinedIcon color="primary" /><Typography variant="h6" fontWeight={800}>Runtime discovery</Typography></Stack>
@@ -3538,25 +3669,15 @@ export default function AutopilotPage() {
             {discovery && (discovery.warnings || []).length > 0 && <Box component="details" sx={{ mt: 1 }}><Typography component="summary" variant="caption" sx={{ cursor: "pointer" }}>Discovery details</Typography>{discovery.warnings.map((warning, index) => <Typography key={index} variant="caption" display="block" sx={{ mt: .5 }}>{warning}</Typography>)}</Box>}
           </CardContent></ResultSection>
 
-          <ResultSection id="autopilot-automation" title="Case readiness" description="Inspect generated checks and their dependencies." icon={<SmartToyOutlinedIcon fontSize="small" />} expanded={resultSections["autopilot-automation"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-automation": expanded }))}>
+          <ResultSection id="autopilot-automation" title="Case readiness" icon={<SmartToyOutlinedIcon fontSize="small" />} expanded={resultSections["autopilot-automation"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-automation": expanded }))}>
             <CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
             {automation && <><Grid container spacing={1.5} sx={{ mt: 1 }}>{[["Executable", automation.executable_count], ["Promoted by discovery", automation.promoted_count], ["Needs discovery/data", automation.discovery_required_count], ["Approval required", automation.approval_required_count]].map(([label, value]) => <Grid item xs={6} md={3} key={String(label)}><Button fullWidth onClick={() => scrollToSection("autopilot-automation-cases")} title={`Open ${String(label).toLowerCase()} cases`} sx={{ p: 1.25, minHeight: 62, bgcolor: "action.hover", borderRadius: 2, display: "flex", flexDirection: "column", alignItems: "flex-start", textTransform: "none", color: "text.primary", "&:hover .autopilot-metric-value": { textDecoration: "underline" } }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography className="autopilot-metric-value" variant="h6" fontWeight={800}>{value}</Typography></Button></Grid>)}</Grid><Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>IR {automation.schema_version} · runtime discovery {automation.discovery_used ? "consumed" : "not yet available"} · all evidence-scoped cases shown</Typography><TableContainer id="autopilot-automation-cases" sx={{ mt: 1.5, maxHeight: 360, scrollMarginTop: 16 }}><Table stickyHeader size="small"><TableHead><TableRow><TableCell>Test</TableCell><TableCell>Bucket</TableCell><TableCell>Readiness</TableCell><TableCell>Dependency / reason</TableCell></TableRow></TableHead><TableBody>{automation.tests.map((test) => { const bucket = normalizedBucket(test); const setupRequest = test.readiness !== "executable" ? requestForTest(test) : null; return <TableRow key={test.test_id} hover><TableCell><Typography variant="body2" fontWeight={700}>{test.title}</Typography><Typography variant="caption" color="text.secondary">{[test.journey, test.page_label, test.test_id].filter(Boolean).join(" · ")}</Typography></TableCell><TableCell><Chip size="small" label={testBucketLabel[bucket]} variant="outlined" /></TableCell><TableCell><Chip size="small" label={test.readiness.replaceAll("_", " ")} color={readinessColor[test.readiness]} variant="outlined" /></TableCell><TableCell sx={{ maxWidth: 430 }}><Typography variant="caption" color="text.secondary">{test.readiness_reason || test.dependency || "—"}</Typography>{test.readiness !== "executable" && <Button size="small" sx={{ ml: 1 }} onClick={() => openSetup(setupRequest?.key)}>{setupRequest ? "Resolve input" : "Review setup"}</Button>}</TableCell></TableRow>; })}</TableBody></Table></TableContainer></>}
           </CardContent></ResultSection>
 
-           {effectiveApplicationMap && <ResultSection id="autopilot-application-map" title="Application map" description="Observed navigation, sign-in boundary and confidence." icon={<AccountTreeOutlinedIcon fontSize="small" />} action={<Chip size="small" label={`v${effectiveApplicationMap.version}`} variant="outlined" />} expanded={resultSections["autopilot-application-map"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-application-map": expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
-             <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }} justifyContent="space-between">
-               <Box>
-                 <Stack direction="row" spacing={1} alignItems="center"><AccountTreeOutlinedIcon color="primary" /><Typography variant="h6" fontWeight={800}>Application map</Typography><Chip size="small" label={`v${effectiveApplicationMap.version}`} variant="outlined" /></Stack>
-                 <Typography variant="body2" color="text.secondary" sx={{ mt: .35 }}>Observed pages, journeys and controls are the grounding layer for generated cases.</Typography>
-               </Box>
-               <Tooltip title="Only controls and transitions observed during Runtime Discovery are eligible to ground executable cases."><InfoOutlinedIcon color="action" /></Tooltip>
-             </Stack>
-             <Stack direction="row" spacing={.6} useFlexGap flexWrap="wrap" sx={{ mt: 1 }}>
-
-
-
-
-
+           {effectiveApplicationMap && <ResultSection id="autopilot-application-map" title="Application map" icon={<AccountTreeOutlinedIcon fontSize="small" />} action={<Chip size="small" label={`v${effectiveApplicationMap.version}`} variant="outlined" />} expanded={resultSections["autopilot-application-map"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-application-map": expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
+             <Stack direction="row" spacing={.5} alignItems="center">
+               <Typography variant="body2">{effectiveApplicationMap.screens.length} observed screens</Typography>
+               <FieldHint label="Help with the application map">Discovered screens and controls provide the steps for executable cases.</FieldHint>
              </Stack>
              {(effectiveApplicationMap.coverage_notes.length > 0 || effectiveApplicationMap.validation_behaviors.length > 0) && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .9 }}>
                {effectiveApplicationMap.coverage_notes.slice(0, 2).join(" · ") || effectiveApplicationMap.validation_behaviors.slice(0, 2).join(" · ")}
@@ -3570,6 +3691,7 @@ export default function AutopilotPage() {
       </ResultSection>
     </>}
 
+    {visualEvidence && <RunEvidencePreview key={visualEvidence.asset_id} asset={visualEvidence} onClose={() => setVisualEvidence(null)} />}
     <Dialog open={savedAnalysesOpen} onClose={() => setSavedAnalysesOpen(false)} fullWidth maxWidth="sm" aria-labelledby="autopilot-saved-analyses-title">
       <DialogTitle id="autopilot-saved-analyses-title">Saved analyses</DialogTitle>
       <DialogContent dividers>

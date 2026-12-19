@@ -2010,11 +2010,16 @@ class AutopilotSuiteService:
                     # A password/OTP may be rendered in the native hierarchy
                     # while a failure screenshot is captured. Suppress that
                     # artifact whenever this test touched a sensitive input.
-                    if not sensitive_touched:
+                    if sensitive_touched:
+                        evidence["screenshot_status"] = "suppressed_sensitive_input"
+                    elif driver is None:
+                        evidence["screenshot_status"] = "capture_unavailable"
+                    else:
                         try:
-                            driver.get_screenshot_as_file(str(evidence_dir / "failure.png"))
+                            if not driver.get_screenshot_as_file(str(evidence_dir / "failure.png")):
+                                evidence["screenshot_status"] = "capture_unavailable"
                         except Exception:
-                            pass
+                            evidence["screenshot_status"] = "capture_unavailable"
                 finally:
                     if case_actions:
                         evidence.setdefault("actions", case_actions)

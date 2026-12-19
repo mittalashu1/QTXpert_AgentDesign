@@ -1263,6 +1263,15 @@ class AutopilotSuiteRunStatus(BaseModel):
     error: Optional[str] = None
 
 
+class AutopilotActivityStatus(BaseModel):
+    job_id: str
+    run_id: Optional[str] = None
+    state: Literal["analyzing", "discovering", "queued", "running", "waiting_for_input", "completed", "failed"]
+    percent: Optional[int] = None
+    cases_checked: Optional[int] = None
+    total_cases: Optional[int] = None
+
+
 class AutopilotSuiteTestResult(BaseModel):
     test_id: str
     title: str
