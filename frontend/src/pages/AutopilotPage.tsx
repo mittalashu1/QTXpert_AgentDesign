@@ -1107,7 +1107,7 @@ type ResultSectionProps = {
 
 function ResultSection({ id, title, description, icon, action, expanded, onExpandedChange, children }: ResultSectionProps) {
   return <Accordion id={id} data-autopilot-section={id} variant="outlined" expanded={expanded} onChange={(_, nextExpanded) => onExpandedChange(nextExpanded)} sx={{ borderRadius: "12px !important", overflow: "hidden", "&::before": { display: "none" }, "&.Mui-expanded": { my: 0 }, scrollMarginTop: 16 }}>
-    <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />} aria-controls={`${id}-content`} id={`${id}-header`} sx={{ px: { xs: 1.25, md: 1.75 }, minHeight: 52, "&.Mui-expanded": { minHeight: 52 }, "& .MuiAccordionSummary-content, & .MuiAccordionSummary-content.Mui-expanded": { my: .6 } }}>
+    <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />} aria-controls={`${id}-content`} id={`${id}-header`} sx={{ px: { xs: 1.25, md: 1.75 }, minHeight: 52, "&.Mui-expanded": { minHeight: 52 }, "& .MuiAccordionSummary-content, & .MuiAccordionSummary-content.Mui-expanded": { my: .6, minWidth: 0 } }}>
       <Stack direction="row" spacing={.9} alignItems="center" sx={{ minWidth: 0, flex: 1 }}>
         <Box sx={{ width: 30, height: 30, flexShrink: 0, display: "grid", placeItems: "center", color: "text.secondary" }}>{icon}</Box>
         <Box sx={{ minWidth: 0, flex: 1 }}><Typography variant="subtitle2" fontWeight={800} noWrap>{title}</Typography>{description && <Typography variant="caption" color="text.secondary" noWrap title={description} sx={{ display: "block" }}>{description}</Typography>}</Box>
@@ -2941,11 +2941,11 @@ export default function AutopilotPage() {
     </Stack>
 
     <Accordion id="autopilot-scope" variant="outlined" expanded={scopeExpanded} onChange={(_, expanded) => setScopeExpanded(expanded)} sx={{ borderRadius: "12px !important", overflow: "hidden", "&::before": { display: "none" }, "&.Mui-expanded": { my: 0 }, scrollMarginTop: 16 }}>
-      <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />} aria-controls="autopilot-scope-content" id="autopilot-scope-header" sx={{ px: { xs: 1.25, md: 1.75 }, minHeight: 58, "& .MuiAccordionSummary-content": { my: .8 } }}>
+      <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />} aria-controls="autopilot-scope-content" id="autopilot-scope-header" sx={{ px: { xs: 1.25, md: 1.75 }, minHeight: 58, "& .MuiAccordionSummary-content": { my: .8, minWidth: 0 } }}>
         <Stack direction="row" spacing={1} alignItems="center" sx={{ minWidth: 0, flex: 1 }}>
           <Box sx={{ minWidth: 0, flex: 1 }}>
             <Typography variant="subtitle2" fontWeight={800}>Run setup</Typography>
-            {!scopeExpanded && <Typography variant="caption" color="text.secondary" noWrap display="block">{targetName}</Typography>}
+            {!scopeExpanded && <Typography variant="caption" color="text.secondary" noWrap display="block" title={targetName}>{targetName}</Typography>}
           </Box>
         </Stack>
       </AccordionSummary>
@@ -3156,7 +3156,8 @@ export default function AutopilotPage() {
               {[analysis.version_name && `Version ${analysis.version_name}`, analysis.version_code && `build ${analysis.version_code}`].filter(Boolean).join(" · ")}
             </Typography>}
             {discovery && <Typography variant="body2" color="text.secondary">
-              {discovery.screen_count} screens observed{observedModules.length ? ` · ${observedModules.length} modules` : ""}
+              {discovery.screen_count} {discovery.screen_count === 1 ? "screen" : "screens"} observed
+              {observedModules.length ? ` · ${observedModules.length} ${observedModules.length === 1 ? "module" : "modules"}` : ""}
               {discovery.authenticated_surface_observed ? " · Signed in" : discovery.skip_sign_in ? " · Continued without sign-in" : ""}
             </Typography>}
           </Box>

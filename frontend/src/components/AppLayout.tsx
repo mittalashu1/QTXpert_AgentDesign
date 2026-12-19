@@ -21,6 +21,7 @@ import NotificationsNoneOutlinedIcon from "@mui/icons-material/NotificationsNone
 import BugReportOutlinedIcon from "@mui/icons-material/BugReportOutlined";
 import WarningAmberOutlinedIcon from "@mui/icons-material/WarningAmberOutlined";
 import CheckCircleOutlineOutlinedIcon from "@mui/icons-material/CheckCircleOutlineOutlined";
+import MenuRoundedIcon from "@mui/icons-material/MenuRounded";
 import { useAuth } from "@/contexts/AuthContext";
 import { useThemeMode } from "@/contexts/ThemeModeContext";
 import ProjectSelector from "@/components/ProjectSelector";
@@ -32,6 +33,7 @@ import { DesignModuleTheme, designTokens, isDesignModulePath } from "@/theme/des
 
 const drawerWidth = 224;
 const compactDrawerWidth = 60;
+const workspaceToolbarHeight = { xs: 96, sm: 56 };
 const COST_ADMIN_EMAIL = "admin@qtxpert.com";
 const navigation = [
   { to: "/", label: "Dashboard", icon: <DashboardOutlinedIcon />, end: true },
@@ -132,6 +134,8 @@ export default function AppLayout() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchValue, setSearchValue] = useState("");
   const [navHovered, setNavHovered] = useState(false);
+  const [navFocused, setNavFocused] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [testDataOpen, setTestDataOpen] = useState(location.pathname.startsWith("/test-data"));
   const canViewCosts = user?.role === "admin" && user.email.trim().toLowerCase() === COST_ADMIN_EMAIL;
   const activityQuery = useQuery({
@@ -176,11 +180,13 @@ export default function AppLayout() {
   // The desktop shell keeps a quiet icon rail and reveals the full navigation
   // on hover/focus. This preserves room for dense test lists while keeping all
   // destinations one gesture away.
-  const navExpanded = !wideViewport || navHovered;
-  const drawerRootWidth = wideViewport ? compactDrawerWidth : drawerWidth;
+  const navExpanded = !wideViewport || navHovered || navFocused;
+  const drawerRootWidth = wideViewport ? compactDrawerWidth : 0;
   const drawerPaperWidth = navExpanded ? drawerWidth : compactDrawerWidth;
 
   useEffect(() => {
+    setNavFocused(false);
+    setMobileNavOpen(false);
     if (location.pathname.startsWith("/test-data")) setTestDataOpen(true);
   }, [location.pathname]);
 
@@ -238,14 +244,28 @@ export default function AppLayout() {
             : isDesignModule ? designColors.cardShadow : qtxpertEffects.cardShadow,
         }}
       >
-        <Toolbar sx={{ gap: { xs: 0.6, sm: 1.1, md: 1.5 }, px: { xs: 1, sm: 1.5, md: 2 }, minWidth: 0 }}>
+        <Toolbar sx={{
+          display: { xs: "grid", sm: "flex" },
+          gridTemplateColumns: "auto auto minmax(0, 1fr) repeat(5, auto)",
+          alignContent: "center",
+          gap: { xs: .6, sm: 1.1, md: 1.5 },
+          px: { xs: 1, sm: 1.5, md: 2 },
+          height: workspaceToolbarHeight,
+          minWidth: 0,
+        }}>
+          {!wideViewport && <IconButton size="small" aria-label="Open workspace navigation"
+            aria-expanded={mobileNavOpen} onClick={() => setMobileNavOpen((open) => !open)}>
+            <MenuRoundedIcon fontSize="small" />
+          </IconButton>}
           <Box
             component="img"
             src="/qtxpert-logo.svg"
             alt="QTXpert"
-            sx={{ display: "block", width: { xs: 98, sm: navExpanded ? 132 : 116 }, height: "auto", maxHeight: 34, flexShrink: 0 }}
+            sx={{ display: "block", width: { xs: 70, sm: 98, md: 116 }, height: "auto", maxHeight: 34, flexShrink: 0 }}
           />
-          <Box sx={{ minWidth: 0, flex: { xs: "1 1 150px", sm: "0 1 340px" }, maxWidth: { sm: 380 } }}><ProjectSelector topLevel /></Box>
+          <Box sx={{ gridRow: 2, gridColumn: "1 / -1", minWidth: 0, flex: "0 1 340px", maxWidth: { sm: 380 } }}>
+            <ProjectSelector topLevel />
+          </Box>
           <Box sx={{ flex: 1, minWidth: 0 }} />
           {activity && <Tooltip title={`Autopilot · ${activityLabel}`}>
             <Button
@@ -343,7 +363,7 @@ export default function AppLayout() {
               onClick={(event) => setProfileAnchorEl(event.currentTarget)}
               aria-label={`Account menu for ${user?.full_name || "user"}`}
               endIcon={showProfileDetails ? <ExpandMoreIcon fontSize="small" /> : undefined}
-              sx={{ minWidth: 0, px: { xs: 0.2, sm: 0.6 }, color: "text.primary", borderRadius: 2.5, textAlign: "left" }}
+              sx={{ minWidth: 0, flexShrink: 0, px: { xs: 0.2, sm: 0.6 }, color: "text.primary", borderRadius: 2.5, textAlign: "left" }}
             >
                 <Avatar sx={{ width: 36, height: 36, mr: showProfileDetails ? 1 : 0, color: "#fff", background: isDesignModule ? designColors.primary : `linear-gradient(140deg, ${qtxpertColors.lavender}, ${qtxpertColors.primary})` }}>
                 {user?.full_name?.charAt(0).toUpperCase() ?? "U"}
@@ -368,12 +388,17 @@ export default function AppLayout() {
         </Toolbar>
       </AppBar>
       <Drawer
-        variant="permanent"
+        variant={wideViewport ? "permanent" : "temporary"}
+        open={wideViewport || mobileNavOpen}
+        onClose={() => setMobileNavOpen(false)}
         onMouseEnter={() => { if (wideViewport) setNavHovered(true); }}
         onMouseLeave={() => { if (wideViewport) setNavHovered(false); }}
-        onFocus={() => { if (wideViewport) setNavHovered(true); }}
+        onFocus={() => { if (wideViewport) setNavFocused(true); }}
+        onBlur={(event) => {
+          if (wideViewport && !event.currentTarget.contains(event.relatedTarget)) setNavFocused(false);
+        }}
         sx={{
-          width: drawerRootWidth,
+          ...(wideViewport && { width: drawerRootWidth }),
           flexShrink: 0,
           overflow: "visible",
           transition: "width 180ms ease",
@@ -397,13 +422,13 @@ export default function AppLayout() {
           },
         }}
       >
-        <Toolbar />
-        <Box sx={{ px: navExpanded ? 1 : 0.5, py: 1.5 }}>
-          {!navExpanded && <Tooltip title="Open workspace navigation" placement="right"><Box aria-hidden sx={{ height: 22 }} /></Tooltip>}
-          {navExpanded && <Typography variant="caption" color="text.secondary" sx={{ px: 1.5, fontWeight: 700, letterSpacing: ".12em", whiteSpace: "nowrap" }}>QUALITY WORKSPACE</Typography>}
-          <List sx={{ mt: 1 }}>
+        <Box aria-hidden sx={{ height: workspaceToolbarHeight, flexShrink: 0 }} />
+        <Box component="nav" aria-label="Workspace" sx={{ px: navExpanded ? 1 : 0.5, py: 1.25 }}>
+          <List disablePadding>
             {navigation.map((item) => (
-              <ListItemButton key={item.to} component={NavLink} to={item.to} end={item.end} title={!navExpanded ? item.label : undefined} sx={{ ...navSx, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
+              <ListItemButton key={item.to} component={NavLink} to={item.to} end={item.end} aria-label={item.label}
+                title={!navExpanded ? item.label : undefined} onClick={() => setMobileNavOpen(false)}
+                sx={{ ...navSx, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
                 <ListItemIcon sx={{ minWidth: navExpanded ? 38 : "auto", color: "text.secondary", justifyContent: "center" }}>{item.icon}</ListItemIcon>
                 {navExpanded && <ListItemText primary={item.label} primaryTypographyProps={{ fontWeight: 600, fontSize: 14 }} />}
               </ListItemButton>
@@ -415,11 +440,11 @@ export default function AppLayout() {
             </ListItemButton>
             <Collapse in={testDataOpen && navExpanded} timeout="auto" unmountOnExit>
               <List disablePadding>
-                <ListItemButton component={NavLink} to="/test-data/uploads" sx={{ ...navSx, pl: 4.6 }}>
+                <ListItemButton component={NavLink} to="/test-data/uploads" onClick={() => setMobileNavOpen(false)} sx={{ ...navSx, pl: 4.6 }}>
                   <ListItemIcon sx={{ minWidth: 34, color: "text.secondary" }}><CloudUploadOutlinedIcon fontSize="small" /></ListItemIcon>
                   <ListItemText primary="Test data" primaryTypographyProps={{ fontWeight: 600, fontSize: 14 }} />
                 </ListItemButton>
-                <ListItemButton component={NavLink} to="/test-data/documents" sx={{ ...navSx, pl: 4.6 }}>
+                <ListItemButton component={NavLink} to="/test-data/documents" onClick={() => setMobileNavOpen(false)} sx={{ ...navSx, pl: 4.6 }}>
                   <ListItemIcon sx={{ minWidth: 34, color: "text.secondary" }}><DescriptionOutlinedIcon fontSize="small" /></ListItemIcon>
                   <ListItemText primary="Documents" primaryTypographyProps={{ fontWeight: 600, fontSize: 14 }} />
                 </ListItemButton>
@@ -427,17 +452,17 @@ export default function AppLayout() {
             </Collapse>
             {canViewCosts && <>
               <Divider sx={{ my: 1.25 }} />
-              <ListItemButton component={NavLink} to="/cost-center" title={!navExpanded ? "Cost Center" : undefined} sx={{ ...navSx, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
+              <ListItemButton component={NavLink} to="/cost-center" title={!navExpanded ? "Cost Center" : undefined}
+                onClick={() => setMobileNavOpen(false)} sx={{ ...navSx, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
                 <ListItemIcon sx={{ minWidth: navExpanded ? 38 : "auto", color: "text.secondary", justifyContent: "center" }}><AccountBalanceWalletOutlinedIcon /></ListItemIcon>
                 {navExpanded && <ListItemText primary="Cost Center" primaryTypographyProps={{ fontWeight: 600, fontSize: 14 }} />}
-                {navExpanded && <Chip label="ADMIN" size="small" sx={{ height: 20, fontSize: 9, fontWeight: 800 }} />}
               </ListItemButton>
             </>}
           </List>
         </Box>
       </Drawer>
       <Box component="main" className="qtxpert-workspace-main" sx={{ ml: `${drawerRootWidth}px`, p: { xs: 1.5, md: 2.25 }, minHeight: "100vh", minWidth: 0, bgcolor: isDesignModule ? designColors.page : "transparent", transition: "margin-left 180ms ease" }}>
-        <Toolbar />
+        <Box aria-hidden sx={{ height: workspaceToolbarHeight }} />
         {isDesignModule ? <DesignModuleTheme mode={mode}><Outlet /></DesignModuleTheme> : <Outlet />}
       </Box>
       <Dialog open={searchOpen} onClose={() => { setSearchOpen(false); setSearchValue(""); }} fullWidth maxWidth="sm">

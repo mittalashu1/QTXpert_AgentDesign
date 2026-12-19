@@ -29,7 +29,7 @@ export default function ProjectSelector({ topLevel = false }: { topLevel?: boole
   const createProject = useCreateProject();
   const updateProject = useUpdateProject();
   const theme = useTheme();
-  const compactViewport = useMediaQuery(theme.breakpoints.down("sm"));
+  const compactViewport = useMediaQuery(theme.breakpoints.down("md"));
   const [createOpen, setCreateOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [name, setName] = useState("");
@@ -120,7 +120,7 @@ export default function ProjectSelector({ topLevel = false }: { topLevel?: boole
         label="Project"
         value={selectedProjectId}
         onChange={(event) => selectProject(event.target.value)}
-        sx={{ minWidth: compactViewport ? 140 : 220, maxWidth: "100%", flex: "1 1 auto" }}
+        sx={{ minWidth: 0, flex: "1 1 0" }}
       >
         {projects.map((project) => (
           <MenuItem key={project.id} value={project.id}>
