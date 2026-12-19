@@ -15,6 +15,7 @@ import {
   ExecutionPlan,
   ExecutionSuiteType,
   DashboardSummary,
+  AutopilotActivity,
   AICostSummary,
   UploadedAsset,
   DocumentAnalysisRun,
@@ -49,6 +50,11 @@ export const authApi = {
   logout: () => apiClient.post("/auth/logout"),
   changePassword: (current_password: string, new_password: string) =>
     apiClient.put("/auth/me/password", { current_password, new_password }),
+};
+
+export const autopilotActivityApi = {
+  current: (projectId: string) =>
+    apiClient.get<AutopilotActivity | null>("/autopilot/activity", { params: { project_id: projectId } }),
 };
 
 export const dashboardApi = {

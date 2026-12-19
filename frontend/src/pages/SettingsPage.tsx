@@ -291,7 +291,6 @@ export default function SettingsPage() {
   return (
     <Stack spacing={1.5} className="qtxpert-settings">
       <PageHeader
-        eyebrow="WORKSPACE CONTROL"
         title="Settings"
         description="Connections, preferences and access in one place."
         actions={<Button variant="outlined" startIcon={<SettingsSuggestOutlinedIcon />} onClick={() => navigate("/settings/api-configuration")}>API configuration</Button>}

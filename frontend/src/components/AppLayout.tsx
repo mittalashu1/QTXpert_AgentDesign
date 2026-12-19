@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { AppBar, Avatar, Badge, Box, Button, Chip, Collapse, Dialog, DialogContent, DialogTitle, Divider, Drawer, IconButton, InputAdornment, List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Stack, TextField, Toolbar, Tooltip, Typography, useMediaQuery, useTheme } from "@mui/material";
+import { AppBar, Avatar, Badge, Box, Button, Chip, CircularProgress, Collapse, Dialog, DialogContent, DialogTitle, Divider, Drawer, IconButton, InputAdornment, List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Stack, TextField, Toolbar, Tooltip, Typography, useMediaQuery, useTheme } from "@mui/material";
 import DashboardOutlinedIcon from "@mui/icons-material/DashboardOutlined";
 import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
 import ArchitectureOutlinedIcon from "@mui/icons-material/ArchitectureOutlined";
@@ -21,10 +21,11 @@ import NotificationsNoneOutlinedIcon from "@mui/icons-material/NotificationsNone
 import BugReportOutlinedIcon from "@mui/icons-material/BugReportOutlined";
 import WarningAmberOutlinedIcon from "@mui/icons-material/WarningAmberOutlined";
 import CheckCircleOutlineOutlinedIcon from "@mui/icons-material/CheckCircleOutlineOutlined";
+import MenuRoundedIcon from "@mui/icons-material/MenuRounded";
 import { useAuth } from "@/contexts/AuthContext";
 import { useThemeMode } from "@/contexts/ThemeModeContext";
 import ProjectSelector from "@/components/ProjectSelector";
-import { dashboardApi } from "@/services/api";
+import { autopilotActivityApi, dashboardApi } from "@/services/api";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
 import type { DashboardSummary } from "@/types/domain";
 import { qtxpertColors, qtxpertEffects } from "@/theme/theme";
@@ -32,11 +33,12 @@ import { DesignModuleTheme, designTokens, isDesignModulePath } from "@/theme/des
 
 const drawerWidth = 224;
 const compactDrawerWidth = 60;
+const workspaceToolbarHeight = { xs: 96, sm: 56 };
 const COST_ADMIN_EMAIL = "admin@qtxpert.com";
 const navigation = [
   { to: "/", label: "Dashboard", icon: <DashboardOutlinedIcon />, end: true },
-  { to: "/autopilot", label: "Autopilot", icon: <AutoAwesomeIcon />, badge: "NEW" },
-  { to: "/documents", label: "Document Intelligence", icon: <DescriptionOutlinedIcon />, badge: "AI" },
+  { to: "/autopilot", label: "Autopilot", icon: <AutoAwesomeIcon /> },
+  { to: "/documents", label: "Document Intelligence", icon: <DescriptionOutlinedIcon /> },
   { to: "/design", label: "Test design", icon: <ArchitectureOutlinedIcon /> },
   { to: "/execution", label: "Test execution", icon: <PlayCircleOutlineIcon /> },
   { to: "/reports", label: "Test reports", icon: <AssessmentOutlinedIcon /> },
@@ -57,6 +59,16 @@ const searchablePages = [
   { to: "/test-data/uploads", label: "Test data repository", icon: <CloudUploadOutlinedIcon /> },
   { to: "/test-data/documents", label: "Document repository", icon: <DescriptionOutlinedIcon /> },
 ];
+
+const activityLabels = {
+  analyzing: "Analyzing",
+  discovering: "Discovering",
+  queued: "Queued",
+  running: "Running",
+  waiting_for_input: "Input required",
+  completed: "Complete",
+  failed: "Interrupted",
+};
 
 function buildWorkspaceNotices(data?: DashboardSummary): WorkspaceNotice[] {
   if (!data) return [];
@@ -122,8 +134,32 @@ export default function AppLayout() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchValue, setSearchValue] = useState("");
   const [navHovered, setNavHovered] = useState(false);
+  const [navFocused, setNavFocused] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [testDataOpen, setTestDataOpen] = useState(location.pathname.startsWith("/test-data"));
   const canViewCosts = user?.role === "admin" && user.email.trim().toLowerCase() === COST_ADMIN_EMAIL;
+  const activityQuery = useQuery({
+    queryKey: ["autopilot-activity", selectedProjectId],
+    queryFn: async () => (await autopilotActivityApi.current(selectedProjectId)).data,
+    enabled: Boolean(selectedProject),
+    refetchOnWindowFocus: "always",
+    refetchOnReconnect: "always",
+    refetchInterval: (query) => (
+      ["analyzing", "discovering", "queued", "running"].includes(query.state.data?.state || "") ? 4000 : 10000
+    ),
+  });
+  const activity = activityQuery.data;
+  const activityBusy = activity && ["analyzing", "discovering", "queued", "running"].includes(activity.state);
+  const activityProgress = activity?.percent != null
+    ? `${activity.percent}%`
+    : activity?.total_cases
+      ? `${activity.cases_checked ?? 0}/${activity.total_cases}`
+      : activity?.cases_checked ? `${activity.cases_checked} checked` : null;
+  const activityLabel = activity && [activityLabels[activity.state], activityProgress].filter(Boolean).join(" · ");
+  const activityPath = new URLSearchParams(activity ? {
+    job: activity.job_id,
+    ...(activity.run_id ? { run: activity.run_id } : {}),
+  } : {}).toString();
   const attentionQuery = useQuery({
     queryKey: ["dashboard", selectedProjectId],
     queryFn: () => dashboardApi.summary(selectedProjectId).then((response) => response.data),
@@ -144,11 +180,13 @@ export default function AppLayout() {
   // The desktop shell keeps a quiet icon rail and reveals the full navigation
   // on hover/focus. This preserves room for dense test lists while keeping all
   // destinations one gesture away.
-  const navExpanded = !wideViewport || navHovered;
-  const drawerRootWidth = wideViewport ? compactDrawerWidth : drawerWidth;
+  const navExpanded = !wideViewport || navHovered || navFocused;
+  const drawerRootWidth = wideViewport ? compactDrawerWidth : 0;
   const drawerPaperWidth = navExpanded ? drawerWidth : compactDrawerWidth;
 
   useEffect(() => {
+    setNavFocused(false);
+    setMobileNavOpen(false);
     if (location.pathname.startsWith("/test-data")) setTestDataOpen(true);
   }, [location.pathname]);
 
@@ -206,15 +244,51 @@ export default function AppLayout() {
             : isDesignModule ? designColors.cardShadow : qtxpertEffects.cardShadow,
         }}
       >
-        <Toolbar sx={{ gap: { xs: 0.6, sm: 1.1, md: 1.5 }, px: { xs: 1, sm: 1.5, md: 2 }, minWidth: 0 }}>
+        <Toolbar sx={{
+          display: { xs: "grid", sm: "flex" },
+          gridTemplateColumns: "auto auto minmax(0, 1fr) repeat(5, auto)",
+          alignContent: "center",
+          gap: { xs: .6, sm: 1.1, md: 1.5 },
+          px: { xs: 1, sm: 1.5, md: 2 },
+          height: workspaceToolbarHeight,
+          minWidth: 0,
+        }}>
+          {!wideViewport && <IconButton size="small" aria-label="Open workspace navigation"
+            aria-expanded={mobileNavOpen} onClick={() => setMobileNavOpen((open) => !open)}>
+            <MenuRoundedIcon fontSize="small" />
+          </IconButton>}
           <Box
             component="img"
             src="/qtxpert-logo.svg"
             alt="QTXpert"
-            sx={{ display: "block", width: { xs: 98, sm: navExpanded ? 132 : 116 }, height: "auto", maxHeight: 34, flexShrink: 0 }}
+            sx={{ display: "block", width: { xs: 70, sm: 98, md: 116 }, height: "auto", maxHeight: 34, flexShrink: 0 }}
           />
-          <Box sx={{ minWidth: 0, flex: { xs: "1 1 150px", sm: "0 1 340px" }, maxWidth: { sm: 380 } }}><ProjectSelector topLevel /></Box>
+          <Box sx={{ gridRow: 2, gridColumn: "1 / -1", minWidth: 0, flex: "0 1 340px", maxWidth: { sm: 380 } }}>
+            <ProjectSelector topLevel />
+          </Box>
           <Box sx={{ flex: 1, minWidth: 0 }} />
+          {activity && <Tooltip title={`Autopilot · ${activityLabel}`}>
+            <Button
+              component={Link}
+              to={`/autopilot?${activityPath}`}
+              size="small"
+              variant="outlined"
+              color={activity.state === "waiting_for_input" ? "warning" : "primary"}
+              aria-label={`Open Autopilot run. ${activityLabel}`}
+              startIcon={activityBusy ? <CircularProgress size={13} color="inherit" /> : <AutoAwesomeIcon fontSize="small" />}
+              sx={{
+                minWidth: 0, flexShrink: 0, px: { xs: .65, sm: 1 }, whiteSpace: "nowrap",
+                "& .MuiButton-startIcon": { mr: .5, ml: 0 },
+                "@media (max-width: 419px)": { "& .MuiButton-startIcon": { mr: 0 } },
+              }}
+            >
+              <Box component="span" sx={{ display: { xs: "none", md: "inline" }, mr: .5 }}>Autopilot</Box>
+              <Box component="span" aria-live="polite" sx={{ "@media (max-width: 419px)": { display: "none" } }}>
+                <Box component="span">{activityLabels[activity.state]}</Box>
+                {activityProgress && <Box component="span" sx={{ display: { xs: "none", sm: "inline" } }}> · {activityProgress}</Box>}
+              </Box>
+            </Button>
+          </Tooltip>}
           <Tooltip title="Search pages and tools · Ctrl/⌘ K">
             <Button
               variant="outlined"
@@ -289,7 +363,7 @@ export default function AppLayout() {
               onClick={(event) => setProfileAnchorEl(event.currentTarget)}
               aria-label={`Account menu for ${user?.full_name || "user"}`}
               endIcon={showProfileDetails ? <ExpandMoreIcon fontSize="small" /> : undefined}
-              sx={{ minWidth: 0, px: { xs: 0.2, sm: 0.6 }, color: "text.primary", borderRadius: 2.5, textAlign: "left" }}
+              sx={{ minWidth: 0, flexShrink: 0, px: { xs: 0.2, sm: 0.6 }, color: "text.primary", borderRadius: 2.5, textAlign: "left" }}
             >
                 <Avatar sx={{ width: 36, height: 36, mr: showProfileDetails ? 1 : 0, color: "#fff", background: isDesignModule ? designColors.primary : `linear-gradient(140deg, ${qtxpertColors.lavender}, ${qtxpertColors.primary})` }}>
                 {user?.full_name?.charAt(0).toUpperCase() ?? "U"}
@@ -314,12 +388,17 @@ export default function AppLayout() {
         </Toolbar>
       </AppBar>
       <Drawer
-        variant="permanent"
+        variant={wideViewport ? "permanent" : "temporary"}
+        open={wideViewport || mobileNavOpen}
+        onClose={() => setMobileNavOpen(false)}
         onMouseEnter={() => { if (wideViewport) setNavHovered(true); }}
         onMouseLeave={() => { if (wideViewport) setNavHovered(false); }}
-        onFocus={() => { if (wideViewport) setNavHovered(true); }}
+        onFocus={() => { if (wideViewport) setNavFocused(true); }}
+        onBlur={(event) => {
+          if (wideViewport && !event.currentTarget.contains(event.relatedTarget)) setNavFocused(false);
+        }}
         sx={{
-          width: drawerRootWidth,
+          ...(wideViewport && { width: drawerRootWidth }),
           flexShrink: 0,
           overflow: "visible",
           transition: "width 180ms ease",
@@ -343,16 +422,15 @@ export default function AppLayout() {
           },
         }}
       >
-        <Toolbar />
-        <Box sx={{ px: navExpanded ? 1 : 0.5, py: 1.5 }}>
-          {!navExpanded && <Tooltip title="Open workspace navigation" placement="right"><Box aria-hidden sx={{ height: 22 }} /></Tooltip>}
-          {navExpanded && <Typography variant="caption" color="text.secondary" sx={{ px: 1.5, fontWeight: 700, letterSpacing: ".12em", whiteSpace: "nowrap" }}>QUALITY WORKSPACE</Typography>}
-          <List sx={{ mt: 1 }}>
+        <Box aria-hidden sx={{ height: workspaceToolbarHeight, flexShrink: 0 }} />
+        <Box component="nav" aria-label="Workspace" sx={{ px: navExpanded ? 1 : 0.5, py: 1.25 }}>
+          <List disablePadding>
             {navigation.map((item) => (
-              <ListItemButton key={item.to} component={NavLink} to={item.to} end={item.end} title={!navExpanded ? item.label : undefined} sx={{ ...navSx, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
+              <ListItemButton key={item.to} component={NavLink} to={item.to} end={item.end} aria-label={item.label}
+                title={!navExpanded ? item.label : undefined} onClick={() => setMobileNavOpen(false)}
+                sx={{ ...navSx, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
                 <ListItemIcon sx={{ minWidth: navExpanded ? 38 : "auto", color: "text.secondary", justifyContent: "center" }}>{item.icon}</ListItemIcon>
                 {navExpanded && <ListItemText primary={item.label} primaryTypographyProps={{ fontWeight: 600, fontSize: 14 }} />}
-                {navExpanded && item.badge && <Chip label={item.badge} size="small" sx={{ height: 20, fontSize: 10, fontWeight: 800 }} />}
               </ListItemButton>
             ))}
             <ListItemButton onClick={() => setTestDataOpen((open) => !open)} title={!navExpanded ? "Repositories" : undefined} sx={{ borderRadius: 1.5, mb: 0.5, bgcolor: location.pathname.startsWith("/test-data") ? (isDesignModule ? designColors.primarySoft : "action.selected") : undefined, color: location.pathname.startsWith("/test-data") ? (isDesignModule ? designColors.primary : "primary.main") : undefined, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
@@ -362,11 +440,11 @@ export default function AppLayout() {
             </ListItemButton>
             <Collapse in={testDataOpen && navExpanded} timeout="auto" unmountOnExit>
               <List disablePadding>
-                <ListItemButton component={NavLink} to="/test-data/uploads" sx={{ ...navSx, pl: 4.6 }}>
+                <ListItemButton component={NavLink} to="/test-data/uploads" onClick={() => setMobileNavOpen(false)} sx={{ ...navSx, pl: 4.6 }}>
                   <ListItemIcon sx={{ minWidth: 34, color: "text.secondary" }}><CloudUploadOutlinedIcon fontSize="small" /></ListItemIcon>
                   <ListItemText primary="Test data" primaryTypographyProps={{ fontWeight: 600, fontSize: 14 }} />
                 </ListItemButton>
-                <ListItemButton component={NavLink} to="/test-data/documents" sx={{ ...navSx, pl: 4.6 }}>
+                <ListItemButton component={NavLink} to="/test-data/documents" onClick={() => setMobileNavOpen(false)} sx={{ ...navSx, pl: 4.6 }}>
                   <ListItemIcon sx={{ minWidth: 34, color: "text.secondary" }}><DescriptionOutlinedIcon fontSize="small" /></ListItemIcon>
                   <ListItemText primary="Documents" primaryTypographyProps={{ fontWeight: 600, fontSize: 14 }} />
                 </ListItemButton>
@@ -374,17 +452,17 @@ export default function AppLayout() {
             </Collapse>
             {canViewCosts && <>
               <Divider sx={{ my: 1.25 }} />
-              <ListItemButton component={NavLink} to="/cost-center" title={!navExpanded ? "Cost Center" : undefined} sx={{ ...navSx, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
+              <ListItemButton component={NavLink} to="/cost-center" title={!navExpanded ? "Cost Center" : undefined}
+                onClick={() => setMobileNavOpen(false)} sx={{ ...navSx, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
                 <ListItemIcon sx={{ minWidth: navExpanded ? 38 : "auto", color: "text.secondary", justifyContent: "center" }}><AccountBalanceWalletOutlinedIcon /></ListItemIcon>
                 {navExpanded && <ListItemText primary="Cost Center" primaryTypographyProps={{ fontWeight: 600, fontSize: 14 }} />}
-                {navExpanded && <Chip label="ADMIN" size="small" sx={{ height: 20, fontSize: 9, fontWeight: 800 }} />}
               </ListItemButton>
             </>}
           </List>
         </Box>
       </Drawer>
       <Box component="main" className="qtxpert-workspace-main" sx={{ ml: `${drawerRootWidth}px`, p: { xs: 1.5, md: 2.25 }, minHeight: "100vh", minWidth: 0, bgcolor: isDesignModule ? designColors.page : "transparent", transition: "margin-left 180ms ease" }}>
-        <Toolbar />
+        <Box aria-hidden sx={{ height: workspaceToolbarHeight }} />
         {isDesignModule ? <DesignModuleTheme mode={mode}><Outlet /></DesignModuleTheme> : <Outlet />}
       </Box>
       <Dialog open={searchOpen} onClose={() => { setSearchOpen(false); setSearchValue(""); }} fullWidth maxWidth="sm">

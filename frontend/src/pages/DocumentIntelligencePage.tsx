@@ -261,7 +261,6 @@ export default function DocumentIntelligencePage() {
   return (
     <Stack spacing={1.5} className="qtxpert-documents">
       <PageHeader
-        eyebrow="DOCUMENT INTELLIGENCE"
         title="Document intelligence"
         description="Find gaps early and turn project documents into a testable baseline."
         actions={<Chip size="small" icon={<AutoAwesomeIcon />} label="AI review" color="primary" variant="outlined" />}

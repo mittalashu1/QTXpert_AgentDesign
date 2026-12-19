@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { FieldHint } from "@/components/FieldHint";
 import {
   Alert, Button, Dialog, DialogActions, DialogContent, DialogTitle, Stack, TextField, Typography,
 } from "@mui/material";
@@ -44,9 +45,10 @@ export default function AutopilotFixtureDialog({
     <DialogTitle>Required Test Data</DialogTitle>
     <DialogContent dividers>
       <Stack spacing={2}>
-        <Typography variant="body2">
-          {requests.length} shared inputs{caseCount > 0 ? ` for ${caseCount} cases` : ""}. Fill any you have now or upload the Excel template. Saved values are reusable for this target.
-        </Typography>
+        <Stack direction="row" spacing={.5} alignItems="center">
+          <Typography variant="body2">{requests.length} shared inputs{caseCount > 0 ? ` for ${caseCount} cases` : ""}</Typography>
+          <FieldHint label="Help with required Test Data">Enter known values here or import the Excel template. Saved values can be reused for this target.</FieldHint>
+        </Stack>
         <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
           <Button size="small" disabled={busy} onClick={() => void perform(onDownload)}>Download Excel</Button>
           <Button size="small" component="label" disabled={busy}>

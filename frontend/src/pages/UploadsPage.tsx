@@ -223,7 +223,6 @@ export default function UploadsPage({ mode = "test_data" }: UploadsPageProps) {
   return (
     <Stack spacing={1.5} className={isDocumentRepository ? "qtxpert-documents-repository" : "qtxpert-test-data"}>
       <PageHeader
-        eyebrow={isDocumentRepository ? "PROJECT REPOSITORY" : "TEST DATA"}
         title={title}
         description={`${description} Files belong to ${selectedProject?.name || "the active project"} only.`}
         actions={<Button component="label" variant="contained" startIcon={<CloudUploadOutlinedIcon />} disabled={uploadMutation.isPending}>

@@ -662,7 +662,6 @@ export default function GenerateTestCasesPage() {
 
   return workspace(<Stack spacing={2}>
     <PageHeader
-      eyebrow="TEST DESIGN"
       title="Create a test design"
       description="Bring product context into one reviewable set of test cases."
     />
