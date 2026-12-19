@@ -1,5 +1,5 @@
-import axios from "axios";
 import { apiClient } from "@/services/apiClient";
+import { isTemporaryAutopilotError } from "@/services/autopilotConnection";
 import { postUpload, UploadRequestTimeout, type UploadProgress } from "@/services/uploadRequest";
 
 const START_CONFIRMATION_MS = 660_000;
@@ -21,9 +21,7 @@ export async function startAutopilotAnalysis<T>(
       : await apiClient.post<T>(path, body, { headers, timeout: START_CONFIRMATION_MS });
     return response.data;
   } catch (error) {
-    const lostResponse = axios.isAxiosError(error) && (
-      !error.response || [408, 502, 504].includes(error.response.status)
-    );
+    const lostResponse = isTemporaryAutopilotError(error);
     if (!lostResponse && !(error instanceof UploadRequestTimeout)) throw error;
 
     // The server might have committed the job before the connection dropped.

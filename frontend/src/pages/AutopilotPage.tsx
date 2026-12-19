@@ -24,6 +24,9 @@ import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
 import { apiClient } from "@/services/apiClient";
 import { autopilotActivityApi, autopilotDefectsApi, documentIntelligenceApi, localRunnersApi, uploadsApi } from "@/services/api";
 import { startAutopilotAnalysis } from "@/services/autopilotStart";
+import {
+  AutopilotRequestUnconfirmed, isTemporaryAutopilotError, readAutopilotWithRetry, startAutopilotOperation,
+} from "@/services/autopilotConnection";
 import type { UploadProgress } from "@/services/uploadRequest";
 import { DocumentContext } from "@/types/domain";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
@@ -205,6 +208,7 @@ type RuntimePrompt = {
 };
 type Discovery = {
   job_id: string; status: "completed" | "partial" | "blocked" | "failed";
+  request_id?: string | null;
   started_at?: string; finished_at?: string;
   target_kind?: TargetKind; target_url?: string | null; provider: Provider; duration_seconds: number; device_name: string;
   local_runner_id?: string | null;
@@ -244,6 +248,7 @@ type SuiteTestResult = {
 };
 type SuiteRunStatus = {
   run_id: string; status: "queued" | "running" | "completed" | "failed";
+  request_id?: string | null;
   activity?: "discovery" | "execution";
   updated_at: string; completed_cases: number; remaining_cases: number; cases_checked?: number; error?: string | null;
 };
@@ -478,6 +483,9 @@ function instructionsForEditor(saved?: string | null) {
 }
 type RunCoverage = "quick" | "functional" | "regression";
 type RunScope = "complete" | "modules" | "repeat";
+type ReconnectingStage = "restore" | "analysis" | "discovery" | "execution";
+const EXECUTION_NOT_CONFIRMED = "Execution start could not be confirmed. Autopilot will show the run as soon as its saved status is available.";
+const DISCOVERY_NOT_CONFIRMED = "Discovery start could not be confirmed. Check the run status before starting discovery again.";
 
 function coverageFromInstructions(instructions: string) {
   const scope = instructions.match(/^\s*(?:execution scope|run type|coverage)\s*:\s*([^\r\n]+)/im)?.[1] || "";
@@ -553,6 +561,7 @@ function readableError(error: unknown, fallback: string) {
     const detail = candidate.response.data.detail as { message?: unknown };
     if (typeof detail.message === "string") return detail.message;
   }
+  if (isTemporaryAutopilotError(error)) return `${fallback}. The connection was interrupted.`;
   if (error instanceof Error && error.message) return error.message;
   if (typeof candidate?.message === "string") return candidate.message;
   return fallback;
@@ -1230,11 +1239,16 @@ export default function AutopilotPage() {
   const [suiteSubmitting, setSuiteBusy] = useState(false);
   const [suiteRequest, setSuiteRequest] = useState<{ jobId: string; runId: string } | null>(null);
   const [suiteProgress, setSuiteProgress] = useState<(SuiteRunStatus & { jobId: string }) | null>(null);
-  const resumedDiscovery = useRef<string | null>(null);
+  const loadedSuiteRunId = useRef<string | null>(null);
+  const resumedDiscovery = useRef<{ jobId: string; requestId?: string } | null>(null);
   const suiteBusy = suiteSubmitting || Boolean(suiteProgress && suiteProgress.jobId === analysis?.job_id);
   const [runSafeSmokeOnly, setRunSafeSmokeOnly] = useState(false);
   const runMode: RunMode = runSafeSmokeOnly ? "safe_smoke" : "functional";
   const [error, setError] = useState("");
+  const [reconnectingStage, setReconnectingStage] = useState<ReconnectingStage | null>(null);
+  const clearReconnecting = useCallback((stage: ReconnectingStage) => {
+    setReconnectingStage((current) => current === stage ? null : current);
+  }, []);
   const [testBucketFilter, setTestBucketFilter] = useState<TestBucketFilter>("all");
   const [suiteOutcomeFilter, setSuiteOutcomeFilter] = useState<"all" | "passed" | "failed" | "incomplete">("all");
   const [journeyFilter, setJourneyFilter] = useState("all");
@@ -1269,6 +1283,10 @@ export default function AutopilotPage() {
     setDiscoveryError("");
     setAutomation(null);
     setSuite(null);
+    setSuiteRequest(null);
+    setSuiteProgress(null);
+    loadedSuiteRunId.current = null;
+    resumedDiscovery.current = null;
     setSuiteDefects([]);
     setDefectTarget(null);
     setDefectError("");
@@ -1286,6 +1304,7 @@ export default function AutopilotPage() {
     setContextNotice("");
     setContextScope(null);
     setError("");
+    setReconnectingStage(null);
     if (options.clearSurface) {
       setReportTabs([]);
       setActiveReportTabKey("");
@@ -1347,17 +1366,15 @@ export default function AutopilotPage() {
 
   const refreshAutomation = useCallback(async (jobId: string) => {
     try { setAutomation((await apiClient.get<AutomationBundle>(`/autopilot/${jobId}/automation`, { timeout: 15000 })).data); }
-    catch { setAutomation(null); }
+    catch (err) { if (!isTemporaryAutopilotError(err)) setAutomation(null); }
   }, []);
 
   const refreshReport = useCallback(async (jobId: string) => {
     if (!jobId) { setReport(null); return; }
     try {
       setReport((await apiClient.get<AuditReport>(`/autopilot/${jobId}/report`, { timeout: 20000 })).data);
-    } catch {
-      // A report is derived data; keep the analysis visible if an older
-      // deployment cannot serve the new endpoint yet.
-      setReport(null);
+    } catch (err) {
+      if (!isTemporaryAutopilotError(err)) setReport(null);
     }
   }, []);
 
@@ -1365,11 +1382,8 @@ export default function AutopilotPage() {
     if (!jobId) { setSuiteDefects([]); return; }
     try {
       setSuiteDefects((await autopilotDefectsApi.list(jobId)).data);
-    } catch {
-      // Older deployments do not have the defect skeleton yet. Keep the
-      // execution result visible and let the logging action surface a clear
-      // error when the user tries to save a defect.
-      setSuiteDefects([]);
+    } catch (err) {
+      if (!isTemporaryAutopilotError(err)) setSuiteDefects([]);
     }
   }, []);
 
@@ -1379,10 +1393,8 @@ export default function AutopilotPage() {
       const response = await apiClient.get<ExecutionRecord[]>(`/autopilot/${jobId}/executions`, { timeout: 15000 });
       setExecutionHistory(response.data);
       if (response.data.length > 0) setExecution(response.data[0]);
-    } catch {
-      // Keep the current result visible when an older deployment or transient
-      // database outage cannot serve the history endpoint.
-      setExecutionHistory([]);
+    } catch (err) {
+      if (!isTemporaryAutopilotError(err)) setExecutionHistory([]);
     }
   }, []);
 
@@ -1561,32 +1573,30 @@ export default function AutopilotPage() {
         // Clear a temporary connection notice as soon as the saved job is
         // reachable again. A failed job still sets its own actionable error.
         setError("");
+        clearReconnecting("analysis");
         applyJob(job);
         if (job.status === "failed") throw new TerminalAutopilotJobError(job.error || "Autopilot analysis failed");
         if (["analyzed", "waiting_for_input", "superseded"].includes(job.status) && job.analysis) return job;
       } catch (err) {
         if (err instanceof TerminalAutopilotJobError) throw err;
-        const status = (err as { response?: { status?: number } })?.response?.status;
-        const retryable = !status || status === 408 || status === 425 || status === 429 || status >= 500;
-        if (!retryable) throw err;
+        if (!isTemporaryAutopilotError(err)) throw err;
         transientFailures += 1;
         // Render instance replacement, cold starts and short network blips
         // must not discard a job that is persisted in the database.
-        setError(`Temporary connection interruption while checking analysis status. Retrying (${transientFailures})…`);
+        setReconnectingStage("analysis");
         await new Promise((resolve) => window.setTimeout(resolve, Math.min(10000, 2000 + transientFailures * 1000)));
       }
     }
     throw new Error("Analysis is still running after 20 minutes. The job is saved; retry status shortly.");
-  }, [applyJob]);
+  }, [applyJob, clearReconnecting]);
 
   useEffect(() => {
     let active = true;
+    let retryTimer: number | undefined;
+    const reconnecting = () => { if (active) setReconnectingStage("restore"); };
     const restore = async () => {
-      if (!selectedProjectId) return;
-      // Start every restore from an empty derived state. If the latest-job
-      // request returns null (or Neon is temporarily unavailable), the user
-      // sees a clean pending view instead of the previous job's report.
-      clearRunState({ clearSurface: true });
+      if (!active || !selectedProjectId) return;
+      retryTimer = undefined;
       try {
         void refreshReportTabs(selectedProjectId);
         let jobId = requestedJobId;
@@ -1598,15 +1608,18 @@ export default function AutopilotPage() {
           }).catch(() => null);
           if (activity && activity.state !== "completed" && activity.state !== "failed") jobId = activity.job_id;
         }
-        const savedJob = jobId ? await apiClient.get<AnalysisJob>(`/autopilot/jobs/${encodeURIComponent(jobId)}`, {
+        const savedJob = jobId ? await readAutopilotWithRetry(() => apiClient.get<AnalysisJob>(`/autopilot/jobs/${encodeURIComponent(jobId)}`, {
           params: { project_id: selectedProjectId },
           timeout: 15000,
-        }).then((response) => response.data).catch((err) => {
+        }), reconnecting).then((response) => response.data).catch((err) => {
           if ((err as { response?: { status?: number } })?.response?.status === 404) return null;
           throw err;
         }) : null;
-        const job = savedJob ?? (await apiClient.get<AnalysisJob | null>("/autopilot/jobs/latest", { timeout: 15000 })).data;
+        const job = savedJob ?? (await readAutopilotWithRetry(
+          () => apiClient.get<AnalysisJob | null>("/autopilot/jobs/latest", { timeout: 15000 }), reconnecting,
+        )).data;
         if (!active) return;
+        clearReconnecting("restore");
         if (!job) {
           setBusy(false);
           return;
@@ -1618,16 +1631,34 @@ export default function AutopilotPage() {
           if (active) setBusy(false);
         }
       } catch (err) {
-        if (active) {
-          clearRunState({ clearSurface: true });
-          setBusy(false);
+        if (!active) return;
+        setBusy(false);
+        if (isTemporaryAutopilotError(err)) {
+          reconnecting();
+          retryTimer = window.setTimeout(restore, 10000);
+        } else {
+          clearReconnecting("restore");
+          clearReconnecting("analysis");
           setError(readableError(err, "Unable to restore the latest Autopilot analysis"));
         }
       }
     };
+    const resumeRestore = () => {
+      if (retryTimer === undefined) return;
+      window.clearTimeout(retryTimer);
+      void restore();
+    };
+    // Clear data only when starting a new restoration. Preserve confirmed
+    // results across retries while restoring the same project and job.
+    clearRunState({ clearSurface: true });
+    window.addEventListener("online", resumeRestore);
     void restore();
-    return () => { active = false; };
-  }, [selectedProjectId, requestedJobId, applyJob, clearRunState, pollAnalysis, queryClient, refreshReportTabs]);
+    return () => {
+      active = false;
+      window.clearTimeout(retryTimer);
+      window.removeEventListener("online", resumeRestore);
+    };
+  }, [selectedProjectId, requestedJobId, applyJob, clearReconnecting, clearRunState, pollAnalysis, queryClient, refreshReportTabs]);
 
   useEffect(() => {
     let active = true;
@@ -1641,15 +1672,17 @@ export default function AutopilotPage() {
     ]).then(([discoveryResult, automationResult, suiteResult, setupResult, reportResult]) => {
       if (!active) return;
       const savedDiscovery = discoveryResult.status === "fulfilled" ? discoveryResult.value.data : null;
-      setDiscovery(savedDiscovery);
+      if (discoveryResult.status === "fulfilled") setDiscovery(savedDiscovery);
       if (savedDiscovery?.provider === "local_runner" && savedDiscovery.local_runner_id) {
         setAndroidProvider("local_runner");
         setPairedDeviceValue(`${savedDiscovery.local_runner_id}/${savedDiscovery.device_name}`);
       } else if (savedDiscovery?.provider === "browserstack" && savedDiscovery.target_kind !== "ios") {
         setAndroidProvider("browserstack");
       }
-      setAutomation(automationResult.status === "fulfilled" ? automationResult.value.data : null);
-      setSuite(suiteResult.status === "fulfilled" ? suiteResult.value.data : null);
+      if (automationResult.status === "fulfilled") setAutomation(automationResult.value.data);
+      if (suiteResult.status === "fulfilled") setSuite(suiteResult.value.data);
+      if (reportResult.status === "fulfilled") setReport(reportResult.value.data);
+      void refreshSuiteDefects(analysis.job_id);
       const resolvedSetup = setupResult.status === "fulfilled"
         ? setupResult.value.data
         : {
@@ -1666,6 +1699,13 @@ export default function AutopilotPage() {
       const resolvedWithFallback = resolvedSetup.input_requests.length > 0 || (resolvedSetup.runtime_input_requests || []).length > 0 || analysisRequests.length === 0
         ? resolvedSetup
         : { ...resolvedSetup, input_requests: analysisRequests, missing_fields: analysisRequests.map((item) => item.label) };
+      if (setupResult.status === "rejected") {
+        // The job still identifies any missing inputs. Preserve a loaded
+        // setup and values the user has already typed during a failed refresh.
+        setSetup((current) => current?.job_id === analysis.job_id ? current : resolvedWithFallback);
+        setSetupDraft((current) => current.job_id === analysis.job_id ? current : resolvedWithFallback);
+        return;
+      }
       setSetup(resolvedWithFallback);
       // setupDraft drives both the banner and the dialog. Keep it in sync with
       // the durable setup response instead of leaving the initial empty form in
@@ -1682,8 +1722,6 @@ export default function AutopilotPage() {
         const firstPending = [...(resolvedWithFallback.input_requests || []), ...(resolvedWithFallback.runtime_input_requests || [])].findIndex(isBlockingCheckpoint);
         setCheckpointStep(firstPending >= 0 ? firstPending : 0);
       }
-      setReport(reportResult.status === "fulfilled" ? reportResult.value.data : null);
-      void refreshSuiteDefects(analysis.job_id);
     });
     return () => { active = false; };
   }, [analysis?.job_id, analysis?.checkpoint_stage, analysis?.input_requests, refreshSuiteDefects]);
@@ -1705,12 +1743,14 @@ export default function AutopilotPage() {
     setReviewModules(savedModules);
   }, [analysis?.job_id]);
 
+  const workspaceRunId = workspaceActivity?.job_id === analysis?.job_id ? workspaceActivity?.run_id : null;
   useEffect(() => {
     const jobId = analysis?.job_id;
     if (!jobId) return;
     let watching = true;
     let timer: number | undefined;
-    let observedActive = suiteRequest?.jobId === jobId;
+    const requestedRunId = suiteRequest?.jobId === jobId ? suiteRequest.runId : workspaceRunId;
+    let observedActive = Boolean(requestedRunId && requestedRunId !== loadedSuiteRunId.current);
     let lastCompleted = 0;
     let connectionFailures = 0;
     let checking = false;
@@ -1721,16 +1761,17 @@ export default function AutopilotPage() {
       try {
         const { data: run } = await apiClient.get<SuiteRunStatus | null>(`/autopilot/${jobId}/suite/run`, { timeout: 15000 });
         if (!watching) return;
-        connectionFailures = 0;
         if (run?.status === "queued" || run?.status === "running") {
           observedActive = true;
           setSuiteProgress({ ...run, jobId });
+          setContextNotice((notice) => notice === EXECUTION_NOT_CONFIRMED ? "" : notice);
           if (run.completed_cases > lastCompleted) {
             const { data } = await apiClient.get<SuiteResult | null>(`/autopilot/${jobId}/suite`, { timeout: 15000 });
             if (!watching) return;
             setSuite(data);
             lastCompleted = run.completed_cases;
           }
+          clearReconnecting("execution");
           timer = window.setTimeout(check, 8000);
         } else if (observedActive) {
           const [result, job] = await Promise.allSettled([
@@ -1739,17 +1780,27 @@ export default function AutopilotPage() {
           ]);
           if (!watching) return;
           if (result.status !== "fulfilled") throw result.reason;
+          setSuite(result.value.data);
+          if (job.status === "rejected" && isTemporaryAutopilotError(job.reason)) throw job.reason;
+          loadedSuiteRunId.current = run?.run_id || requestedRunId || null;
+          clearReconnecting("execution");
           setSuiteProgress(null);
           setSuiteRequest((current) => current?.jobId === jobId ? null : current);
-          setSuite(result.value.data);
           if (job.status === "fulfilled") applyJob(job.value.data);
           if (run?.error) setError(run.error);
           await Promise.all([refreshSuiteDefects(jobId), refreshReport(jobId), refreshWorkflow(jobId)]);
         }
-      } catch {
+        connectionFailures = 0;
+      } catch (error) {
         if (watching) {
-          connectionFailures += 1;
-          timer = window.setTimeout(check, Math.min(30000, 5000 * connectionFailures));
+          if (isTemporaryAutopilotError(error)) {
+            if (observedActive) setReconnectingStage("execution");
+            connectionFailures += 1;
+            timer = window.setTimeout(check, Math.min(30000, 3000 * connectionFailures));
+          } else {
+            clearReconnecting("execution");
+            setError(readableError(error, "Could not read execution status"));
+          }
         }
       } finally {
         checking = false;
@@ -1759,15 +1810,17 @@ export default function AutopilotPage() {
       if (!document.hidden) void check();
     };
     window.addEventListener("focus", resumePolling);
+    window.addEventListener("online", resumePolling);
     document.addEventListener("visibilitychange", resumePolling);
     void check();
     return () => {
       watching = false;
       window.clearTimeout(timer);
       window.removeEventListener("focus", resumePolling);
+      window.removeEventListener("online", resumePolling);
       document.removeEventListener("visibilitychange", resumePolling);
     };
-  }, [analysis?.job_id, suiteRequest, applyJob, refreshSuiteDefects, refreshReport, refreshWorkflow]);
+  }, [analysis?.job_id, workspaceRunId, suiteRequest, applyJob, clearReconnecting, refreshSuiteDefects, refreshReport, refreshWorkflow]);
 
   const restoredDiscoveryActive = Boolean(
     analysis && workspaceActivity?.job_id === analysis.job_id
@@ -1775,29 +1828,64 @@ export default function AutopilotPage() {
   );
   useEffect(() => {
     const jobId = analysis?.job_id;
-    if (!jobId) return;
+    if (!jobId || busy || discoveryBusy || resumeBusy) return;
     if (restoredDiscoveryActive) {
-      if (!busy && !discoveryBusy && !resumeBusy) resumedDiscovery.current = jobId;
+      if (resumedDiscovery.current?.jobId !== jobId) resumedDiscovery.current = { jobId };
       return;
     }
-    if (resumedDiscovery.current !== jobId) return;
+    const recovery = resumedDiscovery.current;
+    if (recovery?.jobId !== jobId) return;
     let current = true;
-    resumedDiscovery.current = null;
-    void Promise.all([
-      apiClient.get<AnalysisJob>(`/autopilot/jobs/${jobId}`, { params: { project_id: selectedProjectId } }),
-      apiClient.get<Discovery | null>(`/autopilot/${jobId}/discovery`),
-      apiClient.get<SetupProfile>(`/autopilot/${jobId}/setup`),
-    ]).then(([job, observed, setupResponse]) => {
+    let retryTimer: number | undefined;
+    const refresh = async () => {
       if (!current) return;
-      applyJob(job.data);
-      setDiscovery(observed.data);
-      setSetup(setupResponse.data);
-      void refreshWorkflow(jobId);
-    }).catch((err) => {
-      if (current) setDiscoveryError(readableError(err, "Could not refresh discovery results"));
-    });
-    return () => { current = false; };
-  }, [analysis?.job_id, applyJob, busy, discoveryBusy, refreshWorkflow, restoredDiscoveryActive, resumeBusy, selectedProjectId]);
+      retryTimer = undefined;
+      try {
+        const [job, observed, setupResponse] = await Promise.all([
+          apiClient.get<AnalysisJob>(`/autopilot/jobs/${jobId}`, {
+            params: { project_id: selectedProjectId }, timeout: 15000,
+          }),
+          apiClient.get<Discovery | null>(`/autopilot/${jobId}/discovery`, { timeout: 15000 }),
+          apiClient.get<SetupProfile>(`/autopilot/${jobId}/setup`, { timeout: 15000 }),
+        ]);
+        if (!current) return;
+        if (job.data.phase === "exploring") {
+          retryTimer = window.setTimeout(refresh, 5000);
+          return;
+        }
+        resumedDiscovery.current = null;
+        clearReconnecting("discovery");
+        if (recovery.requestId && observed.data?.request_id !== recovery.requestId) return;
+        setContextNotice((notice) => notice === DISCOVERY_NOT_CONFIRMED ? "" : notice);
+        applyJob(job.data);
+        setDiscovery(observed.data);
+        setSetup(setupResponse.data);
+        void refreshWorkflow(jobId);
+      } catch (err) {
+        if (!current) return;
+        if (isTemporaryAutopilotError(err)) {
+          setReconnectingStage("discovery");
+          retryTimer = window.setTimeout(refresh, 10000);
+        } else {
+          resumedDiscovery.current = null;
+          clearReconnecting("discovery");
+          setDiscoveryError(readableError(err, "Could not refresh discovery results"));
+        }
+      }
+    };
+    const resumeRefresh = () => {
+      if (retryTimer === undefined) return;
+      window.clearTimeout(retryTimer);
+      void refresh();
+    };
+    window.addEventListener("online", resumeRefresh);
+    void refresh();
+    return () => {
+      current = false;
+      window.clearTimeout(retryTimer);
+      window.removeEventListener("online", resumeRefresh);
+    };
+  }, [analysis?.job_id, applyJob, busy, clearReconnecting, discoveryBusy, refreshWorkflow, restoredDiscoveryActive, resumeBusy, selectedProjectId]);
 
   const stats = useMemo(() => analysis ? {
     tests: analysis.tests.length,
@@ -2349,8 +2437,14 @@ export default function AutopilotPage() {
     setError("");
     setContextNotice("");
     const stopKeepalive = startAutopilotKeepalive();
+    const discoveringProjectId = selectedProjectId;
     try {
-      const discover = async (cursor?: string) => (await apiClient.post<Discovery>(`/autopilot/${jobId}/discover`, {
+      const discoveryPath = `/autopilot/${jobId}/discovery`;
+      const jobPath = `/autopilot/jobs/${jobId}`;
+      const reconnecting = () => {
+        if (activeProjectId.current === discoveringProjectId) setReconnectingStage("discovery");
+      };
+      const discover = (cursor?: string) => startAutopilotOperation<Discovery>(`/autopilot/${jobId}/discover`, {
         ...selectedTarget,
         ...(!cursor ? runtimeTestData(useCurrentInstructions) : {}),
         continuation_token: cursor,
@@ -2358,19 +2452,38 @@ export default function AutopilotPage() {
         skip_sign_in: skipSignIn,
         max_screens: 8,
         max_actions: 20,
-      }, { timeout: 660000 })).data;
+      }, {
+        timeout: 660000,
+        onReconnect: reconnecting,
+        unconfirmedMessage: DISCOVERY_NOT_CONFIRMED,
+        stopWaiting: () => activeProjectId.current !== discoveringProjectId,
+        lookup: async (requestId) => {
+          const { data: saved } = await apiClient.get<Discovery | null>(discoveryPath, { timeout: 8000 });
+          if (saved?.request_id === requestId) return { value: saved };
+          const { data: current } = await apiClient.get<AnalysisJob>(jobPath, {
+            params: { project_id: discoveringProjectId }, timeout: 8000,
+          });
+          return { active: current.phase === "exploring" };
+        },
+      });
       const started = Date.now();
       let discovered = await discover(continuationToken);
+      if (activeProjectId.current !== discoveringProjectId) return;
       setDiscovery(discovered);
       if (Date.now() - started < 45_000 && !continuationToken && discovered.can_continue
         && discovered.exploration_cursor && !(discovered.input_requests || []).some(isBlockingCheckpoint)) {
         discovered = await discover(discovered.exploration_cursor);
+        if (activeProjectId.current !== discoveringProjectId) return;
         setDiscovery(discovered);
       }
       const [latestJob, nextSetup] = await Promise.all([
-        apiClient.get<AnalysisJob>(`/autopilot/jobs/${jobId}`, { timeout: 15000 }),
-        apiClient.get<SetupProfile>(`/autopilot/${jobId}/setup`, { timeout: 15000 }),
+        readAutopilotWithRetry(() => apiClient.get<AnalysisJob>(jobPath, {
+          params: { project_id: discoveringProjectId }, timeout: 15000,
+        }), reconnecting),
+        readAutopilotWithRetry(() => apiClient.get<SetupProfile>(`/autopilot/${jobId}/setup`, { timeout: 15000 }), reconnecting),
       ]);
+      if (activeProjectId.current !== discoveringProjectId) return;
+      clearReconnecting("discovery");
       applyJob(latestJob.data);
       if (useCurrentInstructions && !continuationToken && typeof latestJob.data.saved_run_instructions === "string") {
         setRunInstructions(latestJob.data.saved_run_instructions);
@@ -2393,9 +2506,17 @@ export default function AutopilotPage() {
           || discovered.target_identity_reason || discovered.error || discovered.stop_reason);
       }
     } catch (err) {
-      setDiscoveryError(readableError(err, "Runtime discovery failed"));
+      if (activeProjectId.current !== discoveringProjectId) return;
+      if (err instanceof AutopilotRequestUnconfirmed || isTemporaryAutopilotError(err)) {
+        resumedDiscovery.current = { jobId, requestId: err instanceof AutopilotRequestUnconfirmed ? err.requestId : undefined };
+        if (err instanceof AutopilotRequestUnconfirmed) setContextNotice(err.message);
+        void queryClient.invalidateQueries({ queryKey: ["autopilot-activity", selectedProjectId] });
+      } else {
+        setDiscoveryError(readableError(err, "Runtime discovery failed"));
+      }
     } finally {
       stopKeepalive();
+      clearReconnecting("discovery");
       setDiscoveryBusy(false);
     }
   };
@@ -2403,6 +2524,20 @@ export default function AutopilotPage() {
     setInputDrafts(buildInputDrafts(setup));
     setSetupOpen(false);
     void runDiscovery(analysis?.job_id, undefined, executionPayload(), false, true);
+  };
+  const approveDiscoveryPlan = async (jobId: string) => {
+    const path = `/autopilot/${jobId}/plan`;
+    try {
+      return (await apiClient.post<GenerationPlan>(`${path}/approve`, {}, { timeout: 20000 })).data;
+    } catch (err) {
+      if (!isTemporaryAutopilotError(err)) throw err;
+      setReconnectingStage("discovery");
+      const { data } = await readAutopilotWithRetry(() => apiClient.get<GenerationPlan>(path, { timeout: 15000 }));
+      if (data.status === "approved") return data;
+      throw new AutopilotRequestUnconfirmed("The analysis is saved. Open Run discovery to continue from its plan.");
+    } finally {
+      clearReconnecting("discovery");
+    }
   };
   const continueFirstPass = async (job: AnalysisJob, selectedTarget: ExecutionTarget) => {
     const analysis = job.analysis;
@@ -2420,8 +2555,13 @@ export default function AutopilotPage() {
       return;
     }
     if (planPending) {
-      const approved = await apiClient.post<GenerationPlan>(`/autopilot/${job.job_id}/plan/approve`, {}, { timeout: 20000 });
-      setGenerationPlan(approved.data);
+      try {
+        setGenerationPlan(await approveDiscoveryPlan(job.job_id));
+      } catch (err) {
+        if (!(err instanceof AutopilotRequestUnconfirmed) && !isTemporaryAutopilotError(err)) throw err;
+        setContextNotice("The analysis is saved. Retry discovery when the connection returns.");
+        return;
+      }
     }
     await runDiscovery(job.job_id, undefined, selectedTarget, false);
   };
@@ -2430,12 +2570,15 @@ export default function AutopilotPage() {
     if (!jobId) return;
     setWorkflowBusy(true); setError("");
     try {
-      const response = await apiClient.post<GenerationPlan>(`/autopilot/${jobId}/plan/approve`, {}, { timeout: 20000 });
-      setGenerationPlan(response.data);
+      setGenerationPlan(await approveDiscoveryPlan(jobId));
       setContextNotice("Plan approved. Runtime Discovery is mapping the target and will keep the evidence linked to this plan.");
       await runDiscovery(jobId);
     } catch (err) {
-      setError(readableError(err, "The generation plan could not be approved"));
+      if (err instanceof AutopilotRequestUnconfirmed || isTemporaryAutopilotError(err)) {
+        setContextNotice("The analysis is saved. Retry discovery when the connection returns.");
+      } else {
+        setError(readableError(err, "The generation plan could not be approved"));
+      }
     } finally { setWorkflowBusy(false); }
   };
   const openPlanEditor = () => {
@@ -2516,11 +2659,19 @@ export default function AutopilotPage() {
       || (options.scopedSmoke ? "safe_navigation" : "functional");
     setSuiteBusy(true); setError("");
     const stopKeepalive = startAutopilotKeepalive();
+    const executingProjectId = selectedProjectId;
+    const reconnecting = () => {
+      if (activeProjectId.current === executingProjectId) setReconnectingStage("execution");
+    };
     try {
       const [jobResponse, discoveryResponse] = await Promise.all([
-        apiClient.get<AnalysisJob>(`/autopilot/jobs/${jobId}`, { timeout: 15000 }),
-        apiClient.get<Discovery | null>(`/autopilot/${jobId}/discovery`, { timeout: 15000 }),
+        readAutopilotWithRetry(() => apiClient.get<AnalysisJob>(`/autopilot/jobs/${jobId}`, {
+          params: { project_id: executingProjectId }, timeout: 15000,
+        }), reconnecting),
+        readAutopilotWithRetry(() => apiClient.get<Discovery | null>(`/autopilot/${jobId}/discovery`, { timeout: 15000 }), reconnecting),
       ]);
+      if (activeProjectId.current !== executingProjectId) return;
+      clearReconnecting("execution");
       const latestJob = jobResponse.data;
       const latestDiscovery = discoveryResponse.data;
       if (analysis?.job_id === jobId) applyJob(latestJob);
@@ -2565,7 +2716,7 @@ export default function AutopilotPage() {
       }
       // Approval failures stop here; they never fall through to suite submission.
 
-      const response = await apiClient.post<SuiteRunStatus>(`/autopilot/${jobId}/suite/start`, {
+      const run = await startAutopilotOperation<SuiteRunStatus>(`/autopilot/${jobId}/suite/start`, {
         ...selectedTarget,
         ...(!options.target ? runtimeTestData(!options.repeat && !options.testIds) : {}),
         ...(options.repeat ? { max_tests: options.repeat.max_tests } : options.scopedSmoke ? { max_tests: 1 } : quick ? { max_tests: 12 } : {}),
@@ -2581,14 +2732,37 @@ export default function AutopilotPage() {
         run_all_eligible: options.repeat?.run_all_eligible ?? (!options.scopedSmoke && !promptOnly && !quick),
         discover_first: expandCoverage,
         full_application: completeApp,
-      }, { timeout: 20000 });
-      setSuiteProgress({ ...response.data, jobId });
-      setSuiteRequest({ jobId, runId: response.data.run_id });
+      }, {
+        timeout: 20000,
+        onReconnect: reconnecting,
+        unconfirmedMessage: EXECUTION_NOT_CONFIRMED,
+        stopWaiting: () => activeProjectId.current !== executingProjectId,
+        lookup: async (requestId) => {
+          const { data: current } = await apiClient.get<SuiteRunStatus | null>(`/autopilot/${jobId}/suite/run`, { timeout: 8000 });
+          return { value: current?.request_id === requestId ? current : null };
+        },
+      });
+      if (activeProjectId.current !== executingProjectId) return;
+      setSuiteProgress(run.status === "queued" || run.status === "running" ? { ...run, jobId } : null);
+      setSuiteRequest({ jobId, runId: run.run_id });
       setCaseView("results");
       void queryClient.invalidateQueries({ queryKey: ["autopilot-activity", selectedProjectId] });
       if (!options.target && !options.review) void refreshSavedRunInstructions(jobId);
-    } catch (err) { setError(readableError(err, "Autopilot suite execution failed")); }
-    finally { stopKeepalive(); setSuiteBusy(false); }
+    } catch (err) {
+      if (activeProjectId.current !== executingProjectId) return;
+      if (err instanceof AutopilotRequestUnconfirmed) {
+        setContextNotice(err.message);
+        void queryClient.invalidateQueries({ queryKey: ["autopilot-activity", selectedProjectId] });
+      } else if (isTemporaryAutopilotError(err)) {
+        setContextNotice("Connection interrupted before execution could start. Try again when connected.");
+      } else {
+        setError(readableError(err, "Autopilot suite execution could not start"));
+      }
+    } finally {
+      stopKeepalive();
+      clearReconnecting("execution");
+      setSuiteBusy(false);
+    }
   };
   const downloadSuiteEvidence = async (asset: SuiteEvidenceAsset) => {
     try {
@@ -3273,6 +3447,7 @@ export default function AutopilotPage() {
       </Stack>
     </Paper>}
 
+    {reconnectingStage && <Alert severity="info" role="status">Connection interrupted. Reconnecting and keeping the last saved progress visible.</Alert>}
     {error && <Alert severity="error">{error}</Alert>}
     {discoveryError && <Alert severity="error" onClose={() => setDiscoveryError("")}>{discoveryError}</Alert>}
     {contextNotice && <Alert severity="info">{contextNotice}</Alert>}
