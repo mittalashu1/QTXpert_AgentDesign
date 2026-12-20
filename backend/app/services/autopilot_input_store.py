@@ -340,6 +340,7 @@ async def apply_submissions(
     requests: Mapping[str, AutopilotInputRequest],
     *,
     prefer_last_used_credentials: bool = False,
+    selected_records: Mapping[str, AutopilotInputRecord] | None = None,
 ) -> tuple[dict[str, AutopilotInputDecision], list[AutopilotSavedInput]]:
     """Validate, encrypt and upsert checkpoint decisions for one job surface."""
     submissions = list(submissions)
@@ -408,6 +409,7 @@ async def apply_submissions(
         key: row for key, row in current.items()
         if _available_for_reuse(row) and not (prefer_last_used_credentials and row.category == "credential")
     })
+    candidates.update(selected_records or {})
     submissions, reusable_rows = _reconcile_runtime_reuse_submissions(
         submissions,
         requests,
@@ -422,7 +424,7 @@ async def apply_submissions(
     for item in submissions:
         request = requests[item.key]
         decision = item.decision
-        source = reusable_rows.get(item.key) or candidates.get(item.key)
+        source = (selected_records or {}).get(item.key) or reusable_rows.get(item.key) or candidates.get(item.key)
         one_time_code = request.input_hint == "otp"
         if one_time_code and decision in {"random", "reuse"}:
             raise AutopilotInputStoreError(f"Enter a fresh verification code for {request.label}, or choose Skip.")

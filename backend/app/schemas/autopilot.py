@@ -208,6 +208,18 @@ class AutopilotRepositoryInput(BaseModel):
     updated_at: datetime
 
 
+class AutopilotTestDataSelection(BaseModel):
+    record_ids: List[UUID] = Field(default_factory=list, max_length=50)
+    file_ids: List[UUID] = Field(default_factory=list, max_length=10)
+
+
+class AutopilotRunDraft(BaseModel):
+    run_instructions: str = Field(default="", repr=False)
+    document_asset_ids: List[UUID] = Field(default_factory=list, max_length=20)
+    test_data_selection: AutopilotTestDataSelection = Field(default_factory=AutopilotTestDataSelection)
+    reuse_existing_test_data: bool = True
+
+
 class AutopilotInputRequest(BaseModel):
     """A safe, auditable checkpoint request.
 
@@ -719,6 +731,7 @@ class AutopilotJobStatus(BaseModel):
     updated_at: str
     context: str = ""
     saved_run_instructions: Optional[str] = None
+    test_data_selection: Optional[AutopilotTestDataSelection] = None
     profile_context: str = ""
     document_asset_ids: List[UUID] = Field(default_factory=list)
     document_analysis_run_id: Optional[UUID] = None
@@ -800,6 +813,7 @@ class AutopilotSetupProfile(AutopilotSetupUpdateRequest):
     analysis_request_id: Optional[UUID] = None
     scope_modules: List[str] = Field(default_factory=list)
     saved_run_instructions: Optional[str] = None
+    test_data_selection: Optional[AutopilotTestDataSelection] = None
     sign_in_bundle_bound_at: Optional[datetime] = None
     progressive_intake: bool = False
     business_answers: List[AutopilotBusinessAnswer] = Field(default_factory=list)
@@ -980,6 +994,7 @@ class AutopilotExecutionRequest(BaseModel):
     run_instructions: Any = Field(default=None, repr=False, exclude=True)
     reuse_existing_test_data: Optional[bool] = Field(default=None, exclude=True)
     save_initial_inputs_for_reuse: bool = Field(default=True, exclude=True)
+    test_data_selection: Optional[AutopilotTestDataSelection] = Field(default=None, exclude=True)
 
 
 class AutopilotExecutionResult(BaseModel):
@@ -1015,6 +1030,7 @@ class AutopilotAnalysisRerunRequest(BaseModel):
     """Start another analysis using the original or a replacement APK."""
 
     upload_id: Optional[UUID] = None
+    target_kind: Optional[AutopilotTargetKind] = None
     target_url: Optional[str] = Field(default=None, max_length=2048)
     context: Optional[str] = Field(default=None, max_length=8000)
     run_instructions: Any = Field(default=None, repr=False, exclude=True)
@@ -1025,6 +1041,7 @@ class AutopilotAnalysisRerunRequest(BaseModel):
     initial_inputs: List[AutopilotInitialInput] = Field(default_factory=list, max_length=50)
     save_initial_inputs_for_reuse: bool = True
     reuse_existing_test_data: bool = True
+    test_data_selection: Optional[AutopilotTestDataSelection] = None
     safe_authentication_approved: bool = False
     execution_mode: Optional[AutopilotExecutionMode] = None
     document_asset_ids: Optional[List[UUID]] = Field(default=None, max_length=20)
@@ -1273,8 +1290,20 @@ class AutopilotActivityStatus(BaseModel):
     run_id: Optional[str] = None
     state: Literal["analyzing", "discovering", "queued", "running", "waiting_for_input", "completed", "failed", "stopping", "stopped"]
     percent: Optional[int] = None
+    stage: Optional[str] = None
+    discovery: Optional["AutopilotDiscoveryProgress"] = None
     cases_checked: Optional[int] = None
     total_cases: Optional[int] = None
+
+
+class AutopilotDiscoveredLocation(BaseModel):
+    screen: str
+    module: str
+
+
+class AutopilotDiscoveryProgress(BaseModel):
+    screen_count: int = Field(default=0, ge=0)
+    recent_screens: List[AutopilotDiscoveredLocation] = Field(default_factory=list)
 
 
 class AutopilotSuiteTestResult(BaseModel):

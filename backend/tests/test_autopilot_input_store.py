@@ -359,3 +359,7 @@ async def test_automatic_sign_in_reuses_last_used_account_before_unused_credenti
                             {key: request}, prefer_last_used_credentials=True)
     assert rows[-1].encrypted_value == first.encrypted_value
     assert rows[-1].last_used_at == first.last_used_at
+
+    await apply_submissions(db, settings, job(6), [AutopilotInputSubmission(key=key, decision="reuse")],
+                            {key: request}, prefer_last_used_credentials=True, selected_records={key: second})
+    assert rows[-1].encrypted_value == second.encrypted_value

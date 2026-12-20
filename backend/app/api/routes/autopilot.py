@@ -10,10 +10,12 @@ from pathlib import Path
 from typing import Annotated, Any, Awaitable, Callable, Optional, TypeVar
 from uuid import UUID, uuid4
 from urllib.parse import urlparse
+from zipfile import BadZipFile, ZipFile
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
 from sqlalchemy import and_, case, delete, func, or_, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
@@ -21,7 +23,7 @@ from app.api.deps.auth_deps import get_current_user
 from app.config import Settings, get_settings
 from app.database.models.autopilot_execution import AutopilotExecution
 from app.database.models.autopilot_input import AutopilotInputRecord
-from app.database.models.autopilot_job import AutopilotJob
+from app.database.models.autopilot_job import AutopilotJob, AutopilotSetupDraft
 from app.database.models.autopilot_plan import AutopilotPlan
 from app.database.models.autopilot_application_map import AutopilotApplicationMap
 from app.database.models.autopilot_context_source import AutopilotContextSource
@@ -38,6 +40,9 @@ from app.schemas.autopilot import (
     AutopilotBusinessAnswer,
     AutopilotBusinessAnswerRequest,
     AutopilotRepositoryInput,
+    AutopilotRunDraft,
+    AutopilotTargetKind,
+    AutopilotTestDataSelection,
     AutopilotAnalysis,
     AutopilotExecutionMode,
     AutopilotInitialInput,
@@ -103,6 +108,7 @@ from app.services.autopilot_ir import (
     starting_field_for_request,
 )
 from app.services.autopilot_report import build_test_audit_report
+from app.services.autopilot_repository_selection import load_test_data_selection
 from app.services.autopilot_outcomes import with_execution_evidence
 from app.services.autopilot_test_data_workbook import (
     MAX_WORKBOOK_BYTES,
@@ -206,6 +212,7 @@ def _suite_run_state(record: Optional[AutopilotJob]) -> Optional[AutopilotSuiteR
 
 def _workspace_activity(record: AutopilotJob, now: datetime) -> AutopilotActivityStatus | None:
     run = _suite_run_state(record)
+    discovery = getattr(record, "activity_detail", None)
     if run and run.status in _ACTIVE_SUITE_STATUSES:
         checked = max(run.completed_cases, _SUITE_CASES_CHECKED.get(run.run_id, 0))
         selected = run.completed_cases + run.remaining_cases
@@ -217,6 +224,7 @@ def _workspace_activity(record: AutopilotJob, now: datetime) -> AutopilotActivit
             ),
             cases_checked=checked if run.activity == "execution" else None,
             total_cases=selected if selected >= checked and selected > 0 else None,
+            discovery=discovery if run.activity == "discovery" else None,
         )
     updated_at = record.updated_at
     if updated_at.tzinfo is None:
@@ -227,13 +235,15 @@ def _workspace_activity(record: AutopilotJob, now: datetime) -> AutopilotActivit
         if getattr(record, "stop_requested", False) and (
             record.phase == "exploring" or record.status in {"uploaded", "analyzing"}
         ):
-            return AutopilotActivityStatus(job_id=record.job_id, state="stopping")
+            return AutopilotActivityStatus(job_id=record.job_id, state="stopping", discovery=discovery)
         if record.phase == "exploring":
-            return AutopilotActivityStatus(job_id=record.job_id, state="discovering")
+            return AutopilotActivityStatus(job_id=record.job_id, state="discovering", discovery=discovery)
         if record.status == "uploaded":
-            return AutopilotActivityStatus(job_id=record.job_id, state="queued")
+            return AutopilotActivityStatus(job_id=record.job_id, state="queued", stage=getattr(record, "stage", None))
         if record.status == "analyzing":
-            return AutopilotActivityStatus(job_id=record.job_id, state="analyzing", percent=record.progress)
+            return AutopilotActivityStatus(
+                job_id=record.job_id, state="analyzing", percent=record.progress, stage=getattr(record, "stage", None),
+            )
     if record.status == "waiting_for_input":
         return AutopilotActivityStatus(
             job_id=record.job_id, state="waiting_for_input",
@@ -763,6 +773,23 @@ def _surface_details(
         filename=filename,
     )
     return canonical_profile, identity, build_surface_key(canonical_profile, target_kind, identity)
+
+
+def _validate_requested_target(requested: str | None, actual: str) -> None:
+    if requested is None or requested == actual:
+        return
+    expected = {"android": "Choose an APK for Android.", "ios": "Choose an IPA for iOS.", "web": "Enter a website URL."}
+    raise HTTPException(status_code=400, detail=expected[requested])
+
+
+def _matches_mobile_archive(file, target_kind: str) -> bool:
+    try:
+        with ZipFile(file) as archive:
+            if target_kind == "android":
+                return "AndroidManifest.xml" in archive.NameToInfo
+            return any(re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", name) for name in archive.NameToInfo)
+    except (BadZipFile, OSError, ValueError):
+        return False
 
 
 async def _upload_sha256(upload: UploadFile, max_bytes: int = 0) -> str:
@@ -1495,12 +1522,15 @@ async def _save_initial_autopilot_inputs(
     saved_run_instructions: str | None,
     scope_modules: list[str] | None = None,
     analysis_request_id: UUID | None = None,
+    test_data_selection: AutopilotTestDataSelection | None = None,
     commit: bool = True,
 ) -> None:
     """Encrypt supplied values before analysis or device execution."""
     record = await _safe_job_record(db, job_id, owner_id)
     if record is None:
-        if initial_inputs or reuse_existing_test_data:
+        if initial_inputs or reuse_existing_test_data or (
+            test_data_selection and (test_data_selection.record_ids or test_data_selection.file_ids)
+        ):
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Secure Test Data storage is unavailable. No analysis was started; restore storage and retry.",
@@ -1517,6 +1547,23 @@ async def _save_initial_autopilot_inputs(
             "analysis_request_id": str(analysis_request_id) if analysis_request_id else None,
         })
         return
+
+    prior_selection = (getattr(record, "setup_profile", None) or {}).get("test_data_selection")
+    if test_data_selection is None and prior_selection is not None:
+        test_data_selection = AutopilotTestDataSelection.model_validate(prior_selection)
+    selected_records = {}
+    if test_data_selection is not None:
+        try:
+            selected_records, file_inputs = await load_test_data_selection(db, settings, record, test_data_selection)
+            combined = {_initial_input_key(item): item for item in [*file_inputs, *initial_inputs]}
+            if len(combined) > 50:
+                raise HTTPException(status_code=400, detail="Use at most 50 starting inputs across Run instructions and Test Data files.")
+        except HTTPException as exc:
+            if commit and record.status == "uploaded":
+                await db.rollback()
+                await service.update_job(job_id, status="failed", stage="failed", error=exc.detail)
+            raise
+        initial_inputs = list(combined.values())
 
     bound_at = datetime.now(timezone.utc)
     requests: dict[str, AutopilotInputRequest] = {}
@@ -1550,6 +1597,23 @@ async def _save_initial_autopilot_inputs(
         ))
         credential_available = credential_available or category == "credential"
         direct_identities.add((category, field_identity(label)))
+
+    for key, item in selected_records.items():
+        if (
+            key in requests or (item.category, field_identity(item.label)) in direct_identities
+            or ("credential_reference" in requests and item.category == "credential" and field_identity(item.label) in {"username", "password"})
+        ):
+            continue
+        requests[key] = AutopilotInputRequest(
+            key=key, category=item.category, label=item.label,
+            reason="Selected from this project's Test Data repository.",
+            source="plan" if item.source == "plan" else "runtime", reference_present=True, status="saved",
+            sensitive=item.category == "credential",
+            credential_bundle=key == "credential_reference" and item.category == "credential",
+        )
+        submissions.append(AutopilotInputSubmission(key=key, decision="reuse", save_for_reuse=False))
+        credential_available = credential_available or item.category == "credential"
+        direct_identities.add((item.category, field_identity(item.label)))
 
     if reuse_existing_test_data:
         try:
@@ -1599,8 +1663,11 @@ async def _save_initial_autopilot_inputs(
     try:
         decisions, saved_metadata = await apply_submissions(
             db, settings, record, submissions, requests, prefer_last_used_credentials=True,
+            **({"selected_records": selected_records} if selected_records else {}),
         )
         profile = dict(record.setup_profile or {})
+        if test_data_selection is not None:
+            profile["test_data_selection"] = test_data_selection.model_dump(mode="json")
         if analysis_request_id is not None:
             profile["analysis_request_id"] = str(analysis_request_id)
         if scope_modules is not None:
@@ -1637,7 +1704,11 @@ async def _save_initial_autopilot_inputs(
             "saved_run_instructions": saved_run_instructions,
             "preferred_execution_mode": execution_mode,
             "reuse_existing_test_data": reuse_existing_test_data,
-            "safe_authentication_approved": bool(safe_authentication_approved and credential_available),
+            "safe_authentication_approved": bool(
+                credential_available and (safe_authentication_approved or any(
+                    item.category == "credential" for item in selected_records.values()
+                ))
+            ),
             "input_decisions": prior_decisions,
             "saved_inputs": [item.model_dump(mode="json") for item in saved_metadata],
             "skipped_input_keys": sorted(key for key, value in prior_decisions.items() if value == "skip"),
@@ -1679,13 +1750,16 @@ async def _prepare_runtime_test_data(
     commit: bool,
 ) -> None:
     """Bind instructions and saved inputs before the run is handed to a device."""
-    if payload.run_instructions is None and payload.reuse_existing_test_data is None:
+    if payload.run_instructions is None and payload.reuse_existing_test_data is None and payload.test_data_selection is None:
         return
     profile = record.setup_profile or {}
     reuse = payload.reuse_existing_test_data
     if reuse is None:
         reuse = profile.get("reuse_existing_test_data", True)
-    if payload.run_instructions is None:
+    if payload.run_instructions is None and (
+        payload.test_data_selection is None
+        or payload.test_data_selection.model_dump(mode="json") == profile.get("test_data_selection")
+    ):
         # The automatic first pass must keep values supplied during analysis.
         setup = _setup_profile(record.job_id, profile)
         if (
@@ -1709,6 +1783,7 @@ async def _prepare_runtime_test_data(
             "" if payload.run_instructions is not None else None
         ),
         scope_modules=modules if instructions else None,
+        test_data_selection=payload.test_data_selection,
         commit=commit,
     )
 
@@ -3476,6 +3551,7 @@ async def _start_analysis_from_asset(
     saved_run_instructions: str | None = None,
     scope_modules: list[str] | None = None,
     analysis_request_id: UUID | None = None,
+    test_data_selection: AutopilotTestDataSelection | None = None,
 ) -> AutopilotJobStatus:
     """Create an analysis job from a durable repository APK or IPA.
 
@@ -3522,6 +3598,7 @@ async def _start_analysis_from_asset(
         saved_run_instructions=saved_run_instructions,
         scope_modules=scope_modules,
         analysis_request_id=analysis_request_id,
+        test_data_selection=test_data_selection,
     )
     _queue_repository_materialization(background_tasks, settings, job_id, asset.id, user.id)
     result = await service.get_job_status(job_id)
@@ -3554,6 +3631,7 @@ async def _start_analysis_from_local_path(
     saved_run_instructions: str | None = None,
     scope_modules: list[str] | None = None,
     analysis_request_id: UUID | None = None,
+    test_data_selection: AutopilotTestDataSelection | None = None,
 ) -> AutopilotJobStatus:
     """Rerun a same-instance job while the durable database is unavailable."""
     if not source_path.is_file():
@@ -3561,6 +3639,8 @@ async def _start_analysis_from_local_path(
             status_code=status.HTTP_409_CONFLICT,
             detail="The previous APK is not available on this instance. Upload the build again before rerunning it.",
         )
+    if test_data_selection and (test_data_selection.record_ids or test_data_selection.file_ids):
+        raise HTTPException(status_code=503, detail="Selected Test Data requires an available project repository.")
     service = _service(settings)
     reader = _AsyncPathReader(source_path)
     try:
@@ -3961,6 +4041,7 @@ async def generate_autopilot_context(
 ):
     """Return an AI-refined context and its structured, source-aware scope."""
     project_id = await _active_project(db, user, x_qtxpert_project_id, settings)
+    brief, _, _, _ = _starting_instructions(payload.current_context, [], True)
     selected_document_ids = list(dict.fromkeys(payload.document_asset_ids or []))[:20]
     baseline_id, baseline_asset_ids, baseline_context = await _document_analysis_baseline(
         db, user, settings, payload.document_analysis_run_id, project_id
@@ -3981,8 +4062,53 @@ async def generate_autopilot_context(
         "document_asset_ids": selected_document_ids,
         "document_analysis_run_id": baseline_id,
         "document_context": document_context,
+        "current_context": brief or "",
     })
     return await _service(settings).generate_context(enriched_payload)
+
+
+@router.get("/run-setup-draft", response_model=AutopilotRunDraft | None)
+async def get_autopilot_run_draft(
+    target: Annotated[str, Query(min_length=1, max_length=2048)],
+    user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    project_id: Annotated[Optional[str], Query()] = None,
+    x_qtxpert_project_id: Annotated[Optional[str], Header()] = None,
+):
+    project_id = await _active_project(db, user, project_id or x_qtxpert_project_id, settings)
+    if project_id is None:
+        return None
+    key = hashlib.sha256(target.encode("utf-8")).hexdigest()
+    draft = await db.get(AutopilotSetupDraft, (project_id, key))
+    return draft.setup if draft else None
+
+
+@router.put("/run-setup-draft", response_model=AutopilotRunDraft)
+async def save_autopilot_run_draft(
+    target: Annotated[str, Query(min_length=1, max_length=2048)],
+    payload: AutopilotRunDraft,
+    user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    project_id: Annotated[Optional[str], Query()] = None,
+    x_qtxpert_project_id: Annotated[Optional[str], Header()] = None,
+):
+    project_id = await _active_project(db, user, project_id or x_qtxpert_project_id, settings)
+    if project_id is None:
+        raise HTTPException(status_code=400, detail="Select a project before saving Run Setup.")
+    instructions, _, _, _ = _starting_instructions(payload.run_instructions, [], payload.reuse_existing_test_data)
+    safe = payload.model_copy(update={"run_instructions": instructions or ""})
+    key = hashlib.sha256(target.encode("utf-8")).hexdigest()
+    await db.execute(
+        insert(AutopilotSetupDraft)
+        .values(project_id=project_id, target_key=key, setup=safe.model_dump(mode="json"))
+        .on_conflict_do_update(
+            index_elements=["project_id", "target_key"], set_={"setup": safe.model_dump(mode="json")},
+        ),
+    )
+    await db.commit()
+    return safe
 
 
 @router.get("/profiles", response_model=list[AutopilotProfileOption])
@@ -4016,6 +4142,7 @@ async def get_workspace_autopilot_activity(
         .options(load_only(
             AutopilotJob.job_id, AutopilotJob.status, AutopilotJob.phase, AutopilotJob.stage,
             AutopilotJob.progress, AutopilotJob.suite_run, AutopilotJob.updated_at, AutopilotJob.stop_requested,
+            AutopilotJob.activity_detail,
         ))
         .where(AutopilotJob.owner_id == user.id, AutopilotJob.project_id == project_id)
         .order_by(case((active, 0), else_=1), AutopilotJob.updated_at.desc())
@@ -4692,6 +4819,7 @@ async def analyze_autopilot_target(
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     file: UploadFile | None = File(default=None),
+    target_kind: Annotated[AutopilotTargetKind | None, Form()] = None,
     context: str = Form(default=""),
     run_instructions: Annotated[str | None, Form()] = None,
     profile_id: str = Form(default="uae_fintech"),
@@ -4700,6 +4828,7 @@ async def analyze_autopilot_target(
     document_asset_ids: str = Form(default=""),
     document_analysis_run_id: str = Form(default=""),
     initial_inputs: str = Form(default="[]"),
+    test_data_selection: Optional[str] = Form(default=None),
     save_initial_inputs_for_reuse: bool = Form(default=True),
     reuse_existing_test_data: bool = Form(default=True),
     safe_authentication_approved: bool = Form(default=False),
@@ -4711,6 +4840,10 @@ async def analyze_autopilot_target(
     project_id = await _active_project(db, user, x_qtxpert_project_id, settings)
     service = _service(settings)
     parsed_initial_inputs = _parse_initial_inputs(initial_inputs)
+    try:
+        selection = AutopilotTestDataSelection.model_validate_json(test_data_selection) if test_data_selection else None
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Check the selected Test Data values and files.") from None
     saved_instructions, parsed_initial_inputs, reuse_existing_test_data, scope_modules = _starting_instructions(
         run_instructions, parsed_initial_inputs, reuse_existing_test_data,
     )
@@ -4740,6 +4873,7 @@ async def analyze_autopilot_target(
     inferred_kind = "web" if normalized_url else (
         "ios" if file is not None and str(file.filename or "").lower().endswith(".ipa") else "android"
     )
+    _validate_requested_target(target_kind, inferred_kind)
     analysis_context = _context_with_documents(
         context,
         profile_id,
@@ -4796,6 +4930,7 @@ async def analyze_autopilot_target(
             saved_run_instructions=saved_instructions,
             scope_modules=scope_modules,
             analysis_request_id=x_qtxpert_analysis_request_id,
+            test_data_selection=selection,
         )
         background_tasks.add_task(service.analyze_safely, job_id)
         result = await service.get_job_status(job_id)
@@ -4814,6 +4949,13 @@ async def analyze_autopilot_target(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Autopilot accepts Android .apk and iOS .ipa files, or a website URL.",
         )
+    if target_kind is not None:
+        try:
+            matches = await asyncio.to_thread(_matches_mobile_archive, file.file, target_kind)
+        finally:
+            await file.seek(0)
+        if not matches:
+            raise HTTPException(status_code=400, detail=f"The selected file is not a valid .{extension[1:]} mobile build.")
     target_kind = "ios" if extension == ".ipa" else "android"
     max_bytes = settings.AUTOPILOT_MAX_UPLOAD_SIZE_MB * 1024 * 1024
     try:
@@ -4917,6 +5059,7 @@ async def analyze_autopilot_target(
         saved_run_instructions=saved_instructions,
         scope_modules=scope_modules,
         analysis_request_id=x_qtxpert_analysis_request_id,
+        test_data_selection=selection,
     )
     background_tasks.add_task(service.analyze_safely, job_id)
     result = await service.get_job_status(job_id)
@@ -4951,6 +5094,7 @@ async def analyze_existing_mobile_app(
         ) from exc
     if asset is None or asset.extension not in {"apk", "ipa"} or (project_id is not None and asset.project_id != project_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reusable APK/IPA not found in this project")
+    _validate_requested_target(payload.target_kind, "ios" if asset.extension == "ipa" else "android")
     max_bytes = settings.AUTOPILOT_MAX_UPLOAD_SIZE_MB * 1024 * 1024
     if asset.size_bytes and asset.size_bytes > max_bytes:
         raise HTTPException(
@@ -5015,6 +5159,7 @@ async def analyze_existing_mobile_app(
         saved_run_instructions=saved_instructions,
         scope_modules=scope_modules,
         analysis_request_id=x_qtxpert_analysis_request_id,
+        test_data_selection=payload.test_data_selection,
     )
 
 
@@ -5096,6 +5241,8 @@ async def rerun_autopilot_analysis(
 
     canonical_profile_id = _canonical_profile_id(payload.profile_id)
     original_target_kind = str(original.get("target_kind") or "android")
+    if payload.upload_id is None:
+        _validate_requested_target(payload.target_kind, original_target_kind)
     effective_execution_mode = _resolve_rerun_execution_mode(
         payload.execution_mode,
         getattr(original_record, "setup_profile", None),
@@ -5115,7 +5262,7 @@ async def rerun_autopilot_analysis(
         raw_baseline_id = getattr(original_record, "document_analysis_run_id", None)
     if raw_baseline_id and _is_uuid(raw_baseline_id):
         original_baseline_id = UUID(str(raw_baseline_id))
-    baseline_id = payload.document_analysis_run_id or original_baseline_id
+    baseline_id = payload.document_analysis_run_id or (original_baseline_id if payload.document_asset_ids is None else None)
     baseline_id, baseline_asset_ids, baseline_context = await _document_analysis_baseline(
         db, user, settings, baseline_id, effective_project_id
     )
@@ -5185,6 +5332,7 @@ async def rerun_autopilot_analysis(
             saved_run_instructions=saved_instructions,
             scope_modules=scope_modules,
             analysis_request_id=x_qtxpert_analysis_request_id,
+            test_data_selection=payload.test_data_selection,
         )
         background_tasks.add_task(service.analyze_safely, new_job_id)
         return await service.get_job_status(new_job_id)
@@ -5234,6 +5382,7 @@ async def rerun_autopilot_analysis(
             saved_run_instructions=saved_instructions,
             scope_modules=scope_modules,
             analysis_request_id=x_qtxpert_analysis_request_id,
+            test_data_selection=payload.test_data_selection,
         )
     asset_id = payload.upload_id
     if asset_id is None and original_record is not None:
@@ -5256,6 +5405,9 @@ async def rerun_autopilot_analysis(
         ) from exc
     if asset is None or (effective_project_id is not None and asset.project_id != effective_project_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reusable APK not found in this project")
+    if asset.extension not in {"apk", "ipa"}:
+        raise HTTPException(status_code=400, detail="Choose an APK or IPA build from the repository.")
+    _validate_requested_target(payload.target_kind, "ios" if asset.extension == "ipa" else "android")
     canonical_profile_id, surface_identity, surface_key, surface_version = await _guard_surface(
         db=db,
         service=service,
@@ -5297,6 +5449,7 @@ async def rerun_autopilot_analysis(
         saved_run_instructions=saved_instructions,
         scope_modules=scope_modules,
         analysis_request_id=x_qtxpert_analysis_request_id,
+        test_data_selection=payload.test_data_selection,
     )
 
 
@@ -5466,14 +5619,16 @@ async def list_autopilot_test_data(
     user: Annotated[User, Depends(get_current_user)],
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
+    project_id: Annotated[Optional[str], Query()] = None,
+    selected_id: Annotated[list[UUID] | None, Query(max_length=50)] = None,
     x_qtxpert_project_id: Annotated[Optional[str], Header()] = None,
 ):
-    project_id = await _active_project(db, user, x_qtxpert_project_id, settings)
+    project_id = await _active_project(db, user, project_id or x_qtxpert_project_id, settings)
     if project_id is None:
         return []
     inputs = AutopilotInputRecord
     jobs = AutopilotJob
-    rows = await db.execute(
+    available = (
         select(inputs.id, inputs.input_key, inputs.label, inputs.category, inputs.updated_at,
                jobs.filename, jobs.target_kind, jobs.surface_identity)
         .join(jobs, jobs.job_id == inputs.job_id)
@@ -5484,15 +5639,22 @@ async def list_autopilot_test_data(
             inputs.save_for_reuse.is_(True), inputs.encrypted_value.is_not(None),
             or_(inputs.expires_at.is_(None), inputs.expires_at > datetime.now(timezone.utc)),
         )
+    )
+    latest = await db.execute(
+        available
         .distinct(inputs.surface_key, inputs.input_key)
         .order_by(inputs.surface_key, inputs.input_key, inputs.updated_at.desc(), inputs.id.desc())
     )
+    rows = {row.id: row for row in latest.all()}
+    omitted = set(selected_id or ()) - rows.keys()
+    if omitted:
+        rows.update((row.id, row) for row in (await db.execute(available.where(inputs.id.in_(omitted)))).all())
     return [AutopilotRepositoryInput(
         id=row.id, label=row.label,
         category="credential" if row.category == "credential" and row.input_key != "account_role" else "test_data",
         updated_at=row.updated_at,
         application=row.surface_identity if row.target_kind == "web" and row.surface_identity else row.filename,
-    ) for row in sorted(rows.all(), key=lambda item: item.updated_at, reverse=True)]
+    ) for row in sorted(rows.values(), key=lambda item: item.updated_at, reverse=True)]
 
 
 @router.get("/{job_id}", response_model=AutopilotAnalysis)
@@ -5718,6 +5880,8 @@ async def _update_autopilot_setup(
     stored = payload.model_dump(exclude={"input_submissions"})
     stored["scope_modules"] = current_profile.scope_modules
     stored["saved_run_instructions"] = current_profile.saved_run_instructions
+    if current_profile.test_data_selection is not None:
+        stored["test_data_selection"] = current_profile.test_data_selection.model_dump(mode="json")
     stored["analysis_request_id"] = str(current_profile.analysis_request_id) if current_profile.analysis_request_id else None
     stored["progressive_intake"] = current_profile.progressive_intake
     stored["business_answers"] = [answer.model_dump(mode="json") for answer in current_profile.business_answers]
@@ -5897,6 +6061,7 @@ async def resume_autopilot_checkpoint(
         return current
     if record is not None:
         record.stop_requested = False
+        record.activity_detail = None
         await db.commit()
     await service.update_job(
         job_id,
@@ -5937,6 +6102,7 @@ async def run_autopilot_discovery(
 ):
     has_runtime_inputs = not payload.continuation_token and not payload.observe_only and (
         payload.run_instructions is not None or payload.reuse_existing_test_data is not None
+        or payload.test_data_selection is not None
     )
     service = _service(settings)
     job = await _require_owned_job(service, job_id, user)
@@ -5948,6 +6114,7 @@ async def run_autopilot_discovery(
         raise HTTPException(status_code=503, detail="Secure Test Data storage is unavailable. Try again when storage is online.")
     if record is not None:
         record.stop_requested = False
+        record.activity_detail = None
     if has_runtime_inputs and record is not None:
         await _prepare_runtime_test_data(db, settings, service, record, payload, commit=True)
         payload = AutopilotDiscoveryRequest.model_validate(payload.model_dump())
@@ -7274,6 +7441,7 @@ async def start_autopilot_suite(
     if current and current.status == "failed" and current.error:
         await save_suite_iteration(db, job_id, current.run_id, "failed", error=current.error)
     record.stop_requested = False
+    record.activity_detail = None
     await _prepare_runtime_test_data(db, settings, service, record, payload, commit=False)
     run = AutopilotSuiteRunStatus(
         run_id=str(uuid4()), status="queued", updated_at=datetime.now(timezone.utc).isoformat(),

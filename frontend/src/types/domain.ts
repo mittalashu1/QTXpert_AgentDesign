@@ -366,6 +366,8 @@ export interface AutopilotActivity {
   percent: number | null;
   cases_checked: number | null;
   total_cases: number | null;
+  stage?: string | null;
+  discovery?: { screen_count: number; recent_screens: { screen: string; module: string }[] } | null;
 }
 
 export interface Defect {

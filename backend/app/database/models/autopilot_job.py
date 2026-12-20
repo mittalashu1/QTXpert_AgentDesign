@@ -15,6 +15,16 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+class AutopilotSetupDraft(Base):
+    __tablename__ = "autopilot_setup_drafts"
+
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True,
+    )
+    target_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    setup: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
 class AutopilotJob(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     """One website or mobile target and its durable Autopilot state.
 
@@ -77,6 +87,7 @@ class AutopilotJob(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     setup_profile: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     plan: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     application_map: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    activity_detail: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     case_reviews: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     # When a user approves cases, the shared Test Design library generation
     # run is linked here. This keeps Autopilot orchestration separate from the

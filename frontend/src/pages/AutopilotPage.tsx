@@ -31,6 +31,7 @@ import type { UploadProgress } from "@/services/uploadRequest";
 import { AutopilotActivity, DocumentContext } from "@/types/domain";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
 import RepositoryDocumentsPicker from "@/components/RepositoryDocumentsPicker";
+import AutopilotTestDataPicker, { EMPTY_TEST_DATA_SELECTION, type TestDataSelection } from "@/components/AutopilotTestDataPicker";
 import RepositoryAssetPicker from "@/components/RepositoryAssetPicker";
 import LocalRunnerPairing from "@/components/LocalRunnerPairing";
 import { repositoryAssetExtension, useRepositoryAssets } from "@/components/repositoryAssets";
@@ -39,6 +40,7 @@ import AutopilotFixtureDialog from "@/components/AutopilotFixtureDialog";
 import { FieldHint } from "@/components/FieldHint";
 import { RunEvidencePreview, type VisualEvidence } from "@/components/RunEvidencePreview";
 import type { Defect } from "@/types/domain";
+import { autopilotDraftTarget, useAutopilotRunDraft, type AutopilotRunDraft } from "@/hooks/useAutopilotRunDraft";
 
 const AUTOPILOT_KEEPALIVE_INTERVAL_MS = 60_000;
 let activeAutopilotKeepaliveRuns = 0;
@@ -141,6 +143,7 @@ type AnalysisJob = {
   phase?: WorkflowPhase; phase_updated_at?: string | null; generation_plan?: GenerationPlan | null;
   application_map?: ApplicationMap | null; case_reviews?: Record<string, string>;
   saved_run_instructions?: string | null; profile_context?: string;
+  test_data_selection?: TestDataSelection | null;
 };
 type ReportCheckStatus = "pass" | "fail" | "warning" | "pending" | "not_assessed";
 type ReportCheck = {
@@ -545,9 +548,27 @@ function normalizedBucket(test: Pick<TestCase, "bucket"> | Pick<AutomationTest, 
 function testModeLabel(test: TestCase) {
   if (test.destructive) return "Approval required";
   if (test.autonomous_candidate) return "First-pass candidate";
-  if (test.requires_auth || test.requires_test_data || test.dependency) return "Setup required";
-  return "Autonomous-safe";
+  if (test.requires_auth || test.requires_test_data) return "Needs input";
+  if (test.dependency) return "Needs discovery";
+  return "Planned";
 }
+
+function testJourney(test: TestCase) {
+  if (test.journey) return test.journey;
+  if (["QT-AUTO-SMOKE-001", "QT-AUTO-SMOKE-002", "QT-AUTO-FUNC-001", "QT-AUTO-FUNC-002"].includes(test.id)) return "App startup";
+  return test.suite.split(" · ")[0] || "General coverage";
+}
+
+const analysisMilestones: Record<string, string> = {
+  queued: "Starting analysis",
+  reading_documents: "Reading selected project documents",
+  fetching_website: "Inspecting the website",
+  reading_mobile_artifact: "Inspecting the app build",
+  reviewing_scope: "Reviewing run instructions and project documents",
+  designing_tests: "Designing test cases by journey",
+  finalizing: "Saving the case plan",
+  validating_inputs: "Applying the supplied Test Data",
+};
 const riskColor: Record<DiscoveredControl["risk"], "success" | "warning" | "error"> = {
   safe: "success", review: "warning", blocked: "error",
 };
@@ -1176,6 +1197,7 @@ export default function AutopilotPage() {
   const [contextScope, setContextScope] = useState<AutopilotScope | null>(null);
   const [contextBusy, setContextBusy] = useState(false);
   const [contextNotice, setContextNotice] = useState("");
+  const [contextSuggestion, setContextSuggestion] = useState<ContextResponse | null>(null);
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [resultSections, setResultSections] = useState<Record<string, boolean>>({});
   const [caseView, setCaseView] = useState<"plan" | "results" | null>(null);
@@ -1208,6 +1230,28 @@ export default function AutopilotPage() {
   const activeProjectId = useRef(selectedProjectId);
   const [saveInitialInputsForReuse, setSaveInitialInputsForReuse] = useState(true);
   const [reuseExistingTestData, setReuseExistingTestData] = useState(true);
+  const [testDataSelection, setTestDataSelection] = useState<TestDataSelection>(EMPTY_TEST_DATA_SELECTION);
+  const [repositoryDialog, setRepositoryDialog] = useState<"data" | "documents" | null>(null);
+  const runSetupDraft = useAutopilotRunDraft(selectedProjectId, autopilotDraftTarget(targetKind, selectedUploadId, file, targetUrl), (draft) => {
+    const instructions = instructionsForEditor(draft.run_instructions);
+    setRunInstructions(instructions);
+    setCoverageReview(coverageFromInstructions(instructions));
+    setSelectedDocumentAssetIds(draft.document_asset_ids);
+    setTestDataSelection(draft.test_data_selection);
+    setReuseExistingTestData(draft.reuse_existing_test_data);
+  });
+  const saveRunSetup = (changes: Partial<AutopilotRunDraft>, debounce = false) => runSetupDraft.save({
+    run_instructions: runInstructions,
+    document_asset_ids: selectedDocumentAssetIds,
+    test_data_selection: testDataSelection,
+    reuse_existing_test_data: reuseExistingTestData,
+    ...changes,
+  }, debounce);
+  const selectDocuments = (ids: string[]) => {
+    setSelectedDocumentAssetIds(ids);
+    setDocumentAnalysisRunId("");
+    saveRunSetup({ document_asset_ids: ids });
+  };
   const [inputDrafts, setInputDrafts] = useState<Record<string, InputDraft>>({});
   const [fixtureDialogOpen, setFixtureDialogOpen] = useState(false);
   const [coverageReview, setCoverageReview] = useState(() => coverageFromInstructions(DEFAULT_RUN_INSTRUCTIONS));
@@ -1343,6 +1387,7 @@ export default function AutopilotPage() {
     cacheKey: "autopilot-mobile-assets",
   });
   const storedApks = mobileAssets.assets;
+  const buildExtension = targetKind === "ios" ? "ipa" : "apk";
   const repositoryLoading = mobileAssets.isLoading || mobileAssets.isFetching;
 
   const refreshProfiles = useCallback(async () => {
@@ -1464,6 +1509,9 @@ export default function AutopilotPage() {
     setPairedDeviceValue("");
     setSelectedUploadId("");
     setSelectedDocumentAssetIds([]);
+    setTestDataSelection(EMPTY_TEST_DATA_SELECTION);
+    setRepositoryDialog(null);
+    setContextSuggestion(null);
     setDocumentAnalysisRunId("");
   }, [clearRunState, selectedProjectId]);
 
@@ -1514,6 +1562,7 @@ export default function AutopilotPage() {
       const instructions = instructionsForEditor(job.saved_run_instructions);
       setRunInstructions(instructions);
       setCoverageReview(coverageFromInstructions(instructions));
+      setTestDataSelection(job.test_data_selection || EMPTY_TEST_DATA_SELECTION);
     }
     if (job.target_kind) setTargetKind(job.target_kind);
     if (job.target_url !== undefined) setTargetUrl(job.target_url || "");
@@ -1960,13 +2009,13 @@ export default function AutopilotPage() {
     [analysis, suite, suiteOutcomeByTestId, suiteOutcomeFilter, testBucketFilter],
   );
   const journeyOptions = useMemo(
-    () => Array.from(new Set(visibleTests.map((test) => test.journey || "General coverage"))).sort((left, right) => left.localeCompare(right)),
+    () => Array.from(new Set(visibleTests.map(testJourney))).sort((left, right) => left.localeCompare(right)),
     [visibleTests],
   );
   const journeyGroups = useMemo(() => {
     const groups = new Map<string, TestCase[]>();
     for (const test of visibleTests) {
-      const journey = test.journey || "General coverage";
+      const journey = testJourney(test);
       if (journeyFilter !== "all" && journey !== journeyFilter) continue;
       const current = groups.get(journey) || [];
       current.push(test);
@@ -1988,19 +2037,19 @@ export default function AutopilotPage() {
   };
   const onFile = (event: ChangeEvent<HTMLInputElement>) => {
     const selected = event.target.files?.[0] ?? null;
-    setFile(selected);
-    if (selected) {
-      if (instructionsJobId.current) resetRunInstructions();
-      setSelectedUploadId("");
-      const nextTarget = /\.ipa$/i.test(selected.name) ? "ios" : "android";
-      setTargetKind(nextTarget);
-      setTargetUrl("");
-      // A newly selected build defines a new analysis surface. Rebuild the
-      // brief immediately so an older job's application name/platform cannot
-      // leak into the next run; the user can still edit it afterwards.
-      setContext(contextForTarget(selectedProfile, nextTarget, selected.name.replace(/\.(apk|ipa)$/i, "")));
-      setContextSource("default");
+    if (!selected) return;
+    runSetupDraft.flush();
+    event.target.value = "";
+    if (!selected.name.toLowerCase().endsWith(`.${buildExtension}`)) {
+      setError(`Choose a .${buildExtension} build for ${targetKind === "ios" ? "iOS" : "Android"}.`);
+      return;
     }
+    if (instructionsJobId.current) resetRunInstructions();
+    setFile(selected);
+    setSelectedUploadId("");
+    setTargetUrl("");
+    setContext(contextForTarget(selectedProfile, targetKind, selected.name.replace(/\.(apk|ipa)$/i, "")));
+    setContextSource("default");
     resetResult();
   };
   const selectProfile = (nextProfileId: string) => {
@@ -2017,6 +2066,7 @@ export default function AutopilotPage() {
   };
   const resetToDefaultBrief = () => {
     setRunInstructions(DEFAULT_RUN_INSTRUCTIONS);
+    saveRunSetup({ run_instructions: DEFAULT_RUN_INSTRUCTIONS });
     setContext(contextForTarget(selectedProfile, targetKind, selectedApplicationName, targetUrl));
     setContextSource("default");
     setContextNotice("");
@@ -2028,7 +2078,7 @@ export default function AutopilotPage() {
       const response = await apiClient.post<ContextResponse>("/autopilot/context/generate", {
         mode,
         profile_id: profileId,
-        current_context: context,
+        current_context: runInstructions.trim() || context,
         application_name: selectedApplicationName,
         package_name: analysis?.package_name || null,
         platform: targetKind === "web" ? "Web" : targetKind === "ios" ? "iOS" : "Android",
@@ -2051,19 +2101,15 @@ export default function AutopilotPage() {
           } : {}),
         },
         focus: `${selectedProfile.name} release readiness, functional QA and evidence-led reporting`,
-        use_internet: true,
+        use_internet: false,
         document_asset_ids: selectedDocumentAssetIds,
         document_analysis_run_id: documentAnalysisRunId || undefined,
       }, { timeout: 90000 });
-      resetResult();
-      setContext(response.data.context);
-      setProfileId(response.data.profile_id || profileId);
-      setContextSource(response.data.source);
-      setContextScope(response.data.scope || null);
-      const referenceNotice = response.data.research_sources?.length
-        ? ` ${response.data.research_sources.length} public reference signal${response.data.research_sources.length === 1 ? "" : "s"} added as hypotheses.`
-        : "";
-      setContextNotice(response.data.warning || ((response.data.source === "ai" ? "AI-generated context applied. Review it before analysis." : "Safe fallback context applied.") + referenceNotice));
+      if (response.data.source !== "ai") {
+        setContextNotice("AI context is temporarily unavailable. You can analyze with your current instructions.");
+        return;
+      }
+      setContextSuggestion(response.data);
     } catch (err) {
       setError(readableError(err, "Context generation failed"));
     } finally { setContextBusy(false); }
@@ -2081,10 +2127,11 @@ export default function AutopilotPage() {
       return;
     }
     const instructions = runInstructions.trim();
+    runSetupDraft.flush();
     // Do not carry the previous completed progress into a new run. The old
     // value made a fresh analysis render as “complete · 100%” while the
     // background job was still being queued/read.
-    setAnalysisProgress(3); setAnalysisStage("queued");
+    setAnalysisProgress(3); setAnalysisStage(selectedDocumentAssetIds.length ? "reading_documents" : "queued");
     setBusy(true); setError(""); setContextNotice(""); setSetupOpen(false); setExecution(null); setExecutionHistory([]); setDiscovery(null); setAutomation(null); setSuite(null); setReport(null);
     const stopKeepalive = startAutopilotKeepalive();
     const startOptions = {
@@ -2099,22 +2146,25 @@ export default function AutopilotPage() {
       let job: AnalysisJob;
       if (selectedUploadId && !isWebsite) {
         job = await startAutopilotAnalysis<AnalysisJob>("/autopilot/analyze-existing", {
-          upload_id: selectedUploadId, context, profile_id: profileId, surface_action: surfaceAction,
+          upload_id: selectedUploadId, target_kind: targetKind, context, profile_id: profileId, surface_action: surfaceAction,
           document_asset_ids: selectedDocumentAssetIds, document_analysis_run_id: documentAnalysisRunId || undefined,
           run_instructions: instructions, save_initial_inputs_for_reuse: saveInitialInputsForReuse,
           reuse_existing_test_data: reuseExistingTestData,
+          test_data_selection: testDataSelection,
           execution_mode: runMode,
         }, startOptions);
       } else {
         const form = new FormData();
         if (isWebsite) form.append("target_url", targetUrl.trim());
         else form.append("file", file as File);
+        form.append("target_kind", targetKind);
         form.append("context", context); form.append("profile_id", profileId);
         form.append("surface_action", surfaceAction);
         form.append("document_asset_ids", JSON.stringify(selectedDocumentAssetIds));
         form.append("run_instructions", instructions || "\n");
         form.append("save_initial_inputs_for_reuse", String(saveInitialInputsForReuse));
         form.append("reuse_existing_test_data", String(reuseExistingTestData));
+        form.append("test_data_selection", JSON.stringify(testDataSelection));
         form.append("execution_mode", runMode);
         if (documentAnalysisRunId) form.append("document_analysis_run_id", documentAnalysisRunId);
         job = await startAutopilotAnalysis<AnalysisJob>("/autopilot/analyze", form, startOptions);
@@ -2432,6 +2482,7 @@ export default function AutopilotPage() {
 
   const runtimeTestData = (useCurrentInstructions: boolean) => ({
     run_instructions: useCurrentInstructions ? runInstructions.trim() : undefined,
+    test_data_selection: useCurrentInstructions ? testDataSelection : undefined,
     reuse_existing_test_data: reuseExistingTestData,
     save_initial_inputs_for_reuse: saveInitialInputsForReuse,
   });
@@ -2888,7 +2939,8 @@ export default function AutopilotPage() {
       setError(targetIssue || "Choose an execution provider.");
       return;
     }
-    setAnalysisProgress(3); setAnalysisStage("queued");
+    runSetupDraft.flush();
+    setAnalysisProgress(3); setAnalysisStage(selectedDocumentAssetIds.length ? "reading_documents" : "queued");
     setBusy(true); setError(""); setSetupOpen(false); setExecution(null); setExecutionHistory([]); setReport(null);
     const stopKeepalive = startAutopilotKeepalive();
     try {
@@ -2896,9 +2948,11 @@ export default function AutopilotPage() {
         `/autopilot/${analysis.job_id}/rerun-analysis`,
         {
           upload_id: selectedUploadId || undefined, profile_id: profileId, surface_action: "new",
+          target_kind: targetKind,
           setup_action: setupAction, reuse_existing_test_data: setupAction === "reuse",
           save_initial_inputs_for_reuse: saveInitialInputsForReuse,
           run_instructions: runInstructions.trim(), context,
+          test_data_selection: testDataSelection,
           execution_mode: runMode, target_url: targetKind === "web" ? targetUrl.trim() || undefined : undefined,
           document_asset_ids: selectedDocumentAssetIds, document_analysis_run_id: documentAnalysisRunId || undefined,
         },
@@ -2980,6 +3034,8 @@ export default function AutopilotPage() {
   const currentActivity = workspaceActivity && (!currentJobId || currentJobId === workspaceActivity.job_id) ? workspaceActivity : null;
   const activeActivity = currentActivity && ["queued", "analyzing", "discovering", "running", "stopping"].includes(currentActivity.state)
     ? currentActivity : null;
+  const liveDiscovery = activeActivity?.discovery;
+  const analysisMilestone = analysisMilestones[activeActivity?.stage || analysisStage] || "Analyzing the target";
   const stopTarget = suiteProgress && suiteActive
     ? { jobId: suiteProgress.jobId, runId: suiteProgress.run_id }
     : activeActivity ? { jobId: activeActivity.job_id, runId: activeActivity.run_id } : null;
@@ -3060,6 +3116,9 @@ export default function AutopilotPage() {
       && (["test_data", "acceptance", "integration", "environment"].includes(request.category) || request.key === "account_role")
       && (!scopedFixtureCases || !request.required_for.length || request.required_for.some((id) => scopedFixtureCases.has(id))),
   ).map((request) => [request.key, request])).values()];
+  const requiredFixtureRequests = fixtureRequests.filter((request) =>
+    request.source === "runtime" && Boolean(request.field_label || request.control_id),
+  );
   const applySavedFixtures = (profile: SetupProfile) => {
     setSetup(profile);
     setSetupDraft(profile);
@@ -3088,25 +3147,26 @@ export default function AutopilotPage() {
     : null;
   const simpleSignIn = Boolean(activeCheckpointRequest?.credential_bundle && activeCheckpointDraft);
   const checkpointWaiting = Boolean(analysis && pendingCheckpointRequests.length > 0);
+  const openRequiredTestData = () => {
+    const input = pendingCheckpointRequests[0];
+    if (input) openSetup(input.key);
+    else if (requiredFixtureRequests.length) setFixtureDialogOpen(true);
+  };
   const requestForTest = (test: Pick<TestCase, "id" | "journey" | "page_label" | "page_url"> | AutomationTest) => {
     const testId = "id" in test ? test.id : test.test_id;
-    const requests = allCheckpointRequests;
-    // Prefer a request explicitly linked by the compiler. Runtime field
-    // requests use screen identifiers instead, so fall back to the observed
-    // journey/page and finally to the first pending request. The helper keeps
-    // every Resolve action deterministic without inventing a checkpoint.
+    if (testId === "QT-AUTO-FUNC-001") return null;
+    const requests = pendingInputRequests.filter((item) => item.source === "runtime" || item.credential_bundle);
     return requests.find((item) => item.required_for.includes(testId))
-      || requests.find((item) => item.status === "pending" && item.journey && item.journey === test.journey && item.page_label === test.page_label)
-      || requests.find((item) => item.status === "pending" && item.page_label && item.page_label === test.page_label)
+      || requests.find((item) => item.journey && item.journey === test.journey && item.page_label && item.page_label === test.page_label)
       || null;
   };
   const analysisButtonLabel = checkpointWaiting
-    ? "Review required inputs"
+    ? "Required Test Data"
     : busy
       ? "Inspecting target…"
       : resumeBusy
         ? "Resuming Autopilot…"
-        : analysis ? "Analyze target" : "Start discovery";
+        : "Analyze";
 
   const targetIsSelected = targetKind === "web" ? Boolean(targetUrl.trim()) : Boolean(file || selectedUploadId);
   const targetName = targetKind === "web"
@@ -3188,6 +3248,17 @@ export default function AutopilotPage() {
     </Button>
   );
 
+  const startDiscoveryForCase = () => {
+    if (planAwaitingApproval) void approvePlanAndDiscover();
+    else void runDiscovery(undefined, discovery?.exploration_cursor || undefined);
+  };
+  const openCaseRequirement = (request: AutopilotInputRequest | null, needsDiscovery: boolean) => {
+    if (request) return <Button size="small" disabled={deviceWorkBusy} onClick={() => openSetup(request.key)}>
+      {request.credential_bundle ? "Enter sign-in details" : `Provide ${request.field_label || request.label}`}
+    </Button>;
+    return needsDiscovery && <Button size="small" disabled={deviceWorkBusy || executionUnavailable} onClick={startDiscoveryForCase}>Run discovery</Button>;
+  };
+
   return <Stack spacing={1.2} className="qtxpert-autopilot" sx={{
     pb: 2.5,
     "& .autopilot-compact .MuiCardContent-root": { p: { xs: 1.2, md: 1.5 }, "&:last-child": { pb: { xs: 1.2, md: 1.5 } } },
@@ -3214,11 +3285,12 @@ export default function AutopilotPage() {
       <AccordionDetails sx={{ px: { xs: 1.25, md: 1.75 }, pt: 0, pb: 1.5 }}>
       <Grid container spacing={1} sx={{ mb: 1 }}>
         <Grid item xs={12} sm={6} md={3}>
-          <FormControl fullWidth size="small" disabled={busy || contextBusy}>
+          <FormControl fullWidth size="small" disabled={deviceWorkBusy || contextBusy}>
             <InputLabel id="autopilot-target-label">Target type</InputLabel>
             <Select labelId="autopilot-target-label" label="Target type" value={targetKind} onChange={(event) => {
                const next = event.target.value as TargetKind;
                setTargetKind(next);
+               runSetupDraft.flush();
                setFile(null); setSelectedUploadId(""); resetResult();
                if (instructionsJobId.current) resetRunInstructions();
                // Switching target starts a new surface. Always replace the
@@ -3233,7 +3305,7 @@ export default function AutopilotPage() {
             </Select>
           </FormControl>
         </Grid>
-        {targetKind === "web" && <Grid item xs={12} md={9}><TextField fullWidth size="small" label="Website URL" placeholder="https://qa.example.com" value={targetUrl} disabled={busy} onChange={(event) => {
+        {targetKind === "web" && <Grid item xs={12} md={9}><TextField fullWidth size="small" label="Website URL" placeholder="https://qa.example.com" value={targetUrl} disabled={deviceWorkBusy} onChange={(event) => {
           const nextUrl = event.target.value;
           setTargetUrl(nextUrl);
           if (contextSource === "default" || instructionsJobId.current) {
@@ -3247,33 +3319,32 @@ export default function AutopilotPage() {
           <RepositoryAssetPicker
             projectId={selectedProjectId}
             value={selectedUploadId}
-            assets={storedApks}
+            assets={storedApks.filter((asset) => repositoryAssetExtension(asset) === buildExtension)}
             assetsLoading={repositoryLoading}
             assetsError={mobileAssets.isError}
-            extensions={["apk", "ipa"]}
+            extensions={[buildExtension]}
             cacheKey="autopilot-mobile-assets"
             label="App build"
             emptyLabel="Upload a new build"
-            noAssetsMessage="Upload an APK or IPA to get started."
+            noAssetsMessage={`Upload a .${buildExtension} build to get started.`}
             helperText=""
             showSelectedDetails={false}
             onChange={(value, selected) => {
+               runSetupDraft.flush();
                setSelectedUploadId(value);
                if (selected) {
                  setFile(null);
-                 const nextTarget = repositoryAssetExtension(selected) === "ipa" ? "ios" : "android";
-                 setTargetKind(nextTarget);
-                 setContext(contextForTarget(selectedProfile, nextTarget, selected.filename.replace(/\.(apk|ipa)$/i, "")));
+                 setContext(contextForTarget(selectedProfile, targetKind, selected.filename.replace(/\.(apk|ipa)$/i, "")));
                  setContextSource("default");
                }
               if (!analysis) resetResult(); else setError("");
             }}
-            disabled={busy || contextBusy}
+            disabled={deviceWorkBusy || contextBusy}
           />
           <Button component="label" size="small" variant="outlined"
-            startIcon={<CloudUploadOutlinedIcon />} disabled={busy}>
+            startIcon={<CloudUploadOutlinedIcon />} disabled={deviceWorkBusy}>
             {file ? file.name : "Upload app build"}
-            <input hidden type="file" accept=".apk,.ipa,application/vnd.android.package-archive,application/octet-stream" onChange={onFile} />
+            <input hidden type="file" accept={`.${buildExtension}`} onChange={onFile} />
           </Button>
         </Stack></Grid>}
         {targetKind === "android" && <Grid item xs={12} sm={6} md={4}>
@@ -3332,16 +3403,31 @@ export default function AutopilotPage() {
           <TextField fullWidth size="small" multiline minRows={3} maxRows={6} inputProps={{ maxLength: 8000, spellCheck: false }}
             label="Run instructions (optional)" autoComplete="off" disabled={deviceWorkBusy}
             placeholder={DEFAULT_RUN_INSTRUCTIONS}
-            value={runInstructions} onChange={(event) => setRunInstructions(event.target.value)}
+            value={runInstructions} onBlur={runSetupDraft.flush} onChange={(event) => {
+              setRunInstructions(event.target.value);
+              saveRunSetup({ run_instructions: event.target.value }, true);
+            }}
             InputProps={{ endAdornment: <InputAdornment position="end" sx={{ alignSelf: "flex-start", mt: 1 }}>
               <FieldHint label="Help with run instructions">
-                Supply a UAT User ID and Password when needed. For other inputs, use <code>Test data: Field = Value</code>.
-                Autopilot covers positive and negative cases, including available prompt choices.
+                Enter a UAT User ID and Password when needed. Use <code>Test data: Field = Value</code> for other inputs.
+                Autopilot saves sign-in details to Test Data when you start analysis.
               </FieldHint>
             </InputAdornment> }} />
-          <Stack direction="row" alignItems="center" flexWrap="wrap" sx={{ mt: .5 }}>
-            <FormControlLabel control={<Checkbox size="small" checked={reuseExistingTestData} disabled={deviceWorkBusy} onChange={(event) => setReuseExistingTestData(event.target.checked)} />} label="Use saved Test Data" />
+          <Stack direction="row" spacing={.75} useFlexGap alignItems="center" flexWrap="wrap" sx={{ mt: .5 }}>
+            <FormControlLabel control={<Checkbox size="small" checked={reuseExistingTestData} disabled={deviceWorkBusy} onChange={(event) => {
+              setReuseExistingTestData(event.target.checked);
+              saveRunSetup({ reuse_existing_test_data: event.target.checked });
+            }} />} label="Use saved Test Data" />
+            <Button size="small" disabled={deviceWorkBusy || !selectedProjectId} onClick={() => setRepositoryDialog("data")}>
+              Open Test Data{testDataSelection.record_ids.length + testDataSelection.file_ids.length > 0 ? ` (${testDataSelection.record_ids.length + testDataSelection.file_ids.length})` : ""}
+            </Button>
+            <Button size="small" disabled={deviceWorkBusy || !selectedProjectId} onClick={() => setRepositoryDialog("documents")}>
+              Open repository{selectedDocumentAssetIds.length > 0 ? ` (${selectedDocumentAssetIds.length})` : ""}
+            </Button>
+            <Button size="small" onClick={() => void generateContext("improve")} disabled={deviceWorkBusy || contextBusy || !targetIsSelected}
+              startIcon={contextBusy ? <CircularProgress size={14} /> : <AutoAwesomeIcon />}>{contextBusy ? "Writing context…" : "Improve context with AI"}</Button>
           </Stack>
+          {runSetupDraft.failed && <Typography variant="caption" color="error">Run setup could not be saved. Edit it again to retry.</Typography>}
         </Grid>
       </Grid>
       {startAnalysisIssue && startExecutionTarget?.provider === "browserstack" && <Alert severity="info" sx={{ mt: 1 }}
@@ -3350,7 +3436,7 @@ export default function AutopilotPage() {
       </Alert>}
       <Stack direction={{ xs: "column", sm: "row" }} spacing={1} useFlexGap flexWrap="wrap" sx={{ mt: 1.5 }}>
         <Button disabled={!targetIsSelected || deviceWorkBusy || !selectedProjectId || (!checkpointWaiting && Boolean(startAnalysisIssue))}
-          onClick={checkpointWaiting ? () => openSetup() : () => void analyze()} variant={analysis ? "outlined" : "contained"}
+          onClick={checkpointWaiting ? openRequiredTestData : () => void analyze()} variant={analysis ? "outlined" : "contained"}
           startIcon={busy || resumeBusy ? <CircularProgress size={16} color="inherit" /> : <AutoAwesomeIcon />}>{analysisButtonLabel}</Button>
       </Stack>
       <Box component="details" sx={{ mt: 1.5 }}>
@@ -3358,27 +3444,15 @@ export default function AutopilotPage() {
         <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center" sx={{ mt: .75 }}>
           <FormControlLabel control={<Checkbox size="small" checked={saveInitialInputsForReuse} disabled={deviceWorkBusy}
             onChange={(event) => setSaveInitialInputsForReuse(event.target.checked)} />} label="Save other inputs to Test Data" />
-          <Button size="small" onClick={() => navigate("/test-data/uploads")}>Open Test Data</Button>
           <Button size="small" onClick={resetToDefaultBrief} disabled={deviceWorkBusy || contextBusy}>Reset brief</Button>
           {analysis && <Button size="small" disabled={deviceWorkBusy || !selectedProjectId || Boolean(startAnalysisIssue)}
             onClick={startRerun}>Reanalyze build</Button>}
-          <Button size="small" onClick={() => void generateContext(context.trim() ? "improve" : "generate")} disabled={deviceWorkBusy || contextBusy}
-            startIcon={contextBusy ? <CircularProgress size={14} /> : <AutoAwesomeIcon />}>{contextBusy ? "Writing context…" : context.trim() ? "Improve context with AI" : "Generate context with AI"}</Button>
         </Stack>
         {contextScope && <Typography variant="body2" color="text.secondary" sx={{ mt: .75 }}>{contextScope.summary}</Typography>}
         <TextField select fullWidth size="small" label="Domain profile" value={selectedProfile.id}
           onChange={(event) => selectProfile(event.target.value)} disabled={deviceWorkBusy} sx={{ my: 1.25 }}>
           {profiles.map((profile) => <MenuItem key={profile.id} value={profile.id}>{profile.name}</MenuItem>)}
         </TextField>
-      <RepositoryDocumentsPicker
-        projectId={selectedProjectId}
-        selectedIds={selectedDocumentAssetIds}
-        onSelectionChange={setSelectedDocumentAssetIds}
-        sourceModule="autopilot"
-        title="Project documents"
-        compact
-        onOpenRepository={() => navigate("/test-data/documents")}
-      />
       </Box>
       </AccordionDetails>
     </Accordion>
@@ -3396,8 +3470,8 @@ export default function AutopilotPage() {
               : suiteActive && suiteProgress?.activity === "execution"
                 ? suiteProgress.cases_checked ? "Testing the app" : "Preparing cases and connecting to the target"
               : suiteActive && suiteProgress?.activity === "discovery" ? "Discovering screens and journeys"
-              : discoveryBusy || restoredDiscoveryActive || resumeBusy ? "Discovering screens and journeys"
-              : suiteBusy ? "Starting execution" : "Analyzing the target"}
+              : discoveryBusy || restoredDiscoveryActive || resumeBusy || activeActivity?.state === "discovering" ? "Discovering screens and journeys"
+              : suiteBusy ? "Starting execution" : analysisMilestone}
           </Typography>
           <Typography variant="body2" color="text.secondary">
             {stopping ? "The current step can finish before the run stops."
@@ -3406,15 +3480,21 @@ export default function AutopilotPage() {
               : uploadProgress || (busy && analysisStage === "reconnecting") ? targetName
               : suiteActive && suiteProgress?.activity === "execution" && suiteProgress.cases_checked
               ? `${suiteProgress.cases_checked} cases checked · Evidence saves as each batch finishes`
+              : liveDiscovery ? `${liveDiscovery.screen_count} ${liveDiscovery.screen_count === 1 ? "screen" : "screens"} observed`
               : suiteActive ? targetName
-              : discovery ? `${discovery.screen_count} screens observed`
-              : busy && !discoveryBusy && !suiteProgress ? `${analysisStage.replaceAll("_", " ")} · ${Math.min(99, analysisProgress)}%`
+              : activeActivity?.state === "discovering" || discoveryBusy ? targetName
+              : busy && !suiteProgress ? `${Math.min(99, activeActivity?.percent ?? analysisProgress)}% · ${targetName}`
               : targetName}
           </Typography>
         </Box>
         {stopTarget && <Button color="error" size="small" variant="outlined" disabled={stopBusy || stopping}
           onClick={() => void stopRun()} sx={{ flexShrink: 0 }}>Stop run</Button>}
       </Stack>
+      {Boolean(liveDiscovery?.recent_screens.length) && <Stack component="ul" spacing={.25} sx={{ mb: 0, pl: 4 }}>
+        {liveDiscovery?.recent_screens.map(({ screen, module }, index) => <Typography key={`${screen}-${index}`} component="li" variant="body2" color="text.secondary">
+          {module && module !== screen ? `${module} · ${screen}` : screen}
+        </Typography>)}
+      </Stack>}
     </Paper>}
     {analysis && !deviceWorkBusy && !busy && <Paper component="section" aria-labelledby="autopilot-review-title"
       variant="outlined" sx={{ p: { xs: 1.5, md: 2 }, borderRadius: 3 }}>
@@ -3435,10 +3515,10 @@ export default function AutopilotPage() {
           </Box>
         </Stack>
         {observedCheckpoint ? <Stack spacing={1}>
-          <Typography variant="body2">Discovery found {pendingCheckpointRequests[0]?.field_label || pendingCheckpointRequests[0]?.label || "a sign-in requirement"}.</Typography>
+          <Typography variant="body2">{pendingCheckpointRequests[0]?.question || pendingCheckpointRequests[0]?.reason || "Sign-in is needed to reach the next screen."}</Typography>
           <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
-            <Button variant="contained" onClick={() => openSetup()}>Provide input</Button>
-            <Button onClick={continueWithoutSignIn}>Continue without sign-in</Button>
+            <Button variant="contained" onClick={openRequiredTestData}>Required Test Data</Button>
+            {pendingCheckpointRequests[0]?.category === "credential" && <Button onClick={continueWithoutSignIn}>Continue without sign-in</Button>}
           </Stack>
         </Stack> : planReady ? <>
           <FormControl>
@@ -3510,8 +3590,7 @@ export default function AutopilotPage() {
                 else if (discoveryVerifiedForExecution(discovery)) void runSuite(undefined, { review: true, scope: runScope });
                 else void runSuite(undefined, { bucket: "permissions" });
               }}>{discoveryVerifiedForExecution(discovery) || activeSafeSmoke || runScope === "repeat" ? startReviewLabel : "Test observed prompts"}</Button>
-            {fixtureRequests.length > 0 && <Button onClick={() => setFixtureDialogOpen(true)}>Supply Test Data</Button>}
-            {discovery?.skip_sign_in && checkpointWaiting && <Button onClick={() => openSetup()}>Add sign-in</Button>}
+            {(checkpointWaiting || requiredFixtureRequests.length > 0) && <Button onClick={openRequiredTestData}>Required Test Data</Button>}
             {continueDiscoveryButton}
           </Stack>
         </> : <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
@@ -3640,7 +3719,8 @@ export default function AutopilotPage() {
                     : " Case execution is waiting for target, provider or case readiness."
               }
             </Typography>
-            {(pendingCheckpointRequests.length > 0 || deferredInputRequests.length > 0) && <Button size="small" variant="text" onClick={() => openSetup()}>Review field data</Button>}
+            {(checkpointWaiting || requiredFixtureRequests.length > 0) && <Button size="small" onClick={openRequiredTestData}>Required Test Data</Button>}
+            {deferredInputRequests.length > requiredFixtureRequests.length && <Button size="small" onClick={() => openSetup(deferredInputRequests.find((item) => item.source !== "runtime")?.key)}>Additional data references</Button>}
           </Stack>
             {deferredInputRequests.length > 0 && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .5 }}>
              {deferredInputRequests.length} observed field/reference item{deferredInputRequests.length === 1 ? " is" : "s are"} optional follow-up. Bounded synthetic probes run first; a value is requested only when a field cannot be validated automatically.
@@ -3668,7 +3748,7 @@ export default function AutopilotPage() {
                     <Stack direction="row" spacing={1} alignItems="center">
                       <Typography variant="subtitle2" fontWeight={800}>{journey}</Typography>
                       <Chip size="small" label={`${tests.length} case${tests.length === 1 ? "" : "s"}`} variant="outlined" />
-                      <Tooltip title="Journey names come from observed page titles, activities and controls. They are not inferred from URL paths alone.">
+                      <Tooltip title="Observed cases are grouped by journey. Starting cases are grouped by test area.">
                         <InfoOutlinedIcon sx={{ fontSize: 16, color: "text.secondary" }} />
                       </Tooltip>
                     </Stack>
@@ -3676,14 +3756,18 @@ export default function AutopilotPage() {
                 </TableRow>
                 {tests.map((test) => {
                   const bucket = normalizedBucket(test);
-                  const setupRequired = Boolean(!test.autonomous_candidate && (test.requires_auth || test.requires_test_data || test.dependency));
+                  const compiled = automation?.tests.find((item) => item.test_id === test.id);
                   const probes = test.data_probes || [];
-                  const setupRequest = setupRequired ? requestForTest(test) : null;
                   const runResult = suiteOutcomeByTestId.get(test.id);
+                  const completedCase = runResult?.status === "passed" || runResult?.status === "failed";
+                  const setupRequest = completedCase || compiled?.readiness === "executable" ? null : requestForTest(test);
+                  const needsDiscovery = !completedCase && !setupRequest && !test.destructive && (
+                    compiled?.readiness === "discovery_required" || (!compiled && Boolean(test.dependency) && !test.autonomous_candidate)
+                  );
                   const runStatusLabel = suite
-                    ? runResult ? (runResult.status === "blocked" || runResult.status === "skipped" ? "Not complete" : runResult.status) : "Not run"
-                    : testModeLabel(test);
-                  const runStatusColor = !suite ? (test.destructive ? "warning" : setupRequired ? "info" : "success")
+                    ? runResult ? runResult.status : "Not run"
+                    : setupRequest ? "Needs input" : needsDiscovery ? "Needs discovery" : compiled?.readiness === "executable" ? "Ready" : testModeLabel(test);
+                  const runStatusColor = !suite ? (test.destructive ? "warning" : setupRequest || needsDiscovery ? "info" : "default")
                     : runResult?.status === "passed" ? "success"
                       : runResult?.status === "failed" ? "error"
                         : runResult ? "warning" : "default";
@@ -3691,9 +3775,14 @@ export default function AutopilotPage() {
                     <TableCell sx={{ minWidth: 320 }}>
                       <Stack direction="row" spacing={.5} alignItems="flex-start">
                         <Box sx={{ minWidth: 0 }}>
-                          <Typography fontWeight={700} variant="body2">{test.title}</Typography>
+                          <Typography fontWeight={700} variant="body2">{test.title === "Safe entry and navigation baseline" ? "Open the app and check the first usable screen" : test.title}</Typography>
                           <Typography variant="caption" color="text.secondary" display="block">{test.page_label ? `${test.page_label} · ` : ""}{test.id}</Typography>
-                          <Typography variant="caption" color="text.secondary" display="block">{test.objective}</Typography>
+                          <Box component="details" sx={{ mt: .35 }}>
+                            <Typography component="summary" variant="caption" sx={{ cursor: "pointer" }}>Steps and expected results</Typography>
+                            <Typography variant="body2" color="text.secondary">{test.objective}</Typography>
+                            <Box component="ol" sx={{ my: .5, pl: 2.25 }}>{test.steps.map((step, index) => <Typography component="li" variant="body2" key={index}>{step}</Typography>)}</Box>
+                            {test.expected.length > 0 && <Typography variant="caption" display="block">Expected · {test.expected.join(". ")}</Typography>}
+                          </Box>
                         </Box>
                         {probes.length > 0 && <Tooltip title={<Box>{probes.map((probe) => <Typography key={probe.kind} variant="caption" display="block"><b>{probe.label}:</b> {probe.guidance}</Typography>)}</Box>} placement="right">
                           <IconButton size="small" aria-label={`Data probes for ${test.title}`} sx={{ p: .25 }}><InfoOutlinedIcon sx={{ fontSize: 16 }} /></IconButton>
@@ -3711,7 +3800,7 @@ export default function AutopilotPage() {
                       <TableCell sx={{ minWidth: 250 }}>
                        <Chip size="small" label={runStatusLabel} color={runStatusColor} variant="outlined" />
                        {(runResult?.error || runResult?.dependency || test.dependency) && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .5 }}>{runResult?.error || runResult?.dependency || test.dependency}</Typography>}
-                       {setupRequired && <Button size="small" sx={{ mt: .5 }} onClick={() => openSetup(setupRequest?.key)}>{setupRequest ? "Resolve input" : "Review setup"}</Button>}
+                       {openCaseRequirement(setupRequest, needsDiscovery)}
                      </TableCell>
                      <TableCell align="right" sx={{ minWidth: 108 }}>
                        <Stack direction="row" spacing={.25} justifyContent="flex-end">
@@ -3953,7 +4042,7 @@ export default function AutopilotPage() {
 
           <ResultSection id="autopilot-automation" title="Case readiness" icon={<SmartToyOutlinedIcon fontSize="small" />} expanded={resultSections["autopilot-automation"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-automation": expanded }))}>
             <CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
-            {automation && <><Grid container spacing={1.5} sx={{ mt: 1 }}>{[["Executable", automation.executable_count], ["Promoted by discovery", automation.promoted_count], ["Needs discovery/data", automation.discovery_required_count], ["Approval required", automation.approval_required_count]].map(([label, value]) => <Grid item xs={6} md={3} key={String(label)}><Button fullWidth onClick={() => scrollToSection("autopilot-automation-cases")} title={`Open ${String(label).toLowerCase()} cases`} sx={{ p: 1.25, minHeight: 62, bgcolor: "action.hover", borderRadius: 2, display: "flex", flexDirection: "column", alignItems: "flex-start", textTransform: "none", color: "text.primary", "&:hover .autopilot-metric-value": { textDecoration: "underline" } }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography className="autopilot-metric-value" variant="h6" fontWeight={800}>{value}</Typography></Button></Grid>)}</Grid><Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>IR {automation.schema_version} · runtime discovery {automation.discovery_used ? "consumed" : "not yet available"} · all evidence-scoped cases shown</Typography><TableContainer id="autopilot-automation-cases" sx={{ mt: 1.5, maxHeight: 360, scrollMarginTop: 16 }}><Table stickyHeader size="small"><TableHead><TableRow><TableCell>Test</TableCell><TableCell>Bucket</TableCell><TableCell>Readiness</TableCell><TableCell>Dependency / reason</TableCell></TableRow></TableHead><TableBody>{automation.tests.map((test) => { const bucket = normalizedBucket(test); const setupRequest = test.readiness !== "executable" ? requestForTest(test) : null; return <TableRow key={test.test_id} hover><TableCell><Typography variant="body2" fontWeight={700}>{test.title}</Typography><Typography variant="caption" color="text.secondary">{[test.journey, test.page_label, test.test_id].filter(Boolean).join(" · ")}</Typography></TableCell><TableCell><Chip size="small" label={testBucketLabel[bucket]} variant="outlined" /></TableCell><TableCell><Chip size="small" label={test.readiness.replaceAll("_", " ")} color={readinessColor[test.readiness]} variant="outlined" /></TableCell><TableCell sx={{ maxWidth: 430 }}><Typography variant="caption" color="text.secondary">{test.readiness_reason || test.dependency || "—"}</Typography>{test.readiness !== "executable" && <Button size="small" sx={{ ml: 1 }} onClick={() => openSetup(setupRequest?.key)}>{setupRequest ? "Resolve input" : "Review setup"}</Button>}</TableCell></TableRow>; })}</TableBody></Table></TableContainer></>}
+            {automation && <><Grid container spacing={1.5} sx={{ mt: 1 }}>{[["Executable", automation.executable_count], ["Promoted by discovery", automation.promoted_count], ["Needs discovery/data", automation.discovery_required_count], ["Approval required", automation.approval_required_count]].map(([label, value]) => <Grid item xs={6} md={3} key={String(label)}><Button fullWidth onClick={() => scrollToSection("autopilot-automation-cases")} title={`Open ${String(label).toLowerCase()} cases`} sx={{ p: 1.25, minHeight: 62, bgcolor: "action.hover", borderRadius: 2, display: "flex", flexDirection: "column", alignItems: "flex-start", textTransform: "none", color: "text.primary", "&:hover .autopilot-metric-value": { textDecoration: "underline" } }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography className="autopilot-metric-value" variant="h6" fontWeight={800}>{value}</Typography></Button></Grid>)}</Grid><Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>IR {automation.schema_version} · runtime discovery {automation.discovery_used ? "consumed" : "not yet available"} · all evidence-scoped cases shown</Typography><TableContainer id="autopilot-automation-cases" sx={{ mt: 1.5, maxHeight: 360, scrollMarginTop: 16 }}><Table stickyHeader size="small"><TableHead><TableRow><TableCell>Test</TableCell><TableCell>Bucket</TableCell><TableCell>Readiness</TableCell><TableCell>Dependency / reason</TableCell></TableRow></TableHead><TableBody>{automation.tests.map((test) => { const bucket = normalizedBucket(test); const setupRequest = test.readiness !== "executable" ? requestForTest(test) : null; return <TableRow key={test.test_id} hover><TableCell><Typography variant="body2" fontWeight={700}>{test.title}</Typography><Typography variant="caption" color="text.secondary">{[test.journey, test.page_label, test.test_id].filter(Boolean).join(" · ")}</Typography></TableCell><TableCell><Chip size="small" label={testBucketLabel[bucket]} variant="outlined" /></TableCell><TableCell><Chip size="small" label={test.readiness.replaceAll("_", " ")} color={readinessColor[test.readiness]} variant="outlined" /></TableCell><TableCell sx={{ maxWidth: 430 }}><Typography variant="caption" color="text.secondary">{test.readiness_reason || test.dependency || "—"}</Typography>{openCaseRequirement(setupRequest, test.readiness === "discovery_required")}</TableCell></TableRow>; })}</TableBody></Table></TableContainer></>}
           </CardContent></ResultSection>
 
            {effectiveApplicationMap && <ResultSection id="autopilot-application-map" title="Application map" icon={<AccountTreeOutlinedIcon fontSize="small" />} action={<Chip size="small" label={`v${effectiveApplicationMap.version}`} variant="outlined" />} expanded={resultSections["autopilot-application-map"] || false} onExpandedChange={(expanded) => setResultSections((current) => ({ ...current, "autopilot-application-map": expanded }))}><CardContent sx={{ p: 0, "&:last-child": { pb: 0 } }}>
@@ -4059,12 +4148,39 @@ export default function AutopilotPage() {
       </DialogActions>
     </Dialog>
 
+    {selectedProjectId && repositoryDialog === "data" && <AutopilotTestDataPicker
+      projectId={selectedProjectId} selection={testDataSelection} onClose={() => setRepositoryDialog(null)}
+      onApply={(selection) => {
+        setTestDataSelection(selection);
+        saveRunSetup({ test_data_selection: selection });
+        setRepositoryDialog(null);
+      }} />}
+    {selectedProjectId && repositoryDialog === "documents" && <Dialog open onClose={() => setRepositoryDialog(null)} fullWidth maxWidth="md">
+      <DialogTitle>Select project documents</DialogTitle>
+      <DialogContent dividers><RepositoryDocumentsPicker projectId={selectedProjectId}
+        selectedIds={selectedDocumentAssetIds} onSelectionChange={selectDocuments} sourceModule="autopilot"
+        title="Project documents" description="Select the documents to include in this run." allowDelete compact />
+      </DialogContent>
+      <DialogActions><Button variant="contained" onClick={() => setRepositoryDialog(null)}>Done</Button></DialogActions>
+    </Dialog>}
+    {contextSuggestion && <Dialog open onClose={() => setContextSuggestion(null)} fullWidth maxWidth="md">
+      <DialogTitle>Review improved context</DialogTitle>
+      <DialogContent dividers><Typography variant="body2" sx={{ whiteSpace: "pre-wrap" }}>{contextSuggestion.context}</Typography></DialogContent>
+      <DialogActions><Button onClick={() => setContextSuggestion(null)}>Cancel</Button>
+        <Button variant="contained" onClick={() => {
+          setContext(contextSuggestion.context);
+          setContextScope(contextSuggestion.scope || null);
+          setContextSource("ai");
+          setContextSuggestion(null);
+          setContextNotice("Improved context will be included in the next analysis.");
+        }}>Apply context</Button></DialogActions>
+    </Dialog>}
     {fixtureDialogOpen && analysis && <AutopilotFixtureDialog key={analysis.job_id}
-      requests={fixtureRequests} errorMessage={readableError}
+      requests={requiredFixtureRequests} errorMessage={readableError}
       onClose={() => setFixtureDialogOpen(false)}
       onDownload={async () => {
         const params = new URLSearchParams();
-        fixtureRequests.forEach((request) => params.append("request_key", request.key));
+        requiredFixtureRequests.forEach((request) => params.append("request_key", request.key));
         const response = await apiClient.get<Blob>(`/autopilot/${analysis.job_id}/setup/test-data-workbook`, { responseType: "blob", params });
         const url = URL.createObjectURL(response.data);
         const link = document.createElement("a");
@@ -4088,6 +4204,7 @@ export default function AutopilotPage() {
         <DialogTitle>Sign in to continue discovery</DialogTitle>
         <DialogContent dividers>
           <Stack spacing={1.5}>
+            <Typography variant="body2" color="text.secondary">{activeCheckpointRequest.question || activeCheckpointRequest.reason || "Enter the sign-in details for the test app."}</Typography>
             {activeCheckpointSaved?.has_value && <FormControlLabel
               label="Use saved sign-in" control={<Checkbox checked={activeCheckpointDraft.decision === "reuse"}
                 onChange={(event) => updateInputDraft(activeCheckpointRequest.key, {

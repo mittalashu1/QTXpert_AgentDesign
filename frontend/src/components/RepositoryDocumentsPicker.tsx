@@ -10,6 +10,11 @@ import {
   Chip,
   CircularProgress,
   Divider,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  IconButton,
   Stack,
   Table,
   TableBody,
@@ -23,6 +28,7 @@ import {
 import CloudUploadOutlinedIcon from "@mui/icons-material/CloudUploadOutlined";
 import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
 import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
+import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
 import { uploadsApi } from "@/services/api";
 import { isReusableProjectDocument, UploadedAsset } from "@/types/domain";
 import { useRepositoryAssets } from "@/components/repositoryAssets";
@@ -42,6 +48,7 @@ export interface RepositoryDocumentsPickerProps {
   description?: string;
   compact?: boolean;
   allowUpload?: boolean;
+  allowDelete?: boolean;
   maxSelected?: number;
   onOpenRepository?: () => void;
   /** Optional shared query data when the parent already loaded this project repository. */
@@ -77,6 +84,7 @@ export default function RepositoryDocumentsPicker({
   description = "Select documents already stored in the project repository, or add a new document once for reuse across QTXpert.",
   compact = false,
   allowUpload = true,
+  allowDelete = false,
   maxSelected = 20,
   onOpenRepository,
   assets: providedAssets,
@@ -87,6 +95,7 @@ export default function RepositoryDocumentsPicker({
   const [isDragOver, setIsDragOver] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<UploadedAsset | null>(null);
   const documentsQuery = useRepositoryAssets({
     projectId,
     // Fetch the project metadata without a server-side category filter. Older
@@ -104,6 +113,9 @@ export default function RepositoryDocumentsPicker({
   const documentsLoading = providedAssets === undefined ? documentsQuery.isLoading || documentsQuery.isFetching : Boolean(assetsLoading);
   const documentsError = providedAssets === undefined ? documentsQuery.isError : Boolean(assetsError);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const unavailableCount = !documentsLoading && !documentsError
+    ? selectedIds.filter((id) => !documents.some((document) => document.id === id)).length
+    : 0;
 
   const uploadMutation = useMutation({
     mutationFn: async (files: File[]) => {
@@ -128,6 +140,21 @@ export default function RepositoryDocumentsPicker({
       await queryClient.invalidateQueries({ queryKey: ["document-intelligence-assets", projectId] });
     },
     onError: (reason) => setError(errorMessage(reason, "Document upload failed.")),
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (asset: UploadedAsset) => uploadsApi.remove(asset.id),
+    onSuccess: async (_, asset) => {
+      if (selectedSet.has(asset.id)) onSelectionChange(selectedIds.filter((id) => id !== asset.id));
+      setDeleteTarget(null);
+      setError("");
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["repository-documents", projectId] }),
+        queryClient.invalidateQueries({ queryKey: ["uploads", projectId] }),
+        queryClient.invalidateQueries({ queryKey: ["document-intelligence-assets", projectId] }),
+      ]);
+    },
+    onError: (reason) => setError(errorMessage(reason, "Could not delete this document.")),
   });
 
   if (!projectId) return null;
@@ -181,6 +208,11 @@ export default function RepositoryDocumentsPicker({
         </Stack>
         {message && <Alert severity="success" sx={{ mt: 1.5 }} onClose={() => setMessage("")}>{message}</Alert>}
         {error && <Alert severity="error" sx={{ mt: 1.5 }} onClose={() => setError("")}>{error}</Alert>}
+        {allowDelete && unavailableCount > 0 && <Alert severity="info" sx={{ mt: 1.5 }} action={
+          <Button onClick={() => onSelectionChange(selectedIds.filter((id) => documents.some((document) => document.id === id)))}>
+            Remove unavailable
+          </Button>
+        }>{unavailableCount} selected {unavailableCount === 1 ? "document is" : "documents are"} no longer in the repository.</Alert>}
         {allowUpload && <Box
           onDragOver={(event) => { event.preventDefault(); setIsDragOver(true); }}
           onDragLeave={() => setIsDragOver(false)}
@@ -198,7 +230,7 @@ export default function RepositoryDocumentsPicker({
         ) : (
           <TableContainer sx={{ maxHeight: compact ? 260 : 360 }}>
             <Table size="small" stickyHeader>
-              <TableHead><TableRow><TableCell padding="checkbox" /><TableCell>Document</TableCell><TableCell>Size</TableCell><TableCell>Uploaded</TableCell><TableCell>Source</TableCell></TableRow></TableHead>
+              <TableHead><TableRow><TableCell padding="checkbox" /><TableCell>Document</TableCell><TableCell>Size</TableCell><TableCell>Uploaded</TableCell><TableCell>Source</TableCell>{allowDelete && <TableCell>Actions</TableCell>}</TableRow></TableHead>
               <TableBody>
                 {documents.map((asset) => {
                   const checked = selectedSet.has(asset.id);
@@ -209,6 +241,8 @@ export default function RepositoryDocumentsPicker({
                     <TableCell>{formatBytes(asset.size_bytes)}</TableCell>
                     <TableCell sx={{ whiteSpace: "nowrap" }}>{new Date(asset.created_at).toLocaleString()}</TableCell>
                     <TableCell><Chip size="small" variant="outlined" label={displaySource(asset.source_module)} /></TableCell>
+                    {allowDelete && <TableCell><IconButton size="small" aria-label={`Delete ${asset.filename}`}
+                      onClick={() => { setError(""); setDeleteTarget(asset); }}><DeleteOutlineIcon fontSize="small" /></IconButton></TableCell>}
                   </TableRow>;
                 })}
               </TableBody>
@@ -216,6 +250,13 @@ export default function RepositoryDocumentsPicker({
           </TableContainer>
         )}
       </CardContent>
+      {deleteTarget && <Dialog open onClose={() => { if (!deleteMutation.isPending) setDeleteTarget(null); }}>
+        <DialogTitle>Delete project document?</DialogTitle>
+        <DialogContent><Typography variant="body2">{deleteTarget.filename} will be removed from the project repository. Completed results remain available.</Typography>
+          {error && <Alert severity="error" sx={{ mt: 1 }}>{error}</Alert>}</DialogContent>
+        <DialogActions><Button disabled={deleteMutation.isPending} onClick={() => setDeleteTarget(null)}>Cancel</Button>
+          <Button disabled={deleteMutation.isPending} color="error" onClick={() => deleteMutation.mutate(deleteTarget)}>Delete document</Button></DialogActions>
+      </Dialog>}
     </Card>
   );
 }
