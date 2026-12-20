@@ -1274,21 +1274,23 @@ def test_runtime_discovery_crawls_followup_location_prompt(
     assert len(result["transitions"]) == 1
 
 @pytest.mark.parametrize(
-    ("post_login_frames", "expect_authenticated", "expire_session", "resume_after_service_error", "password_follow_up"),
+    ("post_login_frames", "expect_authenticated", "expire_session", "resume_after_service_error",
+     "password_follow_up", "late_landing_on_back"),
     [
-        (2, True, False, False, None),
-        (2, True, True, False, None),
-        (50, False, False, False, None),
-        (2, True, False, True, None),
-        (2, True, False, False, "Welcome back"),
-        (2, False, False, False, "Updated sign-in display"),
-        (2, False, False, False, "Enter verification code"),
-        (2, True, False, False, "Enter verification code"),
+        (2, True, False, False, None, False),
+        (2, True, True, False, None, False),
+        (50, False, False, False, None, False),
+        (50, True, False, False, None, True),
+        (2, True, False, True, None, False),
+        (2, True, False, False, "Welcome back", False),
+        (2, False, False, False, "Updated sign-in display", False),
+        (2, False, False, False, "Enter verification code", False),
+        (2, True, False, False, "Enter verification code", False),
     ],
 )
 def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
     tmp_path, monkeypatch, post_login_frames, expect_authenticated, expire_session, resume_after_service_error,
-    password_follow_up,
+    password_follow_up, late_landing_on_back,
 ):
     from appium import webdriver
 
@@ -1486,6 +1488,12 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
                     'resource-id="com.qtx.demo:id/profile_details" text="Profile details" enabled="true" />'
                 ),
             }
+            if late_landing_on_back:
+                shells["promotion"] += (
+                    '<node package="com.qtx.demo" class="android.view.View" '
+                    'content-desc="Card **** 1234 Available Balance" enabled="true" />'
+                    '<node package="com.qtx.demo" class="android.view.View" content-desc="Profile" enabled="true" />'
+                )
             if password_follow_up:
                 for state, heading in (
                     ("authentication", "Enter your password to continue"),
@@ -1517,6 +1525,9 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
             return None
 
         def back(self):
+            if late_landing_on_back and self.state == "post_login_loading":
+                self.state = "promotion"
+                return
             self.state = {
                 "authentication": "welcome",
                 "username_step": "welcome",
@@ -1693,6 +1704,9 @@ def test_runtime_discovery_continues_across_authenticated_tabs_and_nested_pages(
             set(driver.clicked)
         )
         assert result["authenticated_surface_observed"] is True
+        if late_landing_on_back:
+            assert not any("No authenticated landing or tabs were verified" in message for message in result["warnings"])
+            assert "did not reach a usable post-login screen" not in result["stop_reason"]
         assert not any(
             AutopilotDiscoveryService._looks_like_loading_screen(screen)
             for screen in result["screens"]
