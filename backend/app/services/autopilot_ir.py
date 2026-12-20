@@ -1385,25 +1385,17 @@ class AutopilotIRCompiler:
                         ),
                     )
                 )
-                if transition and transition.to_screen_id in screens:
-                    current = screens[transition.to_screen_id]
-                elif re.search(
+                destination = transition.to_screen_id if transition else None
+                if destination in {None, current.screen_id} and re.search(
                     r"(?<![a-z0-9])(?:back|go back|navigate back|close)(?![a-z0-9])",
                     control.semantic_label.casefold(),
                 ):
-                    # Runtime Discovery may record the forward tap into a
-                    # mobile page but omit the platform Back edge. Infer a
-                    # destination only when exactly one observed predecessor
-                    # exists, grounding the next assertion in that page.
-                    predecessor_ids = {
-                        item.from_screen_id
-                        for item in discovery.transitions
-                        if item.to_screen_id == current.screen_id
-                        and item.action == "tap"
-                        and item.from_screen_id in screens
-                    }
-                    if len(predecessor_ids) == 1:
-                        current = screens[next(iter(predecessor_ids))]
+                    destination = AutopilotDiscoveryService.observed_back_destination(
+                        discovery, current.screen_id, control.control_id,
+                    )
+                    resolved[-1] = resolved[-1].model_copy(update={"expected_resulting_screen_id": destination})
+                if destination in screens:
+                    current = screens[destination]
                 continue
 
             if step.casefold() == "verify the application leaves or changes the observed confirmation state":
@@ -1438,8 +1430,8 @@ class AutopilotIRCompiler:
                         }))
                         assertion_count += 1
                         continue
-                selected_tab = re.fullmatch(r"selected tab (.+\s+tab\s+\d+\s+of\s+\d+)", assertion_phrase, re.I)
-                if selected_tab:
+                selected_tab = re.fullmatch(r"selected tab (.+)", assertion_phrase, re.I)
+                if selected_tab and AutopilotDiscoveryService._is_observed_tab_label(selected_tab.group(1)):
                     previous = resolved[-1] if resolved else None
                     label = selected_tab.group(1)
                     if (

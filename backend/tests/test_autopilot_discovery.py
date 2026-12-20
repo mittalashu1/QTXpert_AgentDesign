@@ -887,6 +887,36 @@ def test_unique_text_only_android_controls_support_post_login_navigation():
     }
 
 
+def test_mobile_tab_labels_and_observed_transaction_routes_can_be_reopened():
+    controls = AutopilotDiscoveryService.parse_controls(
+        '<hierarchy>'
+        '<node class="android.widget.ImageView" content-desc="Home&#10;Home" clickable="true" selected="true" />'
+        '<node class="android.widget.ImageView" content-desc="Cards&#10;Cards" clickable="true" />'
+        '<node class="android.view.View" content-desc="Send Money" clickable="true" />'
+        '<node class="android.view.View" content-desc="Utilities" clickable="true" />'
+        '<node class="android.view.View" content-desc="Submit transfer" clickable="true" />'
+        '</hierarchy>'
+    )
+    ordinary = AutopilotDiscoveryService._eligible_navigation_controls(controls, set())
+    full = AutopilotDiscoveryService._eligible_navigation_controls(controls, set(), include_transaction_journeys=True)
+    assert {control.semantic_label for control in ordinary} == {"Home Home", "Cards Cards"}
+    assert {control.semantic_label for control in full} == {"Home Home", "Cards Cards", "Send Money", "Utilities"}
+    assert AutopilotDiscoveryService._active_tab_labels(controls) == ("home home",)
+
+    entry = next(control for control in full if control.semantic_label == "Send Money")
+    source = DiscoveredScreen(screen_id="home", fingerprint="home", controls=controls)
+    target = DiscoveredScreen(screen_id="transfer", fingerprint="transfer")
+    edge = DiscoveredTransition(
+        from_screen_id=source.screen_id, to_screen_id=target.screen_id, control_id=entry.control_id,
+        control_label=entry.semantic_label,
+    )
+    screens = {screen.screen_id: screen for screen in (source, target)}
+    assert not AutopilotDiscoveryService._saved_navigation_routes(screens, [edge])
+    assert AutopilotDiscoveryService._saved_navigation_routes(
+        screens, [edge], include_transaction_journeys=True,
+    ) == {"home": [edge]}
+
+
 def test_persisted_mobile_hierarchy_redacts_input_values():
     source = (
         '<hierarchy><node class="android.widget.EditText" text="qa@example.test" '

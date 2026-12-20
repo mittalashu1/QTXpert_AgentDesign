@@ -701,7 +701,8 @@ def test_runtime_discovery_expands_cases_from_observed_controls(tmp_path):
     assert any("Runtime Discovery refreshed" in item for item in expanded.analysis_basis)
 
 
-def test_runtime_discovery_back_case_targets_unique_observed_predecessor(tmp_path):
+@pytest.mark.parametrize("recorded_duplicate", [False, True])
+def test_runtime_discovery_back_case_targets_unique_observed_predecessor(tmp_path, recorded_duplicate):
     service = _service(tmp_path)
     analysis = AutopilotAnalysis(
         job_id="55555555-5555-5555-5555-555555555555",
@@ -757,6 +758,11 @@ def test_runtime_discovery_back_case_targets_unique_observed_predecessor(tmp_pat
         )],
     )
 
+    if recorded_duplicate:
+        discovery.transitions.append(DiscoveredTransition(
+            from_screen_id="screen-002", to_screen_id="screen-002",
+            control_id="back", control_label="Back", action="tap", duplicate_state=True,
+        ))
     stale_back_case = AutopilotTest(
         id=service._runtime_case_id("FUNC-POS", "screen-002", "back"),
         suite="Functional · Positive",
@@ -783,6 +789,7 @@ def test_runtime_discovery_back_case_targets_unique_observed_predecessor(tmp_pat
     assert executable_back.readiness == "executable"
     assert any(step.action == "assert_visible" and step.target == "Login" for step in executable_back.steps)
     assert next(step for step in executable_back.steps if step.action == "assert_visible").screen_id == "screen-001"
+    assert next(step for step in executable_back.steps if step.target == "Back").expected_resulting_screen_id == "screen-001"
 
 
 def test_runtime_expansion_keeps_unobserved_destinations_without_crashing_or_promoting(tmp_path):

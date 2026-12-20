@@ -2589,10 +2589,12 @@ class AutopilotSuiteService:
         driver,
         discovery: AutopilotDiscoveryResult,
         package: str | None,
+        *,
+        page_source: str | None = None,
     ):
         from app.services.autopilot_discovery import AutopilotDiscoveryService
 
-        source = safe_page_source(driver)
+        source = safe_page_source(driver) if page_source is None else page_source
         identity = safe_app_identity(driver, page_source=source, package_hint=package)
         try:
             controls = AutopilotDiscoveryService.parse_controls(source or "")
@@ -2829,17 +2831,24 @@ class AutopilotSuiteService:
         return None
 
     def _settle_authenticated_tabs(
-        self, driver, discovery, transition, source, expected_tabs, target_kind, locator_map, *, prior_feedback=None,
+        self, driver, discovery, transition, source, expected_tabs, target_kind, locator_map, *,
+        prior_feedback=None, landing=None, package=None,
     ):
-        """Wait for the observed signed-in tab after a login submission."""
+        """Wait for the observed signed-in screen after a login submission."""
         from app.services.autopilot_discovery import AutopilotDiscoveryService
 
         deadline = time.monotonic() + 30.0
         choice_key = None
         while time.monotonic() < deadline:
             live_tabs = AutopilotDiscoveryService._active_tab_labels(AutopilotDiscoveryService.parse_controls(source))
-            if live_tabs == expected_tabs:
-                return source, choice_key
+            prompt = AutopilotDiscoveryService._runtime_prompt_kind(driver, source, target_kind)
+            if not prompt:
+                if expected_tabs and live_tabs == expected_tabs:
+                    return source, choice_key
+                if not expected_tabs and landing is not None:
+                    reached = self._identify_discovered_screen(driver, discovery, package, page_source=source)
+                    if reached is not None and reached.screen_id == landing.screen_id:
+                        return source, choice_key
             if choice_key is None and transition.prompt_path:
                 choice_key = self._replay_transition_confirmation(
                     driver, discovery, transition, source, target_kind, locator_map,
@@ -2849,7 +2858,7 @@ class AutopilotSuiteService:
                 raise ProviderLifecycleUnavailable(AutopilotDiscoveryService._auth_feedback_reason(feedback))
             time.sleep(0.5)
             source = safe_page_source(driver)
-        raise ProviderLifecycleUnavailable("Login did not reach the expected signed-in tab within 30 seconds.")
+        raise ProviderLifecycleUnavailable("Login did not reach the observed signed-in screen within 30 seconds.")
 
     @staticmethod
     def _screen_setup_count(test: QTXTestIR) -> int:
@@ -4039,6 +4048,9 @@ class AutopilotSuiteService:
                     raise AssertionError("Observed prompt choice has no usable observed locator")
                 element.click()
                 deadline = time.monotonic() + 12.0
+                retry_at = time.monotonic() + 3.0
+                gesture_attempted = False
+                element_id = getattr(element, "id", None)
                 returned_to_app = False
                 same_prompt_visible = False
                 while time.monotonic() < deadline:
@@ -4061,6 +4073,18 @@ class AutopilotSuiteService:
                             resulting_prompt_id = next_prompt_id
                             returned_to_app = True
                             break
+                        if (
+                            target_kind == "android" and actual_kind == "runtime_permission"
+                            and initial_prompt_id and same_prompt_visible and element_id
+                            and not gesture_attempted and time.monotonic() >= retry_at
+                        ):
+                            # Retry only the same observed OS option. A normal
+                            # click can be swallowed while the dialog settles.
+                            gesture_attempted = True
+                            try:
+                                driver.execute_script("mobile: clickGesture", {"elementId": element_id})
+                            except Exception as exc:
+                                _LOGGER.debug("Native permission gesture unavailable (%s)", type(exc).__name__)
                     else:
                         resulting_surface = AutopilotDiscoveryService._external_prompt_surface(
                             driver,
@@ -4269,10 +4293,13 @@ class AutopilotSuiteService:
                             origin = next((screen for screen in discovery.screens if screen.screen_id == step.screen_id), None)
                             landing = next((screen for screen in discovery.screens if screen.screen_id == destination), None)
                             expected_tabs = AutopilotDiscoveryService._active_tab_labels(landing.controls) if landing else ()
-                            if expected_tabs and origin and AutopilotDiscoveryService._credential_controls(origin):
+                            signed_in_landing = landing and (
+                                expected_tabs or AutopilotDiscoveryService._has_signed_in_account_evidence(landing)
+                            )
+                            if signed_in_landing and origin and AutopilotDiscoveryService._credential_controls(origin):
                                 post_action_source, prompt_choice_key = self._settle_authenticated_tabs(
                                     driver, discovery, transition, post_action_source, expected_tabs, target_kind, locator_map,
-                                    prior_feedback=prior_auth_feedback,
+                                    prior_feedback=prior_auth_feedback, landing=landing, package=package,
                                 )
                                 if AutopilotDiscoveryService._is_auth_entry_control(step.target or "") and any(
                                     item["action"] == "fill" and item["screen_id"] == step.screen_id

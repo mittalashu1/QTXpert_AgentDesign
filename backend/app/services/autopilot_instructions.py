@@ -247,14 +247,21 @@ _TRANSIT = {"home", "dashboard", "menu", "open menu", "main menu", "navigation",
             "back", "get started", "skip", "close", "scrim", "login", "log in", "sign in",
             "continue to login", "open navigation"}
 _TAB_LABEL = re.compile(r"\btab\s+\d+\s+of\s+\d+\b", re.I)
+_REPEATED_TAB_NAMES = {"home", "accounts", "cards", "loans", "rewards", "profile", "settings"}
+
+
+def repeated_primary_tab_name(label: str) -> str | None:
+    # Native accessibility can combine a tab's icon label and visible text.
+    name, _, repeated = " ".join(label.casefold().split()).partition(" ")
+    return name if name in _REPEATED_TAB_NAMES and name == repeated else None
 
 
 def is_transit(label: str) -> bool:
-    return " ".join(_module_words(_TAB_LABEL.sub("", label))) in _TRANSIT
+    return " ".join(_module_words(_TAB_LABEL.sub("", repeated_primary_tab_name(label) or label))) in _TRANSIT
 
 
 def is_primary_tab(label: str) -> bool:
-    return _TAB_LABEL.search(label) is not None
+    return _TAB_LABEL.search(label) is not None or repeated_primary_tab_name(label) is not None
 
 
 def scope_allows_navigation(modules: list[str], label: str, *, inside: bool, global_navigation: bool = False) -> bool:

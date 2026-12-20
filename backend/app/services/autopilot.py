@@ -2946,6 +2946,13 @@ class AutopilotPrototypeService:
         # a meaningful control and remains honest when a page is unnamed.
         return screen.page_label or observed_page_label(screen, index) or f"Observed page {index}"
 
+    @staticmethod
+    def _is_runtime_assertion_anchor(control: DiscoveredControl) -> bool:
+        label = " ".join(control.semantic_label.casefold().split())
+        return bool(re.search(r"[^\W\d_]", label)) and label not in {
+            "hi", "hello", "back", "go back", "close", "view", "imageview", "button", "control",
+        }
+
     @classmethod
     def expand_discovered_coverage(
         cls,
@@ -3212,10 +3219,17 @@ class AutopilotPrototypeService:
                     or matches_module(analysis.scope_modules, control.semantic_label)
                 )
             ]
-            named_controls = [control for control in controls if control.semantic_label]
-            anchor = next((control for control in named_controls if control.class_name != "h1"), None)
-            if anchor is None and named_controls:
-                anchor = named_controls[0]
+            named_controls = [control for control in controls if cls._is_runtime_assertion_anchor(control)]
+            anchor = next(
+                (control for control in named_controls if control.class_name != "h1"),
+                named_controls[0] if named_controls else None,
+            )
+            if AutopilotDiscoveryService._has_signed_in_account_evidence(screen):
+                anchor = next(
+                    (control for control in named_controls
+                     if AutopilotDiscoveryService._is_transaction_navigation_entry(control.semantic_label)),
+                    anchor,
+                )
             anchor_label = anchor.semantic_label if anchor else None
             direct_web_entry = screen.url and web_entry_screens.get(screen.url) == screen.screen_id
             navigation = (
@@ -3538,8 +3552,10 @@ class AutopilotPrototypeService:
                     None,
                 )
                 target_screen = screen_map.get(transition.to_screen_id) if transition else None
-                is_tab_control = discovery.target_kind in {"android", "ios"} and bool(
-                    re.search(r"\s+tab\s+\d+\s+of\s+\d+$", label, re.I)
+                is_tab_control = discovery.target_kind in {"android", "ios"} and (
+                    bool(re.search(r"\s+tab\s+\d+\s+of\s+\d+$", label, re.I))
+                    or target_screen is not None and AutopilotDiscoveryService._normalize(label)
+                    in AutopilotDiscoveryService._active_tab_labels(target_screen.controls)
                 )
                 is_back_control = bool(
                     re.search(
@@ -3547,34 +3563,24 @@ class AutopilotPrototypeService:
                         label.casefold(),
                     )
                 )
-                if is_back_control and transition is None:
-                    # Infer the destination only when a unique predecessor is
-                    # already present in the observed map; ambiguous paths
-                    # remain discovery-required rather than asserting against
-                    # the screen that Back just left.
-                    predecessor_ids = {
-                        item.from_screen_id
-                        for item in discovery.transitions
-                        if item.to_screen_id == screen.screen_id
-                        and item.action == "tap"
-                        and item.from_screen_id in screen_map
-                    }
-                    target_screen = (
-                        screen_map[next(iter(predecessor_ids))]
-                        if len(predecessor_ids) == 1
-                        else None
-                    )
+                if is_back_control and (target_screen is None or target_screen.screen_id == screen.screen_id):
+                    target_screen = screen_map.get(AutopilotDiscoveryService.observed_back_destination(
+                        discovery, screen.screen_id, control.control_id,
+                    ))
                 target_anchor = next(
                     (
                         item for item in (target_screen.controls if target_screen else [])
-                    if item.enabled and item.locators and item.semantic_label
+                    if item.enabled and item.locators and cls._is_runtime_assertion_anchor(item)
+                    and (not is_back_control or AutopilotDiscoveryService._normalize(item.semantic_label) not in visible_labels)
                     and (not analysis.scope_modules or not is_primary_tab(item.semantic_label)
                          or matches_module(analysis.scope_modules, item.semantic_label))
                     ),
                     None,
                 )
                 assertion_label = target_anchor.semantic_label if target_anchor else label
-                destination_observed = target_screen is not None or is_tab_control
+                destination_observed = is_tab_control or target_screen is not None and (
+                    not is_back_control or target_anchor is not None
+                )
                 destination_dependency = (
                     None if destination_observed else
                     f"Runtime Discovery has not observed where {label} leads; safely map its destination before executing this case."
