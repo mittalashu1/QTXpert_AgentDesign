@@ -113,6 +113,9 @@ export default function RepositoryDocumentsPicker({
   const documentsLoading = providedAssets === undefined ? documentsQuery.isLoading || documentsQuery.isFetching : Boolean(assetsLoading);
   const documentsError = providedAssets === undefined ? documentsQuery.isError : Boolean(assetsError);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const unavailableCount = !documentsLoading && !documentsError
+    ? selectedIds.filter((id) => !documents.some((document) => document.id === id)).length
+    : 0;
 
   const uploadMutation = useMutation({
     mutationFn: async (files: File[]) => {
@@ -205,6 +208,11 @@ export default function RepositoryDocumentsPicker({
         </Stack>
         {message && <Alert severity="success" sx={{ mt: 1.5 }} onClose={() => setMessage("")}>{message}</Alert>}
         {error && <Alert severity="error" sx={{ mt: 1.5 }} onClose={() => setError("")}>{error}</Alert>}
+        {allowDelete && unavailableCount > 0 && <Alert severity="info" sx={{ mt: 1.5 }} action={
+          <Button onClick={() => onSelectionChange(selectedIds.filter((id) => documents.some((document) => document.id === id)))}>
+            Remove unavailable
+          </Button>
+        }>{unavailableCount} selected {unavailableCount === 1 ? "document is" : "documents are"} no longer in the repository.</Alert>}
         {allowUpload && <Box
           onDragOver={(event) => { event.preventDefault(); setIsDragOver(true); }}
           onDragLeave={() => setIsDragOver(false)}

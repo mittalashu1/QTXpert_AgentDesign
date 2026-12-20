@@ -5620,6 +5620,7 @@ async def list_autopilot_test_data(
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     project_id: Annotated[Optional[str], Query()] = None,
+    selected_id: Annotated[list[UUID] | None, Query(max_length=50)] = None,
     x_qtxpert_project_id: Annotated[Optional[str], Header()] = None,
 ):
     project_id = await _active_project(db, user, project_id or x_qtxpert_project_id, settings)
@@ -5627,7 +5628,7 @@ async def list_autopilot_test_data(
         return []
     inputs = AutopilotInputRecord
     jobs = AutopilotJob
-    rows = await db.execute(
+    available = (
         select(inputs.id, inputs.input_key, inputs.label, inputs.category, inputs.updated_at,
                jobs.filename, jobs.target_kind, jobs.surface_identity)
         .join(jobs, jobs.job_id == inputs.job_id)
@@ -5638,15 +5639,22 @@ async def list_autopilot_test_data(
             inputs.save_for_reuse.is_(True), inputs.encrypted_value.is_not(None),
             or_(inputs.expires_at.is_(None), inputs.expires_at > datetime.now(timezone.utc)),
         )
+    )
+    latest = await db.execute(
+        available
         .distinct(inputs.surface_key, inputs.input_key)
         .order_by(inputs.surface_key, inputs.input_key, inputs.updated_at.desc(), inputs.id.desc())
     )
+    rows = {row.id: row for row in latest.all()}
+    omitted = set(selected_id or ()) - rows.keys()
+    if omitted:
+        rows.update((row.id, row) for row in (await db.execute(available.where(inputs.id.in_(omitted)))).all())
     return [AutopilotRepositoryInput(
         id=row.id, label=row.label,
         category="credential" if row.category == "credential" and row.input_key != "account_role" else "test_data",
         updated_at=row.updated_at,
         application=row.surface_identity if row.target_kind == "web" and row.surface_identity else row.filename,
-    ) for row in sorted(rows.all(), key=lambda item: item.updated_at, reverse=True)]
+    ) for row in sorted(rows.values(), key=lambda item: item.updated_at, reverse=True)]
 
 
 @router.get("/{job_id}", response_model=AutopilotAnalysis)

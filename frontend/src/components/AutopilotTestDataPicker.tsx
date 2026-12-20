@@ -15,7 +15,7 @@ export interface TestDataSelection {
 
 export const EMPTY_TEST_DATA_SELECTION: TestDataSelection = { record_ids: [], file_ids: [] };
 
-type SavedInput = { id: string; label: string; category: "credential" | "test_data"; application: string };
+type SavedInput = { id: string; label: string; category: "credential" | "test_data"; application: string; updated_at: string };
 const TEST_DATA_EXTENSIONS = ["csv", "xlsx"];
 
 export default function AutopilotTestDataPicker({ projectId, selection, onApply, onClose }: {
@@ -25,12 +25,16 @@ export default function AutopilotTestDataPicker({ projectId, selection, onApply,
   onClose: () => void;
 }) {
   const [draft, setDraft] = useState(selection);
+  const params = new URLSearchParams({ project_id: projectId });
+  selection.record_ids.forEach((id) => params.append("selected_id", id));
   const savedInputs = useQuery({
-    queryKey: ["autopilot-saved-inputs", projectId],
-    queryFn: async () => (await apiClient.get<SavedInput[]>("/autopilot/test-data", { params: { project_id: projectId } })).data,
+    queryKey: ["autopilot-saved-inputs", projectId, selection.record_ids],
+    queryFn: async () => (await apiClient.get<SavedInput[]>("/autopilot/test-data", { params })).data,
   });
   const files = useRepositoryAssets({ projectId, extensions: TEST_DATA_EXTENSIONS });
   const testDataFiles = files.assets.filter((asset) => !isReusableProjectDocument(asset));
+  const unavailableRecords = savedInputs.isSuccess ? draft.record_ids.filter((id) => !savedInputs.data.some((item) => item.id === id)) : [];
+  const unavailableFiles = files.isSuccess ? draft.file_ids.filter((id) => !testDataFiles.some((item) => item.id === id)) : [];
   const toggle = (key: keyof TestDataSelection, id: string) => setDraft((current) => ({
     ...current,
     [key]: current[key].includes(id) ? current[key].filter((item) => item !== id) : [...current[key], id],
@@ -47,7 +51,9 @@ export default function AutopilotTestDataPicker({ projectId, selection, onApply,
             control={<Checkbox checked={draft.record_ids.includes(item.id)}
               disabled={draft.record_ids.length >= 50 && !draft.record_ids.includes(item.id)}
               onChange={() => toggle("record_ids", item.id)} />}
-            label={<><Typography variant="body2">{item.label}</Typography><Typography variant="caption" color="text.secondary">{item.application}</Typography></>} />)}</Stack>
+            label={<><Typography variant="body2">{item.label}</Typography><Typography variant="caption" color="text.secondary">
+              {item.application} · {new Date(item.updated_at).toLocaleString()}
+            </Typography></>} />)}</Stack>
           : <Typography variant="body2" color="text.secondary">No saved values for this project.</Typography>}
         <Typography variant="subtitle2">Test Data files</Typography>
         {files.isLoading ? <Typography variant="body2">Loading files…</Typography>
@@ -59,6 +65,10 @@ export default function AutopilotTestDataPicker({ projectId, selection, onApply,
             label={<><Typography variant="body2">{asset.filename}</Typography><Typography variant="caption" color="text.secondary">{repositoryAssetBytes(asset.size_bytes)}</Typography></>} />)}</Stack>
           : <Typography variant="body2" color="text.secondary">No CSV or Excel Test Data files in this project.</Typography>}
         <Typography variant="caption" color="text.secondary">Files can use Field and Value columns or the Required Test Data worksheet. Select saved sign-in values above.</Typography>
+        {unavailableRecords.length + unavailableFiles.length > 0 && <Alert severity="info" action={<Button onClick={() => setDraft((current) => ({
+          record_ids: current.record_ids.filter((id) => !unavailableRecords.includes(id)),
+          file_ids: current.file_ids.filter((id) => !unavailableFiles.includes(id)),
+        }))}>Remove unavailable</Button>}>Some selections are no longer in this project.</Alert>}
       </Stack>
     </DialogContent>
     <DialogActions>
