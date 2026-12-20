@@ -1640,6 +1640,18 @@ class AutopilotDiscoveryService:
         return []
 
     @classmethod
+    def _has_signed_in_account_evidence(cls, screen: DiscoveredScreen) -> bool:
+        labels = [control.semantic_label for control in screen.controls if control.enabled]
+        normalized = [cls._normalize(label) for label in labels]
+        if any(label in {"sign out", "log out", "logout", "log off"} for label in normalized):
+            return True
+        return (
+            any(re.search(r"[*•]{2,}\s*\d{4}\b", label) for label in labels)
+            and any("available balance" in label or "account balance" in label for label in normalized)
+            and any(re.search(r"\b(?:home|profile|send money|activity|transactions)\b", label) for label in normalized)
+        )
+
+    @classmethod
     def _is_password_change_form(cls, controls: Iterable[DiscoveredControl]) -> bool:
         for control in controls:
             for label in (control.semantic_label, control.content_description, control.resource_id):
@@ -3200,6 +3212,15 @@ class AutopilotDiscoveryService:
             unresolved_authentication: dict[str, str] = {}
             used_otp_fields: set[str] = set()
             auth_budget_reason = "Reached the discovery time budget while observing sign-in."
+            auth_wait_reason = (
+                "Sign-in did not reach a usable post-login screen after bounded settling; "
+                "the authenticated journey remains incomplete."
+            )
+            auth_loading_warning = (
+                "Sign-in was submitted, but the app remained on a generic loading/skeleton surface "
+                "after bounded settling. No authenticated landing or tabs were verified."
+            )
+            pending_auth_landings: dict[str, tuple[DiscoveredControl, list[RuntimePromptBranchRef]]] = {}
 
             def process_authentication(
                 screen: DiscoveredScreen,
@@ -3491,17 +3512,10 @@ class AutopilotDiscoveryService:
                                     screens.remove(transient_screen)
                                     if seen_fingerprints.get(transient_screen.fingerprint) == transient_id:
                                         seen_fingerprints.pop(transient_screen.fingerprint, None)
-                            warnings.append(
-                                "Sign-in was submitted, but the app remained on a generic loading/skeleton surface "
-                                "after bounded settling. No authenticated landing or tabs were verified."
-                            )
-                            return (
-                                screen,
-                                True,
-                                auth_budget_reason if out_of_time else
-                                "Sign-in did not reach a usable post-login screen after bounded settling; "
-                                "the authenticated journey remains incomplete.",
-                            )
+                            warnings.append(auth_loading_warning)
+                            if password_stage and not otp_keys and not out_of_time:
+                                pending_auth_landings[screen.screen_id] = (submit, transition_prompt_path)
+                            return screen, True, auth_budget_reason if out_of_time else auth_wait_reason
                         if same_stage_screen_changed and prior_hints == {
                             self._credential_hint(item) for item in self._credential_controls(next_screen)
                         }:
@@ -3617,6 +3631,7 @@ class AutopilotDiscoveryService:
                 reason: Optional[str],
             ) -> tuple[DiscoveredScreen, bool, Optional[str], bool]:
                 """Return from an unresolved authentication branch to a known parent."""
+                nonlocal authenticated_surface_observed, successful_authentications, stop_reason
                 reason_text = str(reason or "").casefold()
                 otp_checkpoint = reason_text.startswith("otp checkpoint")
                 if not blocked or not reason:
@@ -3624,12 +3639,13 @@ class AutopilotDiscoveryService:
                 if reason == auth_budget_reason:
                     return screen, blocked, reason, False
                 unresolved_authentication[screen.screen_id] = reason
+                pending_landing = pending_auth_landings.pop(screen.screen_id, None)
                 for control in self._credential_controls(screen):
                     if self._credential_hint(control) == "otp":
                         verified_otp_fields.discard(self.runtime_input_key(
                             screen.screen_id, control.control_id, control.input_kind or "credential",
                         ))
-                if not stack or "max_actions=" in reason_text:
+                if (not stack and pending_landing is None) or "max_actions=" in reason_text:
                     return screen, blocked, reason, False
                 if reason_text.startswith("authentication checkpoint") and not any(
                     pending_controls(
@@ -3639,11 +3655,16 @@ class AutopilotDiscoveryService:
                 ):
                     return screen, blocked, reason, False
                 ancestor_ids = [item.screen_id for item in stack]
-                for _ in range(min(6, max(1, len(screens) + 1))):
+                for attempt in range(min(6, max(1, len(screens) + 1))):
+                    if stop_requested() or time.monotonic() >= crawl_deadline:
+                        break
                     try:
-                        safe_navigate_back(driver, target_kind=request.target_kind)
+                        # A submitted password can finish rendering while
+                        # discovery is preparing to go back to a parent.
+                        if attempt or pending_landing is None:
+                            safe_navigate_back(driver, target_kind=request.target_kind)
                         time.sleep(0.6)
-                        recovered, _ = capture(persist_evidence=False, require_target=True)
+                        recovered, duplicate = capture(persist_evidence=False, require_target=True)
                     except AndroidDeviceDisconnected:
                         raise
                     except Exception as exc:
@@ -3651,6 +3672,39 @@ class AutopilotDiscoveryService:
                             f"Authentication branch recovery could not return to an observed app screen: {type(exc).__name__}."
                         )
                         return screen, True, reason, False
+                    if pending_landing is not None and self._looks_like_loading_screen(recovered):
+                        if not duplicate and recovered.screen_id not in saved_screens:
+                            screens.remove(recovered)
+                            seen_fingerprints.pop(recovered.fingerprint, None)
+                            record_discovered_screens(screens)
+                        continue
+                    if (
+                        pending_landing is not None and recovered.screen_id not in ancestor_ids
+                        and recovered.screen_id != screen.screen_id
+                        and not self._credential_controls(recovered)
+                        and not self._is_session_timeout(recovered)
+                        and self._has_signed_in_account_evidence(recovered)
+                    ):
+                        submit, prompt_path = pending_landing
+                        try:
+                            capture(
+                                persist_evidence=True, require_target=True, source_screen=screen, trigger_control=submit,
+                            )
+                        except _UnexpectedTargetSurface:
+                            warnings.append("The authenticated landing was observed before the app lost focus.")
+                        transitions.append(DiscoveredTransition(
+                            from_screen_id=screen.screen_id, to_screen_id=recovered.screen_id,
+                            control_id=submit.control_id, control_label=submit.semantic_label,
+                            duplicate_state=duplicate, prompt_path=prompt_path,
+                        ))
+                        unresolved_authentication.pop(screen.screen_id, None)
+                        warnings.remove(auth_loading_warning)
+                        authenticated_surface_observed = True
+                        successful_authentications += 1
+                        if stop_reason == reason:
+                            stop_reason = "Discovery bounds reached"
+                        logging.getLogger(__name__).info("autopilot_auth_result outcome=authenticated_after_settling")
+                        return recovered, False, None, True
                     if recovered.screen_id in ancestor_ids:
                         ancestor_index = ancestor_ids.index(recovered.screen_id)
                         stack[:] = stack[:ancestor_index]
