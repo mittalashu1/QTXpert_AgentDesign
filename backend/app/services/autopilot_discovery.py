@@ -2216,6 +2216,19 @@ class AutopilotDiscoveryService:
                 )
             )
             target_ready = payload.get("target_ready")
+            if (
+                previous_discovery is not None
+                and previous_discovery.job_id == job_id
+                and previous_discovery.authenticated_surface_observed is True
+                and request.continuation_token
+                and request.continuation_token == previous_discovery.exploration_cursor
+                and target_ready is True
+                and not checkpoint_stop
+                and not request.skip_sign_in
+            ):
+                # A continuation keeps the observed map and its verified
+                # sign-in, even if it opens no new route on this pass.
+                payload["authenticated_surface_observed"] = True
             interactive_surface_ready = payload.get("interactive_surface_ready")
             launch_wait_exhausted = interactive_surface_ready is False and target_ready is not False
             checkpoint_message = payload.get("checkpoint_message")
