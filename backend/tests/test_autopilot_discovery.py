@@ -978,6 +978,59 @@ async def test_browserstack_discovery_does_not_resolve_custom_appium(tmp_path, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("continued", "fresh_checkpoint", "retains_proof"), [
+    (True, False, True),
+    (True, True, False),
+    (False, False, False),
+])
+async def test_discovery_retains_verified_sign_in_only_for_the_same_continuation(
+    tmp_path, monkeypatch, continued, fresh_checkpoint, retains_proof,
+):
+    apk_path = tmp_path / "app.apk"
+    apk_path.write_bytes(b"apk")
+
+    class Prototype:
+        async def load_job(self, _job_id):
+            return {"apk_path": str(apk_path)}
+
+        async def load_analysis(self, _job_id):
+            return SimpleNamespace(package_name="com.qtx.demo", main_activity=".MainActivity")
+
+        def resolve_appium_url(self, _request):
+            return "http://127.0.0.1:4723"
+
+        async def _stop_device_farm_session(self, _service, _session):
+            pass
+
+    settings = SimpleNamespace(
+        AUTOPILOT_APPIUM_INSTALL_TIMEOUT_SECONDS=30,
+        AUTOPILOT_APPIUM_SERVER_LAUNCH_TIMEOUT_SECONDS=30,
+        AUTOPILOT_APPIUM_ADB_EXEC_TIMEOUT_SECONDS=30,
+        AUTOPILOT_DISCOVERY_TIMEOUT_SECONDS=30,
+    )
+    service = AutopilotDiscoveryService(settings, Prototype())
+    previous = AutopilotDiscoveryResult(
+        job_id="job-1", status="partial", provider="appium", device_name="Test phone",
+        started_at="2026-11-25T00:00:00Z", finished_at="2026-11-25T00:01:00Z",
+        duration_seconds=60, screen_count=1, target_ready=True,
+        authenticated_surface_observed=True, exploration_cursor="saved-cursor",
+    )
+    monkeypatch.setattr(service, "_run_sync", lambda *args, **kwargs: {
+        "screens": [], "transitions": [], "actions_attempted": 0, "warnings": [],
+        "target_ready": True, "authenticated_surface_observed": False,
+        "stop_reason": "OTP checkpoint detected." if fresh_checkpoint else "Discovery stopped with unreachable routes.",
+    })
+    request = AutopilotDiscoveryRequest(
+        provider="appium", device_name="Test phone",
+        continuation_token="saved-cursor" if continued else None,
+    )
+
+    result = await service.run("job-1", request, previous_discovery=previous)
+
+    assert result.authenticated_surface_observed is retains_proof
+
+
+@pytest.mark.asyncio
 async def test_browserstack_upload_quota_is_returned_as_structured_blocker(tmp_path):
     apk_path = tmp_path / "app.apk"
     apk_path.write_bytes(b"apk")
