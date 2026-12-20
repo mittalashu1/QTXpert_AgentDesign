@@ -50,7 +50,7 @@ from app.services.appium_compat import (
 )
 from app.services.local_autopilot import LocalAndroidTarget, LocalAutopilotTransport, LocalDeviceUnavailable
 from app.services.autopilot_instructions import (
-    auth_binding_key, field_identity, is_transit, matches_module, scope_allows_navigation,
+    auth_binding_key, field_identity, is_transit, matches_module, repeated_primary_tab_name, scope_allows_navigation,
 )
 from app.services.autopilot_labels import input_probe_guidance, observed_journey_label, observed_page_label
 
@@ -60,7 +60,8 @@ _TRANSACTION_NAVIGATION_TERMS = {
     "pay", "payment", "payments", "transfer", "transfers", "send money", "send funds",
     "deposit", "deposits", "withdraw", "withdrawal", "withdrawals", "invest", "investment",
     "investments", "trade", "trading", "sell", "buy", "redeem", "beneficiary", "beneficiaries",
-    "bill pay", "bill payments", "top up", "top-up", "add money", "card payment", "cash transfer",
+    "bill pay", "bill payments", "utilities", "aani", "applications",
+    "top up", "top-up", "add money", "card payment", "cash transfer",
 }
 _BLOCKED_TERMS = {
     "pay", "payment", "payments", "transfer", "transfers", "send money", "send funds", "purchase", "buy",
@@ -81,7 +82,7 @@ _SAFE_NAVIGATION_TERMS = {
     # SaaS applications.  Risk is still checked for destructive action words
     # before a control is traversed; these labels only make navigation pages
     # discoverable when the product exposes them as standalone menu items.
-    "accounts", "account overview", "cards", "portfolio", "investments",
+    "accounts", "account overview", "cards", "loans", "portfolio", "investments",
     "transactions", "activity", "rewards", "offers", "benefits", "support", "bullion",
     "notifications", "documents", "services", "products", "overview",
     "insights", "security", "faq", "contact", "locations", "branches",
@@ -184,6 +185,11 @@ class AutopilotDiscoveryService:
     @staticmethod
     def _normalize(value: str) -> str:
         return re.sub(r"\s+", " ", (value or "").strip()).lower()
+
+    @classmethod
+    def _navigation_label(cls, label: str) -> str:
+        normalized = _TAB_POSITION.sub("", cls._normalize(label)).strip()
+        return repeated_primary_tab_name(normalized) or normalized
 
     @classmethod
     def _single_dismissal_alert(cls, root: ET.Element) -> Optional[ET.Element]:
@@ -961,8 +967,7 @@ class AutopilotDiscoveryService:
         haystack = " ".join(
             [label, attrs.get("text", ""), attrs.get("label", ""), attrs.get("name", ""), attrs.get("content-desc", ""), attrs.get("resource-id", ""), attrs.get("identifier", "")]
         ).lower().replace("_", " ").replace("-", " ")
-        normalized = cls._normalize(label)
-        normalized = _TAB_POSITION.sub("", normalized).strip()
+        normalized = cls._navigation_label(label)
         # Section tabs such as Investments remain ordinary read-only navigation.
         # Exact transaction entry labels are review-only and traversed only when
         # the user asks Autopilot to map transaction journeys.
@@ -1220,7 +1225,11 @@ class AutopilotDiscoveryService:
     @classmethod
     def _active_tab_labels(cls, controls: Iterable[DiscoveredControl]) -> tuple[str, ...]:
         labels = (cls._normalize(item.semantic_label) for item in controls if item.selected)
-        return tuple(sorted(label for label in labels if _TAB_POSITION.search(label)))
+        return tuple(sorted(label for label in labels if cls._is_observed_tab_label(label)))
+
+    @classmethod
+    def _is_observed_tab_label(cls, label: str) -> bool:
+        return bool(_TAB_POSITION.search(cls._normalize(label))) or repeated_primary_tab_name(label) is not None
 
     @classmethod
     def _wait_for_tab_selection(cls, driver: Any, label: str, *, timeout_seconds: float = 8.0) -> bool:
@@ -1355,9 +1364,7 @@ class AutopilotDiscoveryService:
 
     @classmethod
     def _is_transaction_navigation_entry(cls, label: str) -> bool:
-        normalized = cls._normalize(label)
-        normalized = _TAB_POSITION.sub("", normalized).strip()
-        return normalized in _TRANSACTION_NAVIGATION_TERMS
+        return cls._navigation_label(label) in _TRANSACTION_NAVIGATION_TERMS
 
     @classmethod
     def _is_transaction_progress_control(cls, label: str) -> bool:
@@ -1432,7 +1439,7 @@ class AutopilotDiscoveryService:
             label = cls._normalize(control.semantic_label)
             if include_transaction_journeys and cls._is_transaction_navigation_entry(label):
                 return 0
-            if _TAB_POSITION.search(label):
+            if cls._is_observed_tab_label(label):
                 return 3 if control.selected or label in visited_tabs else 1
             return 2
 
@@ -2081,16 +2088,35 @@ class AutopilotDiscoveryService:
     @classmethod
     def _can_reopen_observed_control(
         cls, control: Optional[DiscoveredControl], *, verified_uat: bool = False,
+        include_transaction_journeys: bool = False,
     ) -> bool:
-        if (
-            control is None or not control.clickable or cls._is_auth_entry_control(control.semantic_label)
-            or _SUBMISSION_LABEL.match(cls._normalize(control.semantic_label))
-        ):
+        if control is None or not control.clickable or cls._is_auth_entry_control(control.semantic_label):
+            return False
+        label = control.semantic_label
+        transaction_entry = include_transaction_journeys and cls._is_transaction_navigation_entry(label)
+        if _SUBMISSION_LABEL.match(cls._normalize(label)) and not transaction_entry:
             return False
         return bool(cls._eligible_navigation_controls(
             [control], set(), transaction_context=True,
-            include_transaction_journeys=verified_uat, explore_named_uat_controls=verified_uat,
+            include_transaction_journeys=include_transaction_journeys or verified_uat,
+            explore_named_uat_controls=verified_uat,
         ))
+
+    @staticmethod
+    def observed_back_destination(discovery: AutopilotDiscoveryResult, screen_id: str, control_id: str) -> Optional[str]:
+        destinations = {
+            edge.to_screen_id for edge in discovery.transitions
+            if edge.from_screen_id == screen_id and edge.to_screen_id != screen_id
+            and (edge.action == "back" or edge.action == "tap" and edge.control_id == control_id)
+            and not edge.prompt_path
+        }
+        if not destinations:
+            destinations = {
+                edge.from_screen_id for edge in discovery.transitions
+                if edge.to_screen_id == screen_id and edge.from_screen_id != screen_id
+                and edge.action == "tap" and not edge.prompt_path
+            }
+        return next(iter(destinations)) if len(destinations) == 1 else None
 
     @classmethod
     def _saved_navigation_routes(
@@ -2099,6 +2125,7 @@ class AutopilotDiscoveryService:
         transitions: Iterable[DiscoveredTransition],
         *,
         verified_uat: bool = False,
+        include_transaction_journeys: bool = False,
     ) -> dict[str, list[DiscoveredTransition]]:
         """Find recorded navigation that can be used to reach unfinished screens."""
         routes: dict[str, list[DiscoveredTransition]] = defaultdict(list)
@@ -2118,7 +2145,9 @@ class AutopilotDiscoveryService:
                 continue
             if edge.action == "tap":
                 control = next((item for item in source.controls if item.control_id == edge.control_id), None)
-                if not cls._can_reopen_observed_control(control, verified_uat=verified_uat):
+                if not cls._can_reopen_observed_control(
+                    control, verified_uat=verified_uat, include_transaction_journeys=include_transaction_journeys,
+                ):
                     continue
             routes[source.screen_id].append(edge)
         return routes
@@ -2553,6 +2582,7 @@ class AutopilotDiscoveryService:
             route_screens = {screen.screen_id: screen for screen in screens}
             routes = self._saved_navigation_routes(
                 route_screens, transitions, verified_uat=explore_named_uat_controls,
+                include_transaction_journeys=request.include_transaction_journeys,
             )
             visited_by_screen: dict[str, set[str]] = defaultdict(set)
             for screen_id, control_id in visited_edges:
@@ -3886,12 +3916,13 @@ class AutopilotDiscoveryService:
                                     route_control = next(item for item in current.controls if item.control_id == saved_hop.control_id)
                                     if not self._can_reopen_observed_control(
                                         route_control, verified_uat=explore_named_uat_controls,
+                                        include_transaction_journeys=request.include_transaction_journeys,
                                     ):
                                         raise LookupError("The observed route control is unavailable.")
                                     route_element = self._find_discovered_element(driver, route_control, AppiumBy)
                                     actions_attempted += 1
                                     route_element.click()
-                                    if _TAB_POSITION.search(self._normalize(route_control.semantic_label)):
+                                    if self._is_observed_tab_label(route_control.semantic_label) and self._active_tab_labels(current.controls):
                                         self._wait_for_tab_selection(driver, route_control.semantic_label)
                                     else:
                                         time.sleep(1.2)
@@ -3994,7 +4025,7 @@ class AutopilotDiscoveryService:
                         element = self._find_discovered_element(driver, control, AppiumBy)
                         element.click()
                         actions_attempted += 1
-                        if _TAB_POSITION.search(self._normalize(control.semantic_label)):
+                        if self._is_observed_tab_label(control.semantic_label) and self._active_tab_labels(current.controls):
                             self._wait_for_tab_selection(driver, control.semantic_label)
                         else:
                             time.sleep(1.2)

@@ -747,6 +747,33 @@ def test_sign_in_wait_ignores_rejection_already_visible_before_retry(monkeypatch
     assert choice is None
 
 
+def test_sign_in_wait_verifies_the_landing_when_no_tab_is_marked_selected(monkeypatch):
+    service = AutopilotSuiteService(Settings(), prototype=object())
+    driver = _Driver()
+    loading = '<hierarchy><node class="android.widget.TextView" text="Loading" /></hierarchy>'
+    driver.page_source = '<hierarchy><node class="android.view.View" content-desc="Send Money" /></hierarchy>'
+    landing = DiscoveredScreen(screen_id="home", fingerprint="home")
+    transition = DiscoveredTransition(
+        from_screen_id="login", to_screen_id=landing.screen_id, control_id="login", control_label="Login",
+    )
+    monkeypatch.setattr("app.services.autopilot_suite.time.sleep", lambda _seconds: None)
+    checked_sources = []
+
+    def identify_screen(_driver, _discovery, _package, *, page_source):
+        checked_sources.append(page_source)
+        return landing if page_source == driver.page_source else None
+
+    monkeypatch.setattr(service, "_identify_discovered_screen", identify_screen)
+
+    settled, choice = service._settle_authenticated_tabs(
+        driver, None, transition, loading, (), "android", {}, landing=landing,
+    )
+
+    assert checked_sources == [loading, driver.page_source]
+    assert settled == driver.page_source
+    assert choice is None
+
+
 def test_suite_interpreter_tries_only_observed_locator_fallbacks(tmp_path, monkeypatch):
     service = AutopilotSuiteService(Settings(), prototype=object())
 
@@ -3477,7 +3504,17 @@ def test_identify_discovered_screen_uses_unique_observed_token_for_sparse_hierar
     assert screen.screen_id == "screen-root"
 
 
-def test_suite_prompt_choice_uses_observed_locator_fallback(tmp_path):
+@pytest.mark.parametrize("needs_gesture", [False, True])
+def test_suite_prompt_choice_uses_observed_locator_fallback(tmp_path, monkeypatch, needs_gesture):
+    elapsed = 0.0
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr("app.services.autopilot_suite.time.monotonic", lambda: elapsed)
+    monkeypatch.setattr("app.services.autopilot_suite.time.sleep", advance)
+
     class PromptFallbackDriver(_Driver):
         def __init__(self):
             super().__init__()
@@ -3495,18 +3532,28 @@ def test_suite_prompt_choice_uses_observed_locator_fallback(tmp_path):
                 '</node></hierarchy>'
             )
             self.fallback_element = self._choice_element()
+            self.permission_gestures = []
+
+        def dismiss_permission(self):
+            self.current_activity = ".MainActivity"
+            self.current_package = "com.qtx.demo"
+            self.page_source = '<hierarchy><node package="com.qtx.demo" text="Home" /></hierarchy>'
+
+        def execute_script(self, script, args=None):
+            assert script == "mobile: clickGesture"
+            self.permission_gestures.append(args)
+            self.dismiss_permission()
 
         def _choice_element(self):
             driver = self
 
             class PromptChoice(_Element):
+                id = "observed-deny"
+
                 def click(inner_self):
                     super(PromptChoice, inner_self).click()
-                    driver.current_activity = ".MainActivity"
-                    driver.current_package = "com.qtx.demo"
-                    driver.page_source = (
-                        '<hierarchy><node package="com.qtx.demo" text="Home" /></hierarchy>'
-                    )
+                    if not needs_gesture:
+                        driver.dismiss_permission()
 
             return PromptChoice()
 
@@ -3550,6 +3597,7 @@ def test_suite_prompt_choice_uses_observed_locator_fallback(tmp_path):
     ]
     assert driver.fallback_element.clicked is True
     assert evidence["actions"][0]["mechanism"] == "observed_prompt_choice:deny"
+    assert driver.permission_gestures == ([{"elementId": "observed-deny"}] if needs_gesture else [])
 
 def test_suite_confirmation_assertion_passes_only_when_observed_screen_changes(tmp_path, monkeypatch):
     monkeypatch.setattr("app.services.autopilot_suite.time.sleep", lambda _seconds: None)
