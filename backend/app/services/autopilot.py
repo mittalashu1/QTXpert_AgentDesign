@@ -1378,6 +1378,7 @@ class AutopilotPrototypeService:
             updated_at=job.get("updated_at", job["created_at"]),
             context=str(job.get("context", "")),
             saved_run_instructions=saved_instructions,
+            test_data_selection=setup_snapshot.get("test_data_selection") if isinstance(setup_snapshot, dict) else None,
             profile_context=profile_context,
             document_asset_ids=document_asset_ids,
             document_analysis_run_id=document_analysis_run_id,
@@ -1810,11 +1811,12 @@ class AutopilotPrototypeService:
         else:
             metadata = await asyncio.to_thread(self._analyze_apk_sync, Path(job["apk_path"]))
         check_stop_requested()
-        await self.update_job(job_id, status="analyzing", stage="designing_tests", progress=65)
+        await self.update_job(job_id, status="analyzing", stage="reviewing_scope", progress=45)
         deterministic_tests = self._build_deterministic_tests(metadata)
         deterministic_tests = self._filter_tests_for_requested_scope(deterministic_tests, context_text)
         confirmed = business_context(AutopilotBusinessAnswer.model_validate(item) for item in setup.get("business_answers") or [])
         planning_context = f"{context_text[:5200]}\n\nConfirmed business outcomes\n{confirmed}" if confirmed else context_text
+        await self.update_job(job_id, status="analyzing", stage="designing_tests", progress=65)
         enrichment = await self._enrich_with_ai(metadata, planning_context)
         check_stop_requested()
         ai_enrichment_used = bool(enrichment.pop("_ai_used", False))
@@ -2789,12 +2791,13 @@ class AutopilotPrototypeService:
                 id="QT-AUTO-FUNC-001",
                 suite="Functional · Positive",
                 bucket="functional_positive",
-                title="Safe entry and navigation baseline",
+                title="Open the app and check the first usable screen",
+                journey="App startup",
                 priority="critical",
-                objective="Verify that the app can enter a stable foreground state and follow only the safe navigation controls observed at runtime.",
-                steps=["Launch application", "Capture the first readable screen", "Discover safe navigation controls", "Exercise observed read-only navigation"],
-                expected=["The app reaches a stable screen", "Observed safe navigation remains responsive", "No business or authentication workflow is assumed without runtime evidence"],
-                dependency="Runtime screen discovery is required before screen-level locators or business journeys are emitted.",
+                objective="Verify that the app opens and responds to its first available action.",
+                steps=["Launch the app", "Check that the first screen is readable", "Try an available entry action observed during discovery"],
+                expected=["The first screen is visible and responsive", "The observed entry action opens the next screen or shows its expected prompt"],
+                dependency="Run discovery to find the first screen and its entry action.",
                 evidence_required=["launch screenshot", "UI hierarchy", "navigation evidence"],
             ),
             AutopilotTest(

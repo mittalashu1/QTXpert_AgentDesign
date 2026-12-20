@@ -5,7 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.schemas.autopilot import AutopilotExecutionMode, AutopilotInitialInput
+from app.schemas.autopilot import AutopilotExecutionMode, AutopilotInitialInput, AutopilotTestDataSelection
 
 
 class UploadedAssetOut(BaseModel):
@@ -29,6 +29,7 @@ class UploadedAssetOut(BaseModel):
 
 class ReuseUploadedAssetRequest(BaseModel):
     upload_id: UUID
+    target_kind: Optional[Literal["android", "ios"]] = None
     context: str = Field(default="", max_length=8000)
     run_instructions: Any = Field(default=None, repr=False, exclude=True)
     profile_id: str = Field(default="uae_fintech", max_length=80)
@@ -36,6 +37,7 @@ class ReuseUploadedAssetRequest(BaseModel):
     initial_inputs: list[AutopilotInitialInput] = Field(default_factory=list, max_length=50)
     save_initial_inputs_for_reuse: bool = True
     reuse_existing_test_data: bool = True
+    test_data_selection: Optional[AutopilotTestDataSelection] = None
     safe_authentication_approved: bool = False
     execution_mode: AutopilotExecutionMode = "functional"
     # Optional project documentation to reuse as analysis context. ``None``

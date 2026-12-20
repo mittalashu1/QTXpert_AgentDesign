@@ -33,7 +33,7 @@ from app.schemas.autopilot import (
 )
 from app.services.autopilot_field_probes import visible_copy_issue
 from app.services.autopilot import AutopilotPrototypeService
-from app.services.autopilot_stop import stop_requested
+from app.services.autopilot_stop import record_discovered_screens, stop_requested
 from app.services.appium_compat import ProviderLifecycleUnavailable
 from app.services.autopilot_instructions import is_transit, matches_module, route_path, scope_allows_navigation
 from app.services.autopilot_labels import observed_journey_label, observed_page_label
@@ -552,6 +552,7 @@ class AutopilotWebService:
                     controls=controls,
                 )
                 screens.append(screen)
+                record_discovered_screens(screens)
                 link_targets[screen_id] = page_links
                 return screen, False
 

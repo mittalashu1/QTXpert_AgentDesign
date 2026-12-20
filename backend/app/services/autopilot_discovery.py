@@ -33,7 +33,7 @@ from app.schemas.autopilot import (
 )
 from app.services.autopilot_field_probes import requires_seeded_value, visible_copy_issue
 from app.services.autopilot import AutopilotPrototypeService
-from app.services.autopilot_stop import stop_requested
+from app.services.autopilot_stop import record_discovered_screens, stop_requested
 from app.services.appium_compat import (
     AndroidDeviceDisconnected,
     activate_verified_target_surface,
@@ -2958,6 +2958,7 @@ class AutopilotDiscoveryService:
                     request.scope_modules, screen.page_label, screen.title, screen.journey,
                 )
             screens.append(screen)
+            record_discovered_screens(screens)
             seen_fingerprints[fp] = screen_id
             if pending_prompt_outcomes:
                 for prompt, choice_key in pending_prompt_outcomes:
