@@ -899,8 +899,8 @@ def test_mobile_tab_labels_and_observed_transaction_routes_can_be_reopened():
     )
     ordinary = AutopilotDiscoveryService._eligible_navigation_controls(controls, set())
     full = AutopilotDiscoveryService._eligible_navigation_controls(controls, set(), include_transaction_journeys=True)
-    assert {control.semantic_label.splitlines()[0] for control in ordinary} == {"Home", "Cards"}
-    assert {control.semantic_label.splitlines()[0] for control in full} == {"Home", "Cards", "Send Money", "Utilities"}
+    assert {control.semantic_label for control in ordinary} == {"Home Home", "Cards Cards"}
+    assert {control.semantic_label for control in full} == {"Home Home", "Cards Cards", "Send Money", "Utilities"}
     assert AutopilotDiscoveryService._active_tab_labels(controls) == ("home home",)
 
     entry = next(control for control in full if control.semantic_label == "Send Money")
