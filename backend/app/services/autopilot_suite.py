@@ -34,6 +34,7 @@ from app.services.autopilot import AutopilotPrototypeService
 from app.services.autopilot_stop import check_stop_requested, stop_requested as operator_stop_requested
 from app.services.appium_compat import (
     activate_verified_target_surface,
+    android_launcher_package,
     enter_observed_text,
     ProviderLifecycleUnavailable,
     expected_package_state,
@@ -1884,6 +1885,8 @@ class AutopilotSuiteService:
                     if has_prompt_step:
                         prompt_case_count += 1
                     case_source = safe_page_source(driver)
+                    if is_local_android and package and test_index > 0 and not has_prompt_step:
+                        case_source = self._recover_local_app_foreground(driver, package, activity_hint, case_source)
                     if local_replayable_prompt_ids and not has_prompt_step:
                         entry_prompt_id = AutopilotDiscoveryService._runtime_prompt_fingerprint(
                             driver, case_source, request.target_kind,
@@ -2151,6 +2154,17 @@ class AutopilotSuiteService:
         )
         if not ready:
             raise ProviderLifecycleUnavailable(reason)
+
+    def _recover_local_app_foreground(
+        self, driver, package: str, activity: str | None, page_source: str,
+    ) -> str:
+        if not android_launcher_package(page_source):
+            return page_source
+        self._activate_application(
+            driver, package, activity, force_launch=True, preserve_known_system_prompt=True,
+        )
+        _LOGGER.info("autopilot_stage=reopen_from_android_launcher outcome=ready")
+        return safe_page_source(driver)
 
     @staticmethod
     def _reset_device_farm_prompt_state(
@@ -3081,8 +3095,13 @@ class AutopilotSuiteService:
                             restore_parent(screen.screen_id)
                             continue
                     reached = self._identify_discovered_screen(driver, discovery, package)
-                    if reached is None or reached.screen_id == screen.screen_id:
-                        restore_parent(screen.screen_id)
+                    if reached is None:
+                        if restore_parent(screen.screen_id) is None:
+                            return None
+                        continue
+                    if reached.screen_id == screen.screen_id:
+                        # A tap that left the current page in place does not
+                        # require Back, which could exit at the Android root.
                         continue
                     edge = {
                         "from_screen": screen.screen_id,
