@@ -2685,7 +2685,9 @@ class AutopilotSuiteService:
             source = screens[source_id]
             credential_screen = bool(AutopilotDiscoveryService._credential_controls(source))
             auth_submit = (
-                AutopilotDiscoveryService._auth_submit_control(source.controls)
+                AutopilotDiscoveryService._auth_submit_control(
+                    source.controls, include_disabled=allow_authentication and discovery.target_kind == "android",
+                )
                 if credential_screen
                 else None
             )
@@ -2737,13 +2739,16 @@ class AutopilotSuiteService:
                 )
                 if (
                     control is None
-                    or not control.enabled
+                    # Replaying this recorded credential form fills its fields
+                    # and revalidates the live submit before it can be tapped.
+                    or not control.enabled and not is_authentication_submit
                     or control.input_capable
                     or (control.risk != "safe" and not is_transaction_entry)
                     or credential_screen
                     and not (allow_authentication and is_authentication_submit)
                     or not credential_screen
                     and not control.clickable
+                    and not AutopilotDiscoveryService._is_auth_entry_control(control.semantic_label)
                 ):
                     continue
                 next_path = path + [(transition, control)]
@@ -3599,9 +3604,9 @@ class AutopilotSuiteService:
                         f"The observed navigation control {route_label} is no longer available. "
                         "The case was not attempted."
                     )
-                if password_follow_up:
+                if authentication_replayed:
                     AutopilotDiscoveryService._submit_observed_auth(
-                        driver, route_control, element, target_kind, password_follow_up=True,
+                        driver, route_control, element, target_kind, password_follow_up=password_follow_up,
                     )
                 else:
                     element.click()

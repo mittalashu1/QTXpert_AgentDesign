@@ -2015,10 +2015,12 @@ def test_suite_safe_route_will_not_submit_authentication_controls():
     assert service._safe_discovery_path(discovery, auth.screen_id, landing.screen_id) is None
 
 
-def test_suite_can_include_observed_authentication_edge_only_when_enabled():
+@pytest.mark.parametrize("initially_disabled", [False, True])
+def test_suite_can_include_observed_authentication_edge_only_when_approved(initially_disabled):
     service = AutopilotSuiteService(Settings(), prototype=object())
     discovery = _navigation_discovery()
     auth = discovery.screens[1]
+    auth.controls[-1].enabled = not initially_disabled
     landing = _observed_screen("screen-home", [
         DiscoveredControl(
             control_id="home",

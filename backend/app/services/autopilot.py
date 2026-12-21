@@ -25,6 +25,7 @@ import time
 import uuid
 import weakref
 import zipfile
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
@@ -3219,15 +3220,24 @@ class AutopilotPrototypeService:
                     or matches_module(analysis.scope_modules, control.semantic_label)
                 )
             ]
-            named_controls = [control for control in controls if cls._is_runtime_assertion_anchor(control)]
+            label_counts = Counter(
+                AutopilotDiscoveryService._normalize(control.semantic_label)
+                for control in screen.controls if control.enabled and control.locators
+            )
+            named_controls = [
+                control for control in controls
+                if cls._is_runtime_assertion_anchor(control)
+                and label_counts[AutopilotDiscoveryService._normalize(control.semantic_label)] == 1
+            ]
             anchor = next(
                 (control for control in named_controls if control.class_name != "h1"),
                 named_controls[0] if named_controls else None,
             )
-            if AutopilotDiscoveryService._has_signed_in_account_evidence(screen):
+            if discovery.target_kind == "android":
                 anchor = next(
                     (control for control in named_controls
-                     if AutopilotDiscoveryService._is_transaction_navigation_entry(control.semantic_label)),
+                     if not control.input_capable
+                     and AutopilotDiscoveryService._is_transaction_navigation_entry(control.semantic_label)),
                     anchor,
                 )
             anchor_label = anchor.semantic_label if anchor else None
