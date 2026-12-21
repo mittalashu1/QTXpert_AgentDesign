@@ -701,6 +701,44 @@ def test_runtime_discovery_expands_cases_from_observed_controls(tmp_path):
     assert any("Runtime Discovery refreshed" in item for item in expanded.analysis_basis)
 
 
+@pytest.mark.parametrize("observed_labels, expected", [
+    (["Hi", "Test Customer", "Send Money"], "Send Money"),
+    (["Login", "Login", "Enter your password to continue"], "Enter your password to continue"),
+])
+def test_android_runtime_page_assertions_use_stable_unique_labels(tmp_path, observed_labels, expected):
+    service = _service(tmp_path)
+    analysis = AutopilotAnalysis(
+        job_id="77777777-7777-7777-7777-777777777777",
+        filename="example.apk",
+        sha256="7" * 64,
+        tests=service._build_deterministic_tests({"permissions": []}),
+    )
+    discovery = AutopilotDiscoveryResult(
+        job_id=analysis.job_id,
+        status="completed",
+        provider="appium",
+        started_at="2026-09-05T00:00:00+00:00",
+        finished_at="2026-09-05T00:00:05+00:00",
+        duration_seconds=5,
+        device_name="Android",
+        screens=[DiscoveredScreen(
+            screen_id="screen-001", fingerprint="a" * 64,
+            controls=[
+                DiscoveredControl(
+                    control_id=str(index), semantic_label=label, class_name="android.view.View",
+                    locators=[DiscoveryLocator(strategy="accessibility_id", value=label, confidence=0.99)],
+                )
+                for index, label in enumerate(observed_labels)
+            ],
+        )],
+    )
+
+    result = service.expand_discovered_coverage(analysis, discovery)
+
+    page_case = next(test for test in result.tests if test.id.startswith("QT-RUNTIME-PAGE-"))
+    assert page_case.steps[-1] == f"Verify {expected}"
+
+
 @pytest.mark.parametrize("recorded_duplicate", [False, True])
 def test_runtime_discovery_back_case_targets_unique_observed_predecessor(tmp_path, recorded_duplicate):
     service = _service(tmp_path)

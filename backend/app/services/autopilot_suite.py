@@ -2685,7 +2685,9 @@ class AutopilotSuiteService:
             source = screens[source_id]
             credential_screen = bool(AutopilotDiscoveryService._credential_controls(source))
             auth_submit = (
-                AutopilotDiscoveryService._auth_submit_control(source.controls)
+                AutopilotDiscoveryService._auth_submit_control(
+                    source.controls, include_disabled=allow_authentication and discovery.target_kind == "android",
+                )
                 if credential_screen
                 else None
             )
@@ -2737,13 +2739,16 @@ class AutopilotSuiteService:
                 )
                 if (
                     control is None
-                    or not control.enabled
+                    # Replaying this recorded credential form fills its fields
+                    # and revalidates the live submit before it can be tapped.
+                    or not control.enabled and not is_authentication_submit
                     or control.input_capable
                     or (control.risk != "safe" and not is_transaction_entry)
                     or credential_screen
                     and not (allow_authentication and is_authentication_submit)
                     or not credential_screen
                     and not control.clickable
+                    and not AutopilotDiscoveryService._is_auth_entry_control(control.semantic_label)
                 ):
                     continue
                 next_path = path + [(transition, control)]
@@ -3599,18 +3604,27 @@ class AutopilotSuiteService:
                         f"The observed navigation control {route_label} is no longer available. "
                         "The case was not attempted."
                     )
-                if password_follow_up:
+                if authentication_replayed:
                     AutopilotDiscoveryService._submit_observed_auth(
-                        driver, route_control, element, target_kind, password_follow_up=True,
+                        driver, route_control, element, target_kind, password_follow_up=password_follow_up,
                     )
                 else:
                     element.click()
             target_screen = next(
                 screen for screen in discovery.screens if screen.screen_id == transition.to_screen_id
             )
+            may_resume_after_login = (
+                allow_recovery and package and target_kind == "android"
+                and target_screen.screen_id != target.screen_id
+                and route_control is not None
+                and AutopilotDiscoveryService._is_auth_entry_control(route_control.semantic_label)
+                and (self._is_transient_launch_surface(target_screen)
+                     or AutopilotDiscoveryService._looks_like_loading_screen(target_screen))
+            )
             reached = None
             same_auth_screen_polls = 0
             applied_confirmation = None
+            resumed_route = False
             step_deadline = time.monotonic() + (60.0 if authentication_replayed else 8.0)
             while time.monotonic() < step_deadline:
                 page_source = safe_page_source(driver)
@@ -3643,6 +3657,21 @@ class AutopilotSuiteService:
                 reached = self._identify_discovered_screen(driver, discovery, package)
                 if reached is not None and reached.screen_id == target_screen.screen_id:
                     break
+                if (
+                    may_resume_after_login and reached is not None and reached.screen_id != transition.from_screen_id
+                    and not self._is_transient_launch_surface(reached)
+                    and not AutopilotDiscoveryService._is_session_timeout(reached)
+                    and (not authentication_replayed or not self._screen_has_credential_fields(reached))
+                    and not AutopilotDiscoveryService._runtime_prompt_kind(driver, page_source, target_kind)
+                    and self._safe_discovery_path(
+                        discovery, reached.screen_id, target.screen_id,
+                        allow_authentication=authentication_approved, allow_transaction_entries=allow_transaction_entries,
+                    ) is not None
+                ):
+                    # A fresh sign-in can arrive directly at a verified screen
+                    # without exposing the transient pane recorded on discovery.
+                    resumed_route = True
+                    break
                 if authentication_replayed:
                     if reached is not None and reached.screen_id == transition.from_screen_id:
                         same_auth_screen_polls += 1
@@ -3655,14 +3684,14 @@ class AutopilotSuiteService:
                     else:
                         same_auth_screen_polls = 0
                 time.sleep(0.5)
-            if reached is None or reached.screen_id != target_screen.screen_id:
+            if reached is None or (reached.screen_id != target_screen.screen_id and not resumed_route):
                 raise ProviderLifecycleUnavailable(
                     f"Observed navigation via {route_label} did not reach "
                     f"{target_screen.page_label or target_screen.screen_id}. The case was stopped safely."
                 )
             navigation_item = {
                 "from_screen": transition.from_screen_id,
-                "to_screen": transition.to_screen_id,
+                "to_screen": reached.screen_id,
                 "control": route_label,
             }
             if authentication_replayed:
@@ -3670,6 +3699,12 @@ class AutopilotSuiteService:
             if applied_confirmation:
                 navigation_item["prompt_choice"] = applied_confirmation
             navigation.append(navigation_item)
+            if resumed_route:
+                return [*navigation, *self._prepare_test_screen(
+                    driver, test, discovery, package, target_kind,
+                    transient_launch_settle_attempted, transient_launch_recovery_attempted, input_values,
+                    allow_transaction_entries=allow_transaction_entries, allow_recovery=False,
+                )]
         if has_locator and not self._step_locator_available(driver, entry_step, locator_map):
             raise ProviderLifecycleUnavailable(
                 f"Autopilot reached {target.page_label or target.screen_id}, but the case's observed "

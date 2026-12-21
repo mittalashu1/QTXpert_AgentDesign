@@ -1362,6 +1362,36 @@ def test_suite_replays_only_observed_safe_route_to_case_screen(tmp_path):
     assert driver.page_source == driver.auth_source
 
 
+def test_suite_resumes_from_observed_screen_when_login_skips_loading(monkeypatch):
+    service = AutopilotSuiteService(Settings(), prototype=object())
+    discovery = _navigation_discovery()
+    start, auth = discovery.screens
+    start.controls[0].semantic_label = "Login"
+    loading = _observed_screen("screen-loading", [
+        DiscoveredControl(control_id="loading", semantic_label="ImageView", class_name="android.widget.ImageView"),
+    ])
+    discovery.screens.append(loading)
+    discovery.transitions[0].to_screen_id = loading.screen_id
+    discovery.transitions[0].control_label = "Login"
+    discovery.transitions.append(DiscoveredTransition(
+        from_screen_id=loading.screen_id, to_screen_id=auth.screen_id,
+        action="scroll", control_id="observed-scroll", control_label="Scroll down",
+    ))
+    driver = _RouteDriver()
+    monkeypatch.setattr(service, "_identify_discovered_screen", lambda *_args: auth if driver.navigation_clicks else start)
+    test = _test_ir([
+        QTXIRStep(
+            action="assert_visible", description="Verify User ID", target="User ID", screen_id=auth.screen_id,
+            locator_strategy="id", locator_value="com.qtx.demo:id/user_id", locator_confidence=0.98,
+        ),
+    ])
+
+    navigation = service._prepare_test_screen(driver, test, discovery, "com.qtx.demo")
+
+    assert navigation == [{"from_screen": start.screen_id, "to_screen": auth.screen_id, "control": "Login"}]
+    assert driver.navigation_clicks == 1
+
+
 def test_suite_waits_briefly_for_sparse_launch_screen_to_settle(monkeypatch):
     service = AutopilotSuiteService(Settings(), prototype=object())
     discovery = _navigation_discovery()
@@ -2015,10 +2045,12 @@ def test_suite_safe_route_will_not_submit_authentication_controls():
     assert service._safe_discovery_path(discovery, auth.screen_id, landing.screen_id) is None
 
 
-def test_suite_can_include_observed_authentication_edge_only_when_enabled():
+@pytest.mark.parametrize("initially_disabled", [False, True])
+def test_suite_can_include_observed_authentication_edge_only_when_approved(initially_disabled):
     service = AutopilotSuiteService(Settings(), prototype=object())
     discovery = _navigation_discovery()
     auth = discovery.screens[1]
+    auth.controls[-1].enabled = not initially_disabled
     landing = _observed_screen("screen-home", [
         DiscoveredControl(
             control_id="home",
