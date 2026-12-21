@@ -174,6 +174,49 @@ class LocalRunnerProtocolTests(unittest.TestCase):
         self.assertEqual([answer["command_id"] for answer in acknowledged], ["first", "first", "second", "second"])
         self.assertEqual(acknowledged[0], acknowledged[1])
 
+    def test_screenshot_upload_failure_keeps_the_device_session(self):
+        screenshot = {"command_id": "image", "name": "screenshot", "params": {}}
+        source = {"command_id": "hierarchy", "name": "getPageSource", "params": {}}
+        manifest = {
+            "session_id": "session", "device_name": "usb-device",
+            "package_name": "com.example.app", "app_sha256": "a" * 64,
+        }
+
+        for failure in ("write timeout", "payload too large"):
+            with self.subTest(failure=failure):
+                commands = iter([screenshot, screenshot, source, None])
+                replies = []
+
+                def relay(request):
+                    if request.url.path.endswith("/next"):
+                        command = next(commands)
+                        return httpx.Response(200, json=command) if command else httpx.Response(409)
+                    payload = json.loads(request.content)
+                    reply = json.loads(payload["response_json"])
+                    replies.append((payload["command_id"], reply))
+                    if reply.get("value") == "screenshot bytes":
+                        if failure == "write timeout":
+                            raise httpx.WriteTimeout("Screenshot could not be sent.", request=request)
+                        return httpx.Response(413)
+                    return httpx.Response(409 if len(replies) == 2 else 204)
+
+                with httpx.Client(transport=httpx.MockTransport(relay)) as client, patch(
+                    "autopilot_android.AndroidSession",
+                ) as native:
+                    session = native.return_value
+                    session.execute.side_effect = [{"value": "screenshot bytes"}, {"value": "<hierarchy />"}]
+                    run_session(
+                        client, "https://design.example/autopilot", {}, manifest,
+                        "http://127.0.0.1:4723", None, None, adb="adb",
+                    )
+                    self.assertEqual(session.execute.call_args_list, [
+                        call("screenshot", {}), call("getPageSource", {}),
+                    ])
+                self.assertEqual([command_id for command_id, _ in replies], ["image", "image", "image", "hierarchy"])
+                self.assertEqual(replies[1], replies[2])
+                self.assertEqual(replies[1][1]["status"], "unknown error")
+                self.assertEqual(replies[-1][1], {"value": "<hierarchy />"})
+
     def test_android_runner_accepts_appium_clear_as_well_as_selenium_clear(self):
         manifest = {"device_name": "usb-device", "package_name": "com.example.app", "app_sha256": "a" * 64}
         session = AndroidSession(MagicMock(), manifest, Path("app.apk"), "adb")
