@@ -108,6 +108,14 @@ def _hierarchy_packages(page_source: str) -> list[str]:
     return result
 
 
+def android_launcher_package(page_source: str) -> Optional[str]:
+    """Identify the Android home screen in an observed native hierarchy."""
+    return next(
+        (package for package in _hierarchy_packages(page_source) if package.casefold() in _ANDROID_LAUNCHER_PACKAGES),
+        None,
+    )
+
+
 def observed_app_identity(driver: Any, *, page_source: Optional[str] = None) -> dict[str, Any]:
     """Resolve identity without falling back to an analysis hint.
 
@@ -296,10 +304,7 @@ def validate_target_surface(
         )
     non_system = [item for item in packages if not _is_system_package(item)]
     labels = [str(item or "").strip().casefold() for item in (control_labels or []) if str(item or "").strip()]
-    launcher_package = next(
-        (item for item in packages if item.strip().casefold() in _ANDROID_LAUNCHER_PACKAGES),
-        None,
-    )
+    launcher_package = android_launcher_package(hierarchy)
     system_only_labels = bool(labels) and all(
         any(marker in label for marker in _SYSTEM_SURFACE_MARKERS)
         for label in labels

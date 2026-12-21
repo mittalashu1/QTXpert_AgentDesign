@@ -1362,6 +1362,53 @@ def test_suite_replays_only_observed_safe_route_to_case_screen(tmp_path):
     assert driver.page_source == driver.auth_source
 
 
+@pytest.mark.parametrize("foreground, reopens", [
+    ("com.android.launcher3", True),
+    ("com.google.android.permissioncontroller", False),
+    ("com.qtx.demo", False),
+])
+def test_local_case_recovers_from_android_home_only(monkeypatch, foreground, reopens):
+    service = AutopilotSuiteService(Settings(), prototype=object())
+    driver = _Driver()
+    observed = f'<hierarchy><node package="{foreground}" /></hierarchy>'
+    restored = '<hierarchy><node package="com.qtx.demo" text="Home" /></hierarchy>'
+    driver.page_source = observed
+
+    def activate(*_args, **_kwargs):
+        driver.page_source = restored
+
+    activator = Mock(side_effect=activate)
+    monkeypatch.setattr(service, "_activate_application", activator)
+
+    result = service._recover_local_app_foreground(driver, "com.qtx.demo", ".MainActivity", observed)
+
+    if reopens:
+        assert result == restored
+        activator.assert_called_once_with(
+            driver, "com.qtx.demo", ".MainActivity", force_launch=True, preserve_known_system_prompt=True,
+        )
+    else:
+        assert result == observed
+        activator.assert_not_called()
+
+
+def test_repair_live_route_does_not_back_out_after_an_unchanged_tap(monkeypatch):
+    service = AutopilotSuiteService(Settings(), prototype=object())
+    discovery = _navigation_discovery()
+    start, target = discovery.screens
+    driver = _RouteDriver()
+    click = Mock()
+    back = Mock()
+    monkeypatch.setattr(service, "_route_control_element", lambda *_args: SimpleNamespace(click=click))
+    monkeypatch.setattr(service, "_identify_discovered_screen", lambda *_args: start)
+    monkeypatch.setattr("app.services.autopilot_suite.safe_navigate_back", back)
+    monkeypatch.setattr("app.services.autopilot_suite.time.sleep", lambda *_args: None)
+
+    assert service._repair_live_route(driver, discovery, start, target, "com.qtx.demo", {}, "android") is None
+    click.assert_called_once()
+    back.assert_not_called()
+
+
 def test_suite_resumes_from_observed_screen_when_login_skips_loading(monkeypatch):
     service = AutopilotSuiteService(Settings(), prototype=object())
     discovery = _navigation_discovery()
