@@ -3174,7 +3174,8 @@ async def test_safe_suite_endpoint_rejects_stale_map_after_latest_attempt_failed
 
 
 @pytest.mark.asyncio
-async def test_safe_suite_can_retry_a_blocked_local_run_with_verified_discovery(monkeypatch):
+@pytest.mark.parametrize(("recorded_results", "test_ids"), [(0, []), (12, ["QT-BLOCKED-NAVIGATION"])])
+async def test_safe_suite_can_retry_a_blocked_local_run_with_verified_discovery(monkeypatch, recorded_results, test_ids):
     from app.api.routes import autopilot as autopilot_routes
     from app.schemas.autopilot import AutopilotSuiteRequest
 
@@ -3188,7 +3189,7 @@ async def test_safe_suite_can_retry_a_blocked_local_run_with_verified_discovery(
     job = {
         "job_id": job_id, "phase": "blocked", "target_kind": "android",
         "discovery": discovery.model_dump(mode="json"),
-        "suite_execution": {"provider": "local_runner", "status": "blocked", "executed_count": 0},
+        "suite_execution": {"provider": "local_runner", "status": "blocked", "executed_count": recorded_results},
     }
 
     class ReachedDeviceStartup(Exception):
@@ -3206,7 +3207,7 @@ async def test_safe_suite_can_retry_a_blocked_local_run_with_verified_discovery(
     monkeypatch.setattr(autopilot_routes, "_advance_suite_job_to_running", advance)
     with pytest.raises(ReachedDeviceStartup):
         await autopilot_routes.execute_autopilot_suite(
-            job_id, AutopilotSuiteRequest(provider="local_runner", device_name="usb-phone"),
+            job_id, AutopilotSuiteRequest(provider="local_runner", device_name="usb-phone", test_ids=test_ids),
             SimpleNamespace(id="owner"), Settings(), None,
         )
 

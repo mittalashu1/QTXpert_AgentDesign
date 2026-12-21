@@ -1063,6 +1063,11 @@ function SuiteExecutionResults({
                 color={test.status === "passed" ? "success" : test.status === "failed" ? "error" : "warning"} /></TableCell>
               <TableCell>
                 {issue && <Typography variant="caption" color={test.error ? "error" : "text.secondary"}>{issue}</Typography>}
+                {test.evidence?.setup_retry_reason === "android_home" && (
+                  <Typography variant="caption" display="block" color="text.secondary">
+                    Retried setup after Android Home
+                  </Typography>
+                )}
                 {test.coverage_level && <Typography variant="caption" display="block" color="text.secondary">
                   {coverageLevelLabel[test.coverage_level]}
                 </Typography>}
@@ -2763,7 +2768,8 @@ export default function AutopilotPage() {
         ? (await apiClient.get<SuiteResult | null>(`/autopilot/${jobId}/suite`, { timeout: 15000 })).data
         : null;
       const retryingLocalSuite = previousSuite?.provider === "local_runner"
-        && previousSuite.status === "blocked" && previousSuite.executed_count === 0;
+        && previousSuite.status === "blocked"
+        && (Boolean(options.testIds?.length) || previousSuite.executed_count === 0);
       const promptOnly = options.repeat?.prompt_only ?? (options.bucket === "permissions"
         && discoverySupportsPromptReplay(latestDiscovery, latestJob.analysis?.tests));
       const quick = Boolean(options.review && options.scope !== "complete" && !options.repeat && !options.testIds && coverageReview.coverage === "quick");
@@ -2777,7 +2783,7 @@ export default function AutopilotPage() {
         ?? (options.scope === "modules" ? reviewModules : []);
       const completeApp = options.scope === "complete" && !options.scopedSmoke;
       const expandCoverage = !quick && (completeApp || (modules.length > 0 && !options.repeat && !options.scopedSmoke));
-      if ((!latestDiscoveryReady && !promptOnly) || (phase === "blocked" && !retryingLocalSuite && !expandCoverage)) {
+      if (!latestDiscoveryReady && !promptOnly) {
         const reason = latestDiscovery?.last_attempt_reason
           || latestDiscovery?.target_identity_reason
           || latestDiscovery?.error
