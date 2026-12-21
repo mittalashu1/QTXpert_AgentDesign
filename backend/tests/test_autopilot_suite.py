@@ -1392,6 +1392,41 @@ def test_local_case_recovers_from_android_home_only(monkeypatch, foreground, reo
         activator.assert_not_called()
 
 
+@pytest.mark.parametrize(("foreground", "second_attempt_succeeds", "expect_retry"), [
+    ("com.android.launcher3", True, True),
+    ("com.android.launcher3", False, True),
+    ("com.qtx.demo", False, False),
+])
+def test_local_navigation_setup_retries_once_after_android_home(
+    monkeypatch, foreground, second_attempt_succeeds, expect_retry,
+):
+    service = AutopilotSuiteService(Settings(), prototype=object())
+    driver = _Driver()
+    driver.page_source = f'<hierarchy><node package="{foreground}" /></hierarchy>'
+    case = _test_ir([])
+    recovered = (case, [{"from_screen": "entry", "to_screen": "accounts", "control": "Accounts"}])
+    blocked = ProviderLifecycleUnavailable("The observed path to Accounts became unavailable.")
+    prepare = Mock(side_effect=[blocked, recovered if second_attempt_succeeds else blocked])
+    reopen = Mock()
+    monkeypatch.setattr(service, "_recover_local_app_foreground", reopen)
+    retry_evidence = {}
+
+    def prepare_case():
+        return service._prepare_local_case_with_retry(
+            driver, "com.qtx.demo", ".MainActivity", prepare, retry_evidence, None,
+        )
+
+    if second_attempt_succeeds:
+        assert prepare_case() == recovered
+    else:
+        with pytest.raises(ProviderLifecycleUnavailable, match="observed path to Accounts"):
+            prepare_case()
+
+    assert prepare.call_count == (2 if expect_retry else 1)
+    assert reopen.call_count == int(expect_retry)
+    assert retry_evidence == ({"setup_retry_reason": "android_home"} if expect_retry else {})
+
+
 def test_repair_live_route_does_not_back_out_after_an_unchanged_tap(monkeypatch):
     service = AutopilotSuiteService(Settings(), prototype=object())
     discovery = _navigation_discovery()

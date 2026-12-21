@@ -6854,7 +6854,9 @@ async def _execute_autopilot_suite(
         and isinstance(prior_suite, dict)
         and prior_suite.get("provider") == "local_runner"
         and prior_suite.get("status") == "blocked"
-        and prior_suite.get("executed_count") == 0
+        # Blocked results are counted in executed_count even if the case
+        # never reached its own steps. A selected retry may replay those cases.
+        and (bool(payload.test_ids) or prior_suite.get("executed_count") == 0)
         and _discovery_is_ready_for_cases(latest_discovery)
     )
     if phase not in SUITE_RUNNABLE_PHASES and not retrying_local_suite and discovery_for_replay is None:

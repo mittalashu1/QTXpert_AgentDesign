@@ -1663,6 +1663,7 @@ class AutopilotSuiteService:
                 evidence_dir = evidence_root / self._safe_name(test.test_id)
                 evidence_dir.mkdir(parents=True, exist_ok=True)
                 evidence: Dict[str, Any] = {}
+                setup_retry_evidence: dict[str, str] = {}
                 case_actions: list[dict[str, Any]] = []
                 setup_prompt_choices: list[dict[str, str]] = []
                 video_requested = self._is_video_case(test)
@@ -1930,20 +1931,29 @@ class AutopilotSuiteService:
                             "sign_in_setup_count": 0,
                         })
                     else:
-                        case_to_execute = self._resume_at_visible_sign_in_form(
-                            driver, test, discovery, package, request.target_kind,
-                        )
-                        setup_navigation = self._prepare_test_screen(
-                            driver,
-                            case_to_execute,
-                            discovery,
-                            package,
-                            request.target_kind,
-                            transient_launch_settle_attempted=transient_launch_settle_attempted,
-                            transient_launch_recovery_attempted=transient_launch_recovery_attempted,
-                            input_values=input_values,
-                            allow_transaction_entries=full_uat_run,
-                        )
+                        def prepare_navigation() -> tuple[QTXTestIR, list[dict[str, str]]]:
+                            prepared_case = self._resume_at_visible_sign_in_form(
+                                driver, test, discovery, package, request.target_kind,
+                            )
+                            navigation = self._prepare_test_screen(
+                                driver,
+                                prepared_case,
+                                discovery,
+                                package,
+                                request.target_kind,
+                                transient_launch_settle_attempted=transient_launch_settle_attempted,
+                                transient_launch_recovery_attempted=transient_launch_recovery_attempted,
+                                input_values=input_values,
+                                allow_transaction_entries=full_uat_run,
+                            )
+                            return prepared_case, navigation
+
+                        if is_local_android and package and not has_prompt_step:
+                            case_to_execute, setup_navigation = self._prepare_local_case_with_retry(
+                                driver, package, activity_hint, prepare_navigation, setup_retry_evidence, stop_requested,
+                            )
+                        else:
+                            case_to_execute, setup_navigation = prepare_navigation()
                     evidence = self._execute_test(
                         driver,
                         case_to_execute,
@@ -2044,6 +2054,7 @@ class AutopilotSuiteService:
                         except Exception:
                             evidence["screenshot_status"] = "capture_unavailable"
                 finally:
+                    evidence.update(setup_retry_evidence)
                     if case_actions:
                         evidence.setdefault("actions", case_actions)
                     if reused_sign_in:
@@ -2165,6 +2176,29 @@ class AutopilotSuiteService:
         )
         _LOGGER.info("autopilot_stage=reopen_from_android_launcher outcome=ready")
         return safe_page_source(driver)
+
+    def _prepare_local_case_with_retry(
+        self, driver, package: str, activity: str | None,
+        prepare: Callable[[], tuple[QTXTestIR, list[dict[str, str]]]],
+        retry_evidence: dict[str, str], stop_requested: Event | None,
+    ) -> tuple[QTXTestIR, list[dict[str, str]]]:
+        """Retry navigation setup once if Android Home interrupted the case."""
+        try:
+            return prepare()
+        except ProviderLifecycleUnavailable as exc:
+            if (
+                self._sign_in_blocker(str(exc)) or operator_stop_requested()
+                or (stop_requested is not None and stop_requested.is_set())
+            ):
+                raise
+            source = safe_page_source(driver)
+            if not android_launcher_package(source):
+                raise
+            # No test action has been dispatched. Restarting setup here does
+            # not replay a transaction or consume a second case outcome.
+            retry_evidence["setup_retry_reason"] = "android_home"
+            self._recover_local_app_foreground(driver, package, activity, source)
+            return prepare()
 
     @staticmethod
     def _reset_device_farm_prompt_state(
