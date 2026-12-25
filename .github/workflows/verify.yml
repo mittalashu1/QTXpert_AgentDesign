@@ -30,6 +30,24 @@ jobs:
 
   backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: qtxpert
+          POSTGRES_PASSWORD: qtxpert
+          POSTGRES_DB: qtxpert_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U qtxpert"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Migrations and the integration tests run on this disposable database.
+      POSTGRES_URL: postgresql+asyncpg://qtxpert:qtxpert@localhost:5432/qtxpert_test
+      TEST_POSTGRES_URL: postgresql+asyncpg://qtxpert:qtxpert@localhost:5432/qtxpert_test
     defaults:
       run:
         working-directory: backend
@@ -38,10 +56,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           # Match the Python runtime supplied by the production Playwright image.
-          python-version: "3.10"
+          python-version: "3.12"
       - run: pip install -r requirements.txt
       - run: python -m compileall -q app alembic
       - run: test "$(alembic heads | wc -l)" -eq 1
+      - run: alembic upgrade head
       - run: pytest -q
 
   frontend:
