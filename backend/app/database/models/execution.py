@@ -1,7 +1,7 @@
 import enum
 import uuid
 from datetime import datetime
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Iterable, Optional
 from sqlalchemy import DateTime, Enum, ForeignKey, Integer, JSON, String, Text
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -60,6 +60,13 @@ class ExecutionRun(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     results: Mapped[list["ExecutionResult"]] = relationship(back_populates="run", cascade="all, delete-orphan", lazy="selectin")
     execution_plan: Mapped[Optional["ExecutionPlan"]] = relationship(back_populates="execution_runs")
+
+def in_plan_order(results: Iterable["ExecutionResult"]) -> list["ExecutionResult"]:
+    """Sort by case key, so every repeat runs the cases in the same sequence."""
+    return sorted(
+        results, key=lambda item: str(getattr(item.execution_plan_case or item.test_case, "test_case_key", "")),
+    )
+
 
 class ExecutionResult(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "execution_results"

@@ -994,7 +994,12 @@ class AutopilotWebService:
                 destination = start_url if start_url in eligible_pages and start_url != target_url else None
                 if destination and sign_in_observed:
                     sensitive_case = True
-                share_sign_in = bool(destination and sign_in_observed and test.bucket not in {
+                # A case about the sign-in page starts signed out. Signing in first
+                # would redirect it away from the page it checks.
+                sign_in_page_fields = self._sign_in_fields(first_screen.controls) if first_screen else []
+                if any(self._credential_hint(field) == "otp" for field in sign_in_page_fields):
+                    sign_in_page_fields = []
+                share_sign_in = bool(destination and sign_in_observed and not sign_in_page_fields and test.bucket not in {
                     "security", "installation", "permissions", "resilience", "integration", "sit", "uat",
                 })
                 if sensitive_case:
@@ -1007,6 +1012,7 @@ class AutopilotWebService:
                 context = None
                 page = None
                 dialogs: list[str] = []
+                selected_options: dict[str, str] = {}
                 dialog_handler = partial(self._record_dialog, dialogs, self._protected_values(input_values))
                 reused_context = share_sign_in and signed_in_context is not None
                 replaying_sign_in = False
@@ -1046,8 +1052,13 @@ class AutopilotWebService:
                     if discovery and destination and sign_in_observed:
                         redirected = urldefrag(page.url)[0] != urldefrag(destination)[0]
                         denied = response is not None and response.status in {401, 403}
-                        on_login = bool(self._sign_in_fields(self._ensure_auth_input_semantics(await self._controls(page))))
-                        if redirected or denied or on_login:
+                        live_fields = self._sign_in_fields(self._ensure_auth_input_semantics(await self._controls(page)))
+                        on_login = bool(live_fields)
+                        at_sign_in_page = bool(sign_in_page_fields) and not redirected and not denied and (
+                            {field.control_id for field in live_fields}
+                            == {field.control_id for field in sign_in_page_fields}
+                        )
+                        if (redirected or denied or on_login) and not at_sign_in_page:
                             if sign_in_unavailable:
                                 raise ProviderLifecycleUnavailable(
                                     "An earlier case could not restore sign-in. Review the sign-in status or Test Data."
@@ -1170,14 +1181,31 @@ class AutopilotWebService:
                                 raise AssertionError(
                                     f"No approved value is available for {step.target or 'the field'}"
                                 )
-                            await element.fill(str(value))
+                            options = await element.evaluate(
+                                "el => el.tagName === 'SELECT' ? [...el.options]"
+                                ".filter(o => !o.disabled && o.value.trim())"
+                                ".map(o => ({value: o.value, label: o.label})) : null"
+                            )
+                            if options is None:
+                                await element.fill(str(value))
+                            else:
+                                match = next((o["value"] for o in options if value in (o["value"], o["label"])), None)
+                                if match is None and test.synthetic_data_strategy == "valid_field_probe" and options:
+                                    # Sample text is never an option, so use a real one.
+                                    match = options[0]["value"]
+                                if match is None:
+                                    raise AssertionError(f"The saved value is not an option in {step.target or 'the list'}")
+                                await element.select_option(value=match, timeout=10_000)
+                                selected_options[step.locator_value] = match
                             # Trigger client-side blur/validation without
                             # submitting the form or changing server state.
                             await element.evaluate("el => el.blur()")
                         elif step.action == "clear":
                             await element.fill("")
                         elif step.action == "assert_value":
-                            value = step.value or input_values.get(step.input_key or "")
+                            value = selected_options.get(
+                                step.locator_value, step.value or input_values.get(step.input_key or ""),
+                            )
                             observed = await element.evaluate(
                                 "el => ({value: el.isContentEditable ? el.innerText : el.value, "
                                 "invalid: el.getAttribute('aria-invalid') === 'true' || el.validity?.valid === false})"

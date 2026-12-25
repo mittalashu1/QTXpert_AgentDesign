@@ -136,6 +136,7 @@ async def prepare_authored_cases(
         try:
             automation = AuthoredAutomation.model_validate(spec["automation"])
             values = {}
+            private = []
             for key in sorted(fixture_keys(automation)):
                 payload = spec.get("bindings", {}).get(key)
                 if payload is None:
@@ -156,13 +157,15 @@ async def prepare_authored_cases(
                     raise FixtureUnavailable(f"Saved Test Data for {key} could not be read.") from None
                 row.last_used_at = datetime.now(timezone.utc)
                 values[key] = value
+                if row.category == "credential":
+                    private.append(value)
             steps = []
             for step in automation.steps:
                 action = step.model_dump(exclude_none=True, exclude={"input_key"})
                 if step.input_key:
                     action["value"] = values[step.input_key]
                 steps.append(action)
-            prepared[result.id] = {"authored_steps": steps, "uses_fixture": bool(values), "business_case": automation.outcome is not None}
+            prepared[result.id] = {"authored_steps": steps, "uses_fixture": bool(values), "business_case": automation.outcome is not None, "private_values": private}
         except FixtureUnavailable as exc:
             result.status = ResultStatus.BLOCKED
             result.error_message = str(exc)

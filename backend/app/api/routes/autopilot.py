@@ -14,7 +14,7 @@ from zipfile import BadZipFile, ZipFile
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
-from sqlalchemy import and_, case, delete, func, or_, select
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
@@ -188,6 +188,10 @@ _REPOSITORY_MATERIALIZATION_TASKS: set[str] = set()
 _ACTIVE_SUITE_RUNS: set[str] = set()
 _SUITE_CASES_CHECKED: dict[str, int] = {}
 _RUN_STALE_AFTER = timedelta(minutes=30)
+# A suite worker refreshes its run while it works, so a quiet run was lost in a
+# restart and can be started again without waiting for the general limit.
+_SUITE_HEARTBEAT_SECONDS = 45
+_SUITE_STALE_AFTER = timedelta(minutes=5)
 _ACTIVE_SUITE_STATUSES = frozenset({"queued", "running"})
 
 
@@ -200,7 +204,7 @@ def _suite_run_state(record: Optional[AutopilotJob]) -> Optional[AutopilotSuiteR
         run = run.model_copy(update={"stop_requested": bool(getattr(record, "stop_requested", False))})
     if run.status in _ACTIVE_SUITE_STATUSES and run.run_id not in _ACTIVE_SUITE_RUNS:
         updated = datetime.fromisoformat(run.updated_at)
-        if datetime.now(timezone.utc) - updated > _RUN_STALE_AFTER:
+        if datetime.now(timezone.utc) - updated > _SUITE_STALE_AFTER:
             if run.stop_requested:
                 return run.model_copy(update={"status": "stopped"})
             return run.model_copy(update={
@@ -263,9 +267,32 @@ def _service(settings: Settings) -> AutopilotPrototypeService:
     return AutopilotPrototypeService(settings)
 
 
+def _device_worker_was_lost(job: dict[str, Any], record: Optional[AutopilotJob]) -> bool:
+    """Whether a stored running/exploring phase outlived the worker that set it."""
+    raw = job.get("phase_updated_at") or job.get("updated_at") or getattr(record, "updated_at", None)
+    if not raw:
+        return False
+    entered = raw if isinstance(raw, datetime) else datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    if entered.tzinfo is None:
+        entered = entered.replace(tzinfo=timezone.utc)
+    saved_run = getattr(record, "suite_run", None) or {}
+    if saved_run.get("status") in _ACTIVE_SUITE_STATUSES:
+        run = _suite_run_state(record)
+        if run and run.status in _ACTIVE_SUITE_STATUSES:
+            return False
+        last_beat = datetime.fromisoformat(saved_run["updated_at"])
+        if entered <= last_beat + timedelta(seconds=2 * _SUITE_HEARTBEAT_SECONDS):
+            return True
+    # Standalone discovery has no heartbeat but always ends within this limit.
+    return datetime.now(timezone.utc) - entered > _RUN_STALE_AFTER
+
+
 def _resolved_autopilot_phase(job: dict[str, Any], record: Optional[AutopilotJob]) -> str:
     suite = getattr(record, "suite_execution", None) if record is not None else None
-    return status_phase_for_job(job, durable_suite_execution=suite)
+    phase = status_phase_for_job(job, durable_suite_execution=suite)
+    if phase in {"running", "exploring"} and _device_worker_was_lost(job, record):
+        return "failed"
+    return phase
 
 
 def _ensure_runtime_operation_available(
@@ -336,7 +363,7 @@ def _apply_durable_suite_phase(result: AutopilotJobStatus, job: dict[str, Any], 
         return result.model_copy(update={"status": "stopped", "stage": "stopped", "stop_requested": True})
     if getattr(record, "stop_requested", False):
         result = result.model_copy(update={"stop_requested": True})
-    if str(job.get("phase") or "") != "running":
+    if str(job.get("phase") or "") not in {"running", "exploring"}:
         return result
     recovered_phase = _resolved_autopilot_phase(job, record)
     if recovered_phase == result.phase:
@@ -1767,6 +1794,10 @@ async def _prepare_runtime_test_data(
             and setup.safe_authentication_approved
             and credential_value_available(setup)
         ):
+            if commit:
+                # Release the caller's row lock. Discovery updates this job from
+                # another session and would otherwise wait for its own request.
+                await db.commit()
             return
 
     instructions, inputs, reuse, modules = _starting_instructions(payload.run_instructions, [], reuse)
@@ -7324,8 +7355,35 @@ async def _discover_for_queued_suite(
 async def _execute_queued_suite(
     job_id: str, owner_id: UUID, run_id: str, request: AutopilotSuiteRequest, settings: Settings,
 ) -> None:
-    async with watch_stop_request(job_id):
-        await _run_queued_suite(job_id, owner_id, run_id, request, settings)
+    heartbeat = asyncio.create_task(_keep_suite_run_alive(job_id, run_id))
+    try:
+        async with watch_stop_request(job_id):
+            await _run_queued_suite(job_id, owner_id, run_id, request, settings)
+    finally:
+        heartbeat.cancel()
+        await asyncio.gather(heartbeat, return_exceptions=True)
+
+
+async def _keep_suite_run_alive(job_id: str, run_id: str) -> None:
+    """Record that this worker still owns the run, whichever phase it is in."""
+    while True:
+        await asyncio.sleep(_SUITE_HEARTBEAT_SECONDS)
+        try:
+            async with AsyncSessionLocal() as db:
+                saved = await db.scalar(
+                    select(AutopilotJob.suite_run).where(AutopilotJob.job_id == job_id).with_for_update()
+                )
+                if saved and saved.get("run_id") == run_id and saved.get("status") in _ACTIVE_SUITE_STATUSES:
+                    await db.execute(
+                        update(AutopilotJob).where(AutopilotJob.job_id == job_id).values(
+                            suite_run={**saved, "updated_at": datetime.now(timezone.utc).isoformat()},
+                            # Workspace ordering follows user-visible changes, not heartbeats.
+                            updated_at=AutopilotJob.updated_at,
+                        )
+                    )
+                await db.commit()
+        except Exception as exc:
+            logger.warning("Autopilot suite heartbeat skipped job_id=%s: %s", job_id, exc)
 
 
 async def _run_queued_suite(

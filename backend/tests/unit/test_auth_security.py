@@ -25,3 +25,10 @@ def test_refresh_token_cannot_be_used_as_access_token():
     token = create_token(settings, "00000000-0000-0000-0000-000000000001", "refresh")
     with pytest.raises(HTTPException):
         decode_token(settings, token, "access")
+
+
+@pytest.mark.parametrize("secret", ["CHANGE_ME_IN_ENV", "change_me_to_a_long_random_string"])
+def test_production_refuses_the_published_jwt_secret(secret):
+    with pytest.raises(ValueError, match="JWT_SECRET"):
+        Settings(_env_file=None, APP_ENV="production", JWT_SECRET=secret)
+    assert Settings(_env_file=None, APP_ENV="local", JWT_SECRET=secret).JWT_SECRET == secret

@@ -22,6 +22,26 @@ class FixtureBindingsUpdate(BaseModel):
     bindings: dict[FixtureKey, FixtureBinding] = Field(max_length=40)
 
 
+class FixtureValue(BaseModel):
+    """One new Test Data value, written once and never returned."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target_kind: Literal["web", "android", "ios"] = "web"
+    base_url: str | None = Field(default=None, max_length=2048)
+    app_asset_id: UUID | None = None
+    input_key: FixtureKey
+    value: str = Field(min_length=1, max_length=1000, repr=False)
+
+
+class AutomationPrepareRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_kind: Literal["web", "android", "ios"] = "web"
+    base_url: str | None = Field(default=None, max_length=2048)
+    app_asset_id: UUID | None = None
+
+
 class LedgerExpectation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

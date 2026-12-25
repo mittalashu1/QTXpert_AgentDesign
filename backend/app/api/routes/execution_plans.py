@@ -22,7 +22,9 @@ from app.database.models.project import Project
 from app.database.models.test_case import TestCase
 from app.database.models.user import User
 from app.database.session import get_db_session
-from app.schemas.authored_execution import AuthoredAutomation, FixtureBinding, FixtureBindingsUpdate
+from app.schemas.authored_execution import (
+    AuthoredAutomation, AutomationPrepareRequest, FixtureBinding, FixtureBindingsUpdate, FixtureValue,
+)
 from app.schemas.execution import (
     ExecutionPlanCasesUpdate,
     ExecutionPlanExecute,
@@ -33,6 +35,12 @@ from app.schemas.execution import (
     ExecutionPlanRerun,
     ExecutionRunOut,
 )
+from app.llm.base import LLMProviderError
+from app.llm.factory import get_llm_provider
+from app.services.automation_drafting import (
+    MAX_CASES_PER_REQUEST, apply_drafts, draft_cases, latest_exploration, observed_app, save_test_value,
+)
+from app.services.execution_recovery import close_interrupted_executions
 from app.services.authored_execution import allowed_fixture_parts, authored_url, fixture_keys, scoped_fixtures
 
 router = APIRouter(tags=["execution-plans"])
@@ -354,6 +362,17 @@ async def _load_plan(db: AsyncSession, plan_id: UUID, user_id: UUID, *, lock: bo
     if plan is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Execution plan not found")
     return plan
+
+
+async def _close_interrupted_runs(db: AsyncSession, plan_id: UUID, user_id: UUID, settings: Settings) -> None:
+    """Release a plan that is only held by a run whose worker is gone."""
+    project_id = await db.scalar(
+        select(ExecutionPlan.project_id)
+        .join(Project, ExecutionPlan.project_id == Project.id)
+        .where(ExecutionPlan.id == plan_id, Project.owner_id == user_id, ExecutionPlan.status.in_(("queued", "running")))
+    )
+    if project_id is not None:
+        await close_interrupted_executions(db, project_id, settings.EXECUTION_STALE_AFTER_SECONDS)
 
 
 def _plan_payload(plan: ExecutionPlan) -> dict:
@@ -705,10 +724,12 @@ async def list_execution_plans(
     project_id: UUID,
     db: Annotated[AsyncSession, Depends(get_db_session)],
     user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ):
     project = await db.scalar(select(Project).where(Project.id == project_id, Project.owner_id == user.id))
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    await close_interrupted_executions(db, project_id, settings.EXECUTION_STALE_AFTER_SECONDS)
     plans = (
         await db.scalars(
             select(ExecutionPlan)
@@ -777,7 +798,9 @@ async def get_execution_plan(
     plan_id: UUID,
     db: Annotated[AsyncSession, Depends(get_db_session)],
     user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ):
+    await _close_interrupted_runs(db, plan_id, user.id, settings)
     return _plan_payload(await _load_plan(db, plan_id, user.id))
 
 
@@ -938,6 +961,97 @@ async def bind_execution_fixtures(
     return _plan_payload(plan)
 
 
+_NOT_EXPLORED = "Explore this app in Autopilot first. Its controls are needed to prepare the steps."
+
+
+@router.post("/execution-plans/{plan_id}/fixtures", response_model=ExecutionPlanOut)
+async def save_execution_fixture(
+    plan_id: UUID,
+    payload: FixtureValue,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+):
+    """Encrypt a new Test Data value for this target and bind it to the plan."""
+    plan = await _load_plan(db, plan_id, user.id, lock=True)
+    if plan.status not in {"draft", "ready", "blocked"}:
+        raise HTTPException(status_code=409, detail="This plan's Test Data bindings are frozen after it is queued.")
+    used = [
+        step for case in plan.cases for step in (case.automation or {}).get("steps", [])
+        if step.get("input_key") == payload.input_key
+    ]
+    if not used:
+        raise HTTPException(status_code=400, detail="No case in this plan uses that input.")
+    job = await latest_exploration(
+        db, owner_id=user.id, project_id=plan.project_id, target_kind=payload.target_kind,
+        app_asset_id=payload.app_asset_id, base_url=payload.base_url,
+    )
+    if job is None:
+        raise HTTPException(status_code=409, detail=_NOT_EXPLORED)
+    binding = save_test_value(
+        db, settings, plan, job, user.id, key=payload.input_key, value=payload.value,
+        category="credential" if _AUTHENTICATION_TEXT.search(payload.input_key.replace("_", " ")) else "test_data",
+    )
+    plan.fixture_bindings = {**(plan.fixture_bindings or {}), payload.input_key: binding}
+    plan.status = "draft"
+    for case in plan.cases:
+        if case.selected and case.execution_mode == "automated" and case.automation:
+            case.readiness = "pending"
+            case.blocker_reason = None
+    await db.commit()
+    return _plan_payload(await _load_plan(db, plan.id, user.id))
+
+
+@router.post("/execution-plans/{plan_id}/prepare-automation", response_model=ExecutionPlanOut)
+async def prepare_execution_automation(
+    plan_id: UUID,
+    payload: AutomationPrepareRequest,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+):
+    """Write executable steps for the selected cases from the explored controls."""
+    plan = await _load_plan(db, plan_id, user.id)
+    if plan.status not in {"draft", "ready", "blocked"}:
+        raise HTTPException(status_code=409, detail="Import a new plan to prepare steps after a run has been queued.")
+    pending = [
+        case for case in sorted(plan.cases, key=lambda item: item.selection_order)
+        if case.selected and case.execution_mode == "automated" and not case.automation
+    ][:MAX_CASES_PER_REQUEST]
+    if not pending:
+        raise HTTPException(status_code=409, detail="Every selected automated case already has prepared steps.")
+    job = await latest_exploration(
+        db, owner_id=user.id, project_id=plan.project_id, target_kind=payload.target_kind,
+        app_asset_id=payload.app_asset_id, base_url=payload.base_url,
+    )
+    if job is None:
+        raise HTTPException(status_code=409, detail=_NOT_EXPLORED)
+    explored = observed_app(job.discovery, payload.target_kind, payload.base_url)
+    if not explored.pages:
+        raise HTTPException(status_code=409, detail="Autopilot found no usable controls in this app. Explore it again.")
+    try:
+        provider = get_llm_provider()
+    except LLMProviderError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    # The model can take a minute, so do not hold a database connection for it.
+    await db.commit()
+    db.expunge_all()
+    drafts = await draft_cases(provider, pending, explored, payload.target_kind)
+
+    plan = await _load_plan(db, plan_id, user.id, lock=True)
+    if plan.status not in {"draft", "ready", "blocked"}:
+        raise HTTPException(status_code=409, detail="The plan was queued while its steps were being prepared.")
+    # A case edited in the meantime keeps the person's version.
+    changed = {case.id for case in plan.cases if case.automation}
+    await apply_drafts(
+        db, settings, plan, job, user.id,
+        {case_id: draft for case_id, draft in drafts.items() if case_id not in changed},
+        target_kind=payload.target_kind, app_asset_id=payload.app_asset_id, base_url=payload.base_url,
+    )
+    await db.commit()
+    return _plan_payload(await _load_plan(db, plan.id, user.id))
+
+
 @router.post("/execution-plans/{plan_id}/preflight", response_model=ExecutionPlanOut)
 async def preflight_execution_plan(
     plan_id: UUID,
@@ -946,6 +1060,7 @@ async def preflight_execution_plan(
     user: Annotated[User, Depends(get_current_user)],
     settings: Annotated[Settings, Depends(get_settings)],
 ):
+    await _close_interrupted_runs(db, plan_id, user.id, settings)
     plan = await _load_plan(db, plan_id, user.id, lock=True)
     prior_status = plan.status
     if prior_status in {"queued", "running"}:
@@ -990,6 +1105,7 @@ async def execute_execution_plan(
     user: Annotated[User, Depends(get_current_user)],
     settings: Annotated[Settings, Depends(get_settings)],
 ):
+    await _close_interrupted_runs(db, plan_id, user.id, settings)
     plan = await _load_plan(db, plan_id, user.id, lock=True)
     if plan.status in {"queued", "running"}:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This execution plan is already running")
@@ -1042,6 +1158,7 @@ async def rerun_execution_plan(
     user: Annotated[User, Depends(get_current_user)],
     settings: Annotated[Settings, Depends(get_settings)],
 ):
+    await _close_interrupted_runs(db, plan_id, user.id, settings)
     plan = await _load_plan(db, plan_id, user.id, lock=True)
     source = await db.scalar(
         select(ExecutionRun)

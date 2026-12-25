@@ -43,6 +43,7 @@ import { executionPlansApi, executionsApi, localRunnersApi, testCasesApi, upload
 import { useSelectedProject } from "@/hooks/useSelectedProject";
 import PageHeader from "@/components/PageHeader";
 import RepositoryAssetPicker from "@/components/RepositoryAssetPicker";
+import NewFixtureValue from "@/components/NewFixtureValue";
 import LocalRunnerPairing, { LOCAL_RUNNER_START_COMMAND } from "@/components/LocalRunnerPairing";
 import { repositoryAssetExtension, useRepositoryAssets } from "@/components/repositoryAssets";
 import type {
@@ -284,6 +285,10 @@ export default function TestExecutionPage() {
         auto_grant_permissions: autoGrantPermissions,
       }),
   }), [appAssetId, autoGrantPermissions, baseUrl, deviceName, localRunnerId, noReset, platformVersion, provider, targetKind]);
+  const explorationTarget = {
+    target_kind: targetKind,
+    ...(targetKind === "web" ? { base_url: baseUrl.trim() } : { app_asset_id: appAssetId || undefined }),
+  };
   const targetSignature = useMemo(() => JSON.stringify(targetPayload), [targetPayload]);
   const targetConfigured = targetKind === "web"
     ? Boolean(baseUrl.trim())
@@ -382,6 +387,26 @@ export default function TestExecutionPage() {
     onSuccess: (updated) => {
       queryClient.setQueryData(["execution-plan", updated.id], updated);
       queryClient.invalidateQueries({ queryKey: ["execution-plans", selectedProjectId] });
+      setPreflightSignature("");
+    },
+  });
+
+  const saveNewFixture = useMutation({
+    mutationFn: (item: { input_key: string; value: string }) =>
+      executionPlansApi.saveFixture(planId, { ...explorationTarget, ...item }).then((response) => response.data),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(["execution-plan", updated.id], updated);
+      queryClient.invalidateQueries({ queryKey: ["execution-fixtures", updated.id] });
+      setPreflightSignature("");
+    },
+  });
+
+  const prepareAutomation = useMutation({
+    mutationFn: () => executionPlansApi.prepareAutomation(planId, explorationTarget).then((response) => response.data),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(["execution-plan", updated.id], updated);
+      queryClient.invalidateQueries({ queryKey: ["execution-plans", selectedProjectId] });
+      queryClient.invalidateQueries({ queryKey: ["execution-fixtures", updated.id] });
       setPreflightSignature("");
     },
   });
@@ -506,6 +531,8 @@ export default function TestExecutionPage() {
   }, [runFilter, runSearch, runs.data]);
 
   const selectedAutomated = currentCases.filter((item) => selection[item.id] && (modes[item.id] ?? item.execution_mode) === "automated");
+  const unprepared = selectedAutomated.filter((item) => !item.automation);
+  const planEditable = Boolean(currentPlan && ["draft", "ready", "blocked"].includes(currentPlan.status));
   const readyCount = currentPlan?.ready_cases ?? 0;
   const needsAttentionCount = currentPlan ? Math.max(0, currentPlan.total_cases - currentPlan.ready_cases) : 0;
   const inputRequirements = currentPlan?.input_requirements ?? [];
@@ -828,10 +855,34 @@ export default function TestExecutionPage() {
                 <Chip label={`${currentPlan.blocked_cases} blocked/approval`} color={currentPlan.blocked_cases ? "warning" : "default"} variant="outlined" />
                 {preflightSignature && <Chip label="Preflight matches target" color="success" variant="outlined" />}
               </Stack>
+              {planEditable && unprepared.length > 0 && <Alert
+                severity="info"
+                sx={{ mt: 2 }}
+                action={<Button
+                  size="small"
+                  color="inherit"
+                  disabled={prepareAutomation.isPending || selectionDirty || inputDirty || (targetKind === "web" ? !baseUrl.trim() : !appAssetId)}
+                  onClick={() => prepareAutomation.mutate()}
+                >
+                  {prepareAutomation.isPending ? "Preparing…" : "Prepare steps"}
+                </Button>}
+              >
+                {unprepared.length} selected test{unprepared.length === 1 ? " is" : "s are"} written for people and cannot run yet.
+                Explore the app in Autopilot, choose the same target above, then prepare the steps.
+              </Alert>}
+              {prepareAutomation.isPending && <LinearProgress sx={{ mt: 1 }} />}
+              {prepareAutomation.isError && <Alert
+                severity="error"
+                sx={{ mt: 1 }}
+                action={(prepareAutomation.error as AxiosError)?.response?.status === 409
+                  ? <Button size="small" color="inherit" onClick={() => navigate("/autopilot")}>Open Autopilot</Button> : undefined}
+              >
+                {apiErrorMessage(prepareAutomation.error, "The steps could not be prepared.")}
+              </Alert>}
               {selectedFixtureKeys.length > 0 && <Stack spacing={1.25} sx={{ mt: 2 }}>
                 <Typography variant="subtitle1" fontWeight={800}>Saved Test Data</Typography>
                 {fixtures.isError && <Alert severity="error">Saved Test Data could not be loaded for this target.</Alert>}
-                {fixtures.isSuccess && !fixtures.data.length && <Alert severity="info">Save reusable inputs for this build or URL in Autopilot to bind them here.</Alert>}
+                {fixtures.isSuccess && !fixtures.data.length && <Alert severity="info">No saved Test Data for this target yet. Enter a value below, or save inputs in Autopilot.</Alert>}
                 {selectedFixtureKeys.map((key) => {
                   const existing = currentPlan.fixture_bindings?.[key];
                   const choices = (fixtures.data ?? []).flatMap((fixture) => fixture.parts.map((part) => ({
@@ -839,7 +890,7 @@ export default function TestExecutionPage() {
                     label: `${fixture.label}${part === "value" ? "" : ` · ${part}`} · ${new Date(fixture.updated_at).toLocaleString()}`,
                   })));
                   const selectedValue = existing ? `${existing.record_id}/${existing.part}` : "";
-                  return <TextField key={key} select fullWidth size="small" label={key.replaceAll("_", " ")}
+                  return <Stack key={key} direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }}><TextField select fullWidth size="small" label={key.replaceAll("_", " ")}
                     value={choices.some((choice) => choice.value === selectedValue) ? selectedValue : ""}
                     helperText={existing && !choices.some((choice) => choice.value === selectedValue) ? "The saved binding is unavailable for this target." : undefined}
                     disabled={saveFixtures.isPending || fixtures.isFetching || inputDirty || selectionDirty || !["draft", "ready", "blocked"].includes(currentPlan.status)}
@@ -852,8 +903,15 @@ export default function TestExecutionPage() {
                     }}>
                     <MenuItem value="">Choose Test Data</MenuItem>
                     {choices.map((choice) => <MenuItem key={choice.value} value={choice.value}>{choice.label}</MenuItem>)}
-                  </TextField>;
+                  </TextField>
+                    <NewFixtureValue
+                      inputKey={key}
+                      disabled={saveNewFixture.isPending || inputDirty || selectionDirty || !planEditable}
+                      onSave={(value) => saveNewFixture.mutateAsync({ input_key: key, value })}
+                    />
+                  </Stack>;
                 })}
+                {saveNewFixture.isError && <Alert severity="error">{apiErrorMessage(saveNewFixture.error, "The Test Data value could not be saved.")}</Alert>}
                 {saveFixtures.isError && <Alert severity="error">{apiErrorMessage(saveFixtures.error, "The Test Data binding could not be saved.")}</Alert>}
               </Stack>}
               {inputRequirements.length > 0 && <Box sx={{ mt: 2, p: 1.75, border: "1px solid", borderColor: "warning.light", borderRadius: 2, bgcolor: "warning.light" }}>
@@ -919,7 +977,10 @@ export default function TestExecutionPage() {
               {mobileAssets.isError && <Alert severity="warning" sx={{ mt: 2 }}>Stored mobile packages could not be loaded. You can retry the page or upload a new package.</Alert>}
               {preflight.isError && <Alert severity="error" sx={{ mt: 2 }}>{apiErrorMessage(preflight.error, "The execution preflight failed.")}</Alert>}
               {execute.isError && <Alert severity="error" sx={{ mt: 2 }}>{apiErrorMessage(execute.error, "The execution could not be queued.")}</Alert>}
-              {(currentPlan.blocked_cases > 0 || selectedAttention.length > 0) && <Alert severity="warning" sx={{ mt: 2 }}>
+              {unprepared.length === 0 && currentPlan.blocked_cases === 0 && selectedAttention.length > 0 && <Alert severity="info" sx={{ mt: 2 }}>
+                The steps are prepared. Run preflight to check them and the Test Data against this target.
+              </Alert>}
+              {(currentPlan.blocked_cases > 0 || (unprepared.length > 0 && selectedAttention.length > 0)) && <Alert severity="warning" sx={{ mt: 2 }}>
                 Resolve {selectedAttention.length || currentPlan.blocked_cases} selected case{(selectedAttention.length || currentPlan.blocked_cases) === 1 ? "" : "s"} above. Preflight will re-check conversions, runtime discovery, approval, and data before execution is enabled.
               </Alert>}
             </CardContent>

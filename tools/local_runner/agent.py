@@ -40,6 +40,16 @@ MAX_APK_BYTES = 1024 * 1024 * 1024
 APK_CHUNK_BYTES = 1024 * 1024
 MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+# None marks the last attempt.
+DOWNLOAD_RETRY_DELAYS = (2, 5, None)
+REPORT_RETRY_DELAYS = (1, 2, 5, 10, 20, None)
+DEVICE_LOST_MESSAGE = "The Android device or its Appium session disconnected before this test finished."
+DEVICE_LOST_MARKERS = (
+    "device offline", "no devices/emulators found", "device not found", "socket hang up",
+    "instrumentation process is not running", "session is either terminated or not started",
+    "could not proxy command to the remote server",
+)
 
 
 class DataBlob(ctypes.Structure):
@@ -239,8 +249,17 @@ def _download_artifact(client: httpx.Client, credentials: dict[str, str], job: d
     if not relative.startswith(expected_prefix) or not relative.endswith("/artifact"):
         raise RuntimeError("QTXpert returned an invalid artifact route; refusing the download")
     url = urljoin(credentials["api_url"], relative)
-    with client.stream("GET", url, headers=_headers(credentials, lease), timeout=httpx.Timeout(1800, connect=15)) as response:
-        _write_verified_artifact(response, destination, str(job.get("app_sha256") or ""))
+    for delay in DOWNLOAD_RETRY_DELAYS:
+        try:
+            with client.stream("GET", url, headers=_headers(credentials, lease), timeout=httpx.Timeout(1800, connect=15)) as response:
+                _write_verified_artifact(response, destination, str(job.get("app_sha256") or ""))
+            return
+        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+            retryable = not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code in RETRY_STATUSES
+            if not retryable or delay is None:
+                raise
+            LOG.warning("The application download was interrupted (%s); trying again", type(exc).__name__)
+            time.sleep(delay)
 
 
 def _write_verified_artifact(response: httpx.Response, destination: Path, expected: str) -> None:
@@ -367,6 +386,17 @@ def _case_error(exc: Exception, steps: list[str]) -> str:
     return message
 
 
+def _device_was_lost(exc: Exception) -> bool:
+    """Tell a lost phone or Appium session apart from a failure in the tested app."""
+    if type(exc).__name__ == "InvalidSessionIdException" or type(exc).__module__.startswith("urllib3"):
+        return True
+    message = str(exc).casefold()
+    return any(marker in message for marker in DEVICE_LOST_MARKERS) or bool(
+        # adb quotes the serial number: "device 'R58N12ABCDE' not found".
+        re.search(r"\bdevice '[^']*' (?:not found|is offline)", message)
+    )
+
+
 def _validate_startup_ui(source: str) -> None:
     if not source.strip():
         raise RuntimeError("The device returned an empty UI hierarchy; startup was not validated")
@@ -453,8 +483,16 @@ def execute_android_job(app_path: Path, job: dict[str, Any], appium_url: str, st
         app_package = driver.current_package
         app_activity = driver.current_activity
         target_package = driver.capabilities.get("appPackage") or driver.capabilities.get("appium:appPackage")
+        device_lost = False
         for index, case in enumerate(cases):
             started = time.monotonic()
+            if device_lost:
+                results.append({
+                    "result_id": case["result_id"], "status": "blocked", "duration_ms": 0,
+                    "error_message": "Not run: the Android device disconnected during an earlier test.",
+                    "business_reference": None,
+                })
+                continue
             outcome, error = "passed", None
             reference = None
             current_action = "start case"
@@ -531,10 +569,13 @@ def execute_android_job(app_path: Path, job: dict[str, Any], appium_url: str, st
             except ValueError as exc:
                 outcome, error = "blocked", _case_error(exc, case.get("steps") or [])
             except Exception as exc:
-                outcome, error = "failed", (
+                device_lost = _device_was_lost(exc)
+                outcome, error = ("blocked", DEVICE_LOST_MESSAGE) if device_lost else ("failed",
                     f"Authored mobile action {current_action} failed with {type(exc).__name__}."
                     if case.get("uses_fixture") else _case_error(exc, case.get("steps") or [])
                 )
+                if device_lost:
+                    LOG.error("The Android device disconnected; the remaining tests were not run")
             results.append({
                 "result_id": case["result_id"],
                 "status": outcome,
@@ -573,6 +614,36 @@ def _heartbeat_loop(credentials: dict[str, str], run_id: str, lease: str, stop: 
                 LOG.warning("Could not renew execution lease; will retry next heartbeat (%s)", type(exc).__name__)
 
 
+def _post_report(client: httpx.Client, endpoint: str, headers: dict[str, str], report: dict[str, Any]) -> httpx.Response | None:
+    """Deliver finished results through a short outage without running the tests again."""
+    import httpx
+
+    sent_before = False
+    for delay in REPORT_RETRY_DELAYS:
+        try:
+            response = client.post(endpoint, headers=headers, json=report, timeout=60)
+        except httpx.TransportError as exc:
+            if isinstance(exc, (httpx.WriteError, httpx.WriteTimeout)) and report.get("screenshot_base64"):
+                LOG.warning("The connection could not carry the screenshot; sending the results without it")
+                report = {**report, "screenshot_base64": None}
+            if delay is None:
+                raise
+        else:
+            if response.status_code == 409 and sent_before:
+                # The first delivery ended this lease although its reply was lost.
+                LOG.info("QTXpert already recorded this run")
+                return None
+            if response.status_code == 413 and report.get("screenshot_base64"):
+                report = {**report, "screenshot_base64": None}
+            elif response.status_code not in RETRY_STATUSES or delay is None:
+                response.raise_for_status()
+                return response
+        sent_before = True
+        if delay is not None:
+            time.sleep(delay)
+    raise RuntimeError("QTXpert did not accept the run report")
+
+
 def _execute_claimed_job(client: httpx.Client, credentials: dict[str, str], job: dict[str, Any]) -> None:
     run_id = str(job["run_id"])
     lease = str(job["lease_token"])
@@ -591,8 +662,9 @@ def _execute_claimed_job(client: httpx.Client, credentials: dict[str, str], job:
                 raise RuntimeError("Execution lease is no longer valid")
             report = execute_android_job(app_path, job, credentials.get("appium_url", DEFAULT_APPIUM_URL), stop_heartbeat)
             endpoint = f"{credentials['api_url']}/local-runners/{credentials['runner_id']}/jobs/{run_id}/complete"
-            response = client.post(endpoint, headers=_headers(credentials, lease), json=report, timeout=60)
-            response.raise_for_status()
+            response = _post_report(client, endpoint, _headers(credentials, lease), report)
+            if response is None:
+                return
             outcome = response.json()
             LOG.info(
                 "Run %s completed: passed=%s failed=%s blocked=%s",
@@ -605,11 +677,9 @@ def _execute_claimed_job(client: httpx.Client, credentials: dict[str, str], job:
         LOG.error("Run %s failed (%s)", run_id, type(exc).__name__)
         endpoint = f"{credentials['api_url']}/local-runners/{credentials['runner_id']}/jobs/{run_id}/fail"
         try:
-            response = client.post(endpoint, headers=_headers(credentials, lease), json={"message": message})
-            if response.status_code >= 400:
-                LOG.error("Could not report run failure (%s)", response.status_code)
-        except Exception:
-            LOG.exception("Could not report the runner failure to QTXpert")
+            _post_report(client, endpoint, _headers(credentials, lease), {"message": message})
+        except Exception as report_exc:
+            LOG.error("Could not report the runner failure to QTXpert (%s)", type(report_exc).__name__)
     finally:
         stop_heartbeat.set()
         heartbeat.join(timeout=2)

@@ -10,11 +10,12 @@ import asyncio
 import json
 import logging
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 from uuid import UUID
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -677,7 +678,27 @@ class DocumentIntelligenceService:
         run.error_message = None
         await self.db.commit()
 
+    async def _fail_interrupted_runs(self, owner_id: UUID) -> None:
+        """Close reviews whose in-process worker ended without a final status."""
+        # Reviews have no heartbeat, so allow for the slowest chain of model retries.
+        quiet_seconds = max(self.settings.GENERATION_STALE_AFTER_SECONDS, 1800)
+        result = await self.db.execute(
+            update(DocumentAnalysisRun)
+            .where(
+                DocumentAnalysisRun.requested_by_id == owner_id,
+                DocumentAnalysisRun.status.in_(("pending", "extracting", "analyzing")),
+                DocumentAnalysisRun.updated_at < datetime.now(timezone.utc) - timedelta(seconds=quiet_seconds),
+            )
+            .values(
+                status="failed",
+                error_message="The review stopped before it finished, probably because the service restarted. Please start it again.",
+            )
+        )
+        if result.rowcount:
+            await self.db.commit()
+
     async def get_run(self, run_id: UUID, owner_id: UUID) -> DocumentAnalysisRun:
+        await self._fail_interrupted_runs(owner_id)
         run = await self.db.scalar(
             select(DocumentAnalysisRun)
             .options(selectinload(DocumentAnalysisRun.findings))
@@ -688,6 +709,7 @@ class DocumentIntelligenceService:
         return run
 
     async def latest_run(self, project_id: UUID, owner_id: UUID) -> DocumentAnalysisRun | None:
+        await self._fail_interrupted_runs(owner_id)
         run = await self.db.scalar(
             select(DocumentAnalysisRun)
             .options(selectinload(DocumentAnalysisRun.findings))

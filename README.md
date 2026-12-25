@@ -181,6 +181,9 @@ cd backend
 pytest --cov=app
 ```
 
+The run-recovery integration tests need PostgreSQL. Point `TEST_POSTGRES_URL` at a
+disposable database after running `alembic upgrade head` on it; without it they are skipped.
+
 ## Extending with future agents
 
 New agents (Requirement Intelligence, Automation Intelligence, Automation

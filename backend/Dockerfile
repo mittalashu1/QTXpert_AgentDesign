@@ -3,7 +3,7 @@
 # Playwright's pinned Ubuntu image includes Chromium and its supported system
 # dependencies. The previous python:3.12-slim image made Playwright fall back to
 # unavailable Ubuntu font packages during Render builds.
-FROM mcr.microsoft.com/playwright/python:v1.49.1-jammy AS base
+FROM mcr.microsoft.com/playwright/python:v1.49.1-noble AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

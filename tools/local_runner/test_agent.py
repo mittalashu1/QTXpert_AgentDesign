@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, call, patch
 
 import httpx
 
-from agent import compile_mobile_steps, normalize_api_url, inspect_local_stack, _download_artifact, execute_android_job, _case_error, _prepare_autopilot_apk, _validate_startup_ui
+from agent import compile_mobile_steps, normalize_api_url, inspect_local_stack, _download_artifact, execute_android_job, _case_error, _post_report, _prepare_autopilot_apk, _validate_startup_ui
 from autopilot_android import AndroidSession, run_session
 
 
@@ -331,6 +331,84 @@ class LocalRunnerProtocolTests(unittest.TestCase):
 
     def test_fill_values_do_not_leak_into_error_report(self):
         self.assertEqual(_case_error(RuntimeError("request contained private-value"), ["fill id :: password :: private-value"]), "request contained [redacted input]")
+
+    def test_finished_results_survive_a_short_outage_without_rerunning(self):
+        report = {"results": [{"result_id": "one", "status": "passed"}], "screenshot_base64": "image"}
+        dropped = httpx.ReadTimeout("reply lost")
+        for replies, expected in (
+            ([httpx.Response(503), httpx.Response(200, json={})], 200),
+            # The first delivery was recorded even though its reply was lost.
+            ([dropped, httpx.Response(409)], None),
+            ([httpx.Response(413), httpx.Response(200, json={})], 200),
+        ):
+            with self.subTest(replies=replies), patch("agent.time.sleep"):
+                sent = []
+
+                def deliver(request):
+                    sent.append(json.loads(request.content))
+                    reply = replies[len(sent) - 1]
+                    if isinstance(reply, Exception):
+                        raise reply
+                    return reply
+
+                with httpx.Client(transport=httpx.MockTransport(deliver)) as client:
+                    response = _post_report(client, "https://design.example/complete", {}, report)
+                self.assertEqual(response and response.status_code, expected)
+                self.assertEqual(len(sent), 2)
+                self.assertEqual(sent[1]["results"], report["results"])
+                self.assertEqual(sent[1]["screenshot_base64"], 
+                    None if getattr(replies[0], "status_code", 0) == 413 else "image")
+
+    def test_rejected_results_are_not_retried(self):
+        reject = MagicMock(return_value=httpx.Response(409))
+        with httpx.Client(transport=httpx.MockTransport(reject)) as client, self.assertRaises(httpx.HTTPStatusError):
+            _post_report(client, "https://design.example/complete", {}, {"results": []})
+        reject.assert_called_once()
+
+    def test_interrupted_application_download_is_retried_from_the_start(self):
+        content = b"complete application"
+        replies = iter([httpx.ReadError("connection lost"), httpx.Response(502), httpx.Response(200, content=content)])
+
+        def download(_):
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        credentials = {"runner_id": "runner", "runner_token": "secret", "api_url": "https://design.example/api/v1"}
+        job = {
+            "artifact_path": "/api/v1/local-runners/runner/jobs/run/artifact",
+            "app_sha256": hashlib.sha256(content).hexdigest(),
+        }
+        with httpx.Client(transport=httpx.MockTransport(download)) as client, tempfile.TemporaryDirectory() as temp, patch(
+            "agent.time.sleep",
+        ):
+            path = Path(temp) / "app.apk"
+            _download_artifact(client, credentials, job, "lease", path)
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_lost_device_blocks_tests_instead_of_reporting_product_failures(self):
+        from selenium.common.exceptions import NoSuchElementException, WebDriverException
+        for reported in ("socket hang up", "adb: device 'R58N12ABCDE' not found"):
+            with self.subTest(reported):
+                driver = MagicMock(capabilities={}, page_source="<node text='Home'/>")
+                driver.get_screenshot_as_png.return_value = b""
+                missing = MagicMock(side_effect=[
+                    NoSuchElementException("missing"), WebDriverException(reported), AssertionError("must not run"),
+                ])
+                driver.find_element = missing
+                cases = [{"result_id": name, "steps": ["tap Pay"]} for name in ("product", "device", "after")]
+                with patch("agent.inspect_local_stack", return_value={"devices": ["usb-device"]}), patch(
+                    "appium.webdriver.Remote", return_value=driver,
+                ), patch("agent.time.sleep"):
+                    report = execute_android_job(
+                        Path("app.apk"), {"target_kind": "android", "cases": cases}, "http://127.0.0.1:4723",
+                    )
+                self.assertEqual(
+                    [(item["result_id"], item["status"]) for item in report["results"]],
+                    [("product", "failed"), ("device", "blocked"), ("after", "blocked")],
+                )
+                self.assertEqual(missing.call_count, 2)
 
     def test_system_crash_dialog_cannot_validate_app_startup(self):
         for source in ("", '<node resource-id="android:id/aerr_close"/>', '<node resource-id="android:id/aerr_wait"/>'):

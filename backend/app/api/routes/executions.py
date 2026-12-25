@@ -7,7 +7,7 @@ import socket
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 from urllib.parse import urljoin, urlparse
 from uuid import UUID
 
@@ -21,7 +21,7 @@ from app.api.deps.auth_deps import get_current_user
 from app.config import Settings, get_settings
 from app.database.models.autopilot_execution import AutopilotExecution
 from app.database.models.autopilot_job import AutopilotJob
-from app.database.models.execution import Defect, DefectStatus, ExecutionResult, ExecutionRun, ExecutionStatus, ResultStatus
+from app.database.models.execution import Defect, DefectStatus, ExecutionResult, ExecutionRun, ExecutionStatus, ResultStatus, in_plan_order
 from app.database.models.local_runner import LocalDeviceRunner, LocalRunnerJob
 from app.database.models.generation_run import GenerationRun
 from app.database.models.project import Project
@@ -47,6 +47,7 @@ from app.services.authored_execution import (
 )
 from app.services.browserstack_errors import upload_error_message
 from app.services.defect_logging import safe_target_reference, secret_safe_text
+from app.services.execution_recovery import close_interrupted_executions, execution_heartbeat
 from app.services.upload_repository import UploadRepositoryService
 
 router = APIRouter(tags=["execution"])
@@ -862,7 +863,7 @@ async def _run_mobile_execution(run_id: UUID) -> None:
                     "ledger_identity": (result.execution_spec or {}).get("ledger_identity"),
                     **prepared.get(result.id, {}),
                 }
-                for result in run.results
+                for result in in_plan_order(run.results)
                 if result.status == ResultStatus.PENDING
             ]
             driver_result = await asyncio.wait_for(
@@ -982,7 +983,69 @@ def _compile_steps(steps: list, base_url: str) -> list[tuple[str, str, str | Non
     return compiled
 
 
+def _visible_text(page: Any, text: str, *, exact: bool) -> Any:
+    """Find shown text, even if the page also holds a hidden or repeated copy."""
+    return page.get_by_text(text, exact=exact).locator("visible=true").first
+
+
+async def _enter_value(locator: Any, value: str) -> None:
+    """Type into a field, or choose the option when the control is a list."""
+    if await locator.evaluate("element => element.tagName", timeout=10_000) == "SELECT":
+        await locator.select_option(value, timeout=10_000)
+    else:
+        await locator.fill(value, timeout=10_000)
+
+
+def _web_step_failure(steps: list[dict], number: int, exc: Exception) -> str:
+    """Explain a failed step without repeating the value that was typed."""
+    if not number:
+        return f"The target page could not be opened ({type(exc).__name__})."
+    step = steps[number - 1]
+    action = step["action"]
+    prefix = f"Step {number} of {len(steps)}: "
+    if action == "assert_text":
+        return f"{prefix}the text {step['value']!r} was not shown on the page."
+    if action == "navigate":
+        return f"{prefix}{step['value']} could not be opened ({type(exc).__name__})."
+    if action == "back":
+        return f"{prefix}the browser could not go back ({type(exc).__name__})."
+    doing = {
+        "tap": "could not be clicked", "fill": "could not be filled in", "assert_visible": "was not shown on the page",
+    }.get(action, "could not be read")
+    return f"{prefix}the control {step['locator']} {doing} ({type(exc).__name__})."
+
+
+async def _capture_web_result(
+    run: ExecutionRun, result: ExecutionResult, page: Any, private_values: list[str],
+) -> None:
+    """Attach the final page to the result. A missing picture never changes the outcome."""
+    try:
+        shown = (await page.locator("body").inner_text(timeout=5_000)).casefold()
+        if any(value.casefold() in shown for value in private_values):
+            result.evidence = {**(result.evidence or {}), "screenshot_skipped": "The page showed a saved credential."}
+            return
+        # Typed values stay out of the picture, like in Autopilot evidence.
+        image = await page.screenshot(
+            timeout=10_000, mask=[page.locator("input:not([type=submit]):not([type=button]), textarea")], mask_color="#9e9e9e",
+        )
+        # A separate session, so a storage error cannot undo the test result.
+        async with AsyncSessionLocal() as db:
+            asset = await UploadRepositoryService.create_from_bytes(
+                db, image, run.requested_by_id, filename=f"execution-{result.id}.png", content_type="image/png",
+                project_id=run.project_id, source_module="execution_report", category="execution_evidence",
+                max_bytes=25 * 1024 * 1024, settings=get_settings(),
+            )
+        result.evidence = {**(result.evidence or {}), "screenshot_asset_id": str(asset.id)}
+    except Exception:  # noqa: BLE001
+        logger.warning("Web evidence was not saved for result %s", result.id, exc_info=True)
+
+
 async def _run_execution(run_id: UUID) -> None:
+    async with execution_heartbeat(run_id):
+        await _run_execution_worker(run_id)
+
+
+async def _run_execution_worker(run_id: UUID) -> None:
     # Keep the existing Playwright path fast and isolated while dispatching
     # mobile plans to the Appium/BrowserStack adapter.
     async with AsyncSessionLocal() as probe:
@@ -1018,7 +1081,7 @@ async def _run_execution(run_id: UUID) -> None:
                 browser_type = getattr(manager, run.browser)
                 browser = await browser_type.launch(headless=True)
                 context = await browser.new_context(ignore_https_errors=False)
-                for result in run.results:
+                for result in in_plan_order(run.results):
                     if result.status != ResultStatus.PENDING:
                         continue
                     started = time.perf_counter()
@@ -1037,6 +1100,7 @@ async def _run_execution(run_id: UUID) -> None:
                     case_context = await browser.new_context(ignore_https_errors=False) if authored else context
                     page = await case_context.new_page()
                     current_action = "open target"
+                    step_number = 0
                     reference = None
                     try:
                         if authored:
@@ -1050,14 +1114,14 @@ async def _run_execution(run_id: UUID) -> None:
                             await page.route("**/*", scoped_navigation)
                             if authored[0]["action"] != "navigate":
                                 await page.goto(base_url, wait_until="domcontentloaded", timeout=30_000)
-                            for step in authored:
+                            for step_number, step in enumerate(authored, 1):
                                 current_action = step["action"]
                                 if current_action == "navigate":
                                     await page.goto(authored_url(base_url, step["value"]), wait_until="domcontentloaded", timeout=30_000)
                                 elif current_action == "back":
                                     await page.go_back(wait_until="domcontentloaded", timeout=30_000)
                                 elif current_action == "assert_text":
-                                    await page.get_by_text(step["value"], exact=True).wait_for(state="visible", timeout=10_000)
+                                    await _visible_text(page, step["value"], exact=True).wait_for(state="visible", timeout=10_000)
                                 else:
                                     locator = page.locator(step["locator"])
                                     if current_action == "tap":
@@ -1065,7 +1129,7 @@ async def _run_execution(run_id: UUID) -> None:
                                     elif current_action == "fill":
                                         if origin_of(page.url) != origin_of(base_url):
                                             raise ValueError("The target moved outside the Test Data origin.")
-                                        await locator.fill(step["value"], timeout=10_000)
+                                        await _enter_value(locator, step["value"])
                                     elif current_action == "assert_visible":
                                         await locator.wait_for(state="visible", timeout=10_000)
                                     elif current_action == "capture_reference":
@@ -1076,9 +1140,9 @@ async def _run_execution(run_id: UUID) -> None:
                             elif action == "click":
                                 await page.locator(target).click(timeout=10_000)
                             elif action == "fill":
-                                await page.locator(target).fill(value or "", timeout=10_000)
+                                await _enter_value(page.locator(target), value or "")
                             elif action == "assert-text":
-                                await page.get_by_text(target, exact=False).wait_for(state="visible", timeout=10_000)
+                                await _visible_text(page, target, exact=False).wait_for(state="visible", timeout=10_000)
                             elif action == "assert-url" and target not in page.url:
                                 raise AssertionError(f"Expected URL to contain {target!r}, got {page.url!r}")
                         result.status = ResultStatus.PASSED
@@ -1093,7 +1157,7 @@ async def _run_execution(run_id: UUID) -> None:
                     except Exception as exc:
                         result.status = ResultStatus.FAILED
                         result.error_message = (
-                            f"Authored web action {current_action} failed with {type(exc).__name__}."
+                            _web_step_failure(authored, step_number, exc)
                             if authored else str(exc)[:4000]
                         )
                         result.evidence = {
@@ -1103,9 +1167,15 @@ async def _run_execution(run_id: UUID) -> None:
                         }
                     finally:
                         result.duration_ms = int((time.perf_counter() - started) * 1000)
+                        await _capture_web_result(
+                            run, result, page, prepared.get(result.id, {}).get("private_values") or [],
+                        )
                         await page.close()
                         if authored:
                             await case_context.close()
+                        # Save each result as it finishes, so the screen can show
+                        # progress and an interruption keeps what already ran.
+                        await db.commit()
                 await browser.close()
             run.passed_tests = sum(x.status == ResultStatus.PASSED for x in run.results)
             run.failed_tests = sum(x.status == ResultStatus.FAILED for x in run.results)
@@ -1242,8 +1312,9 @@ async def create_execution(
 
 
 @router.get("/executions", response_model=list[ExecutionRunOut])
-async def list_executions(project_id: UUID, db: Annotated[AsyncSession, Depends(get_db_session)], user: Annotated[User, Depends(get_current_user)]):
+async def list_executions(project_id: UUID, db: Annotated[AsyncSession, Depends(get_db_session)], user: Annotated[User, Depends(get_current_user)], settings: Annotated[Settings, Depends(get_settings)]):
     await _owned_project(db, project_id, user.id)
+    await close_interrupted_executions(db, project_id, settings.EXECUTION_STALE_AFTER_SECONDS)
     return (await db.scalars(select(ExecutionRun).options(
         selectinload(ExecutionRun.results).selectinload(ExecutionResult.test_case),
         selectinload(ExecutionRun.results).selectinload(ExecutionResult.execution_plan_case),
@@ -1252,7 +1323,11 @@ async def list_executions(project_id: UUID, db: Annotated[AsyncSession, Depends(
 
 
 @router.get("/executions/{run_id}", response_model=ExecutionRunOut)
-async def get_execution(run_id: UUID, db: Annotated[AsyncSession, Depends(get_db_session)], user: Annotated[User, Depends(get_current_user)]):
+async def get_execution(run_id: UUID, db: Annotated[AsyncSession, Depends(get_db_session)], user: Annotated[User, Depends(get_current_user)], settings: Annotated[Settings, Depends(get_settings)]):
+    project_id = await db.scalar(select(ExecutionRun.project_id).join(Project).where(ExecutionRun.id == run_id, Project.owner_id == user.id))
+    if project_id is None:
+        raise HTTPException(status_code=404, detail="Execution run not found")
+    await close_interrupted_executions(db, project_id, settings.EXECUTION_STALE_AFTER_SECONDS)
     run = await db.scalar(select(ExecutionRun).join(Project).options(
         selectinload(ExecutionRun.results).selectinload(ExecutionResult.test_case),
         selectinload(ExecutionRun.results).selectinload(ExecutionResult.execution_plan_case),
