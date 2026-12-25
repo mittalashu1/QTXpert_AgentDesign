@@ -247,15 +247,17 @@ class AndroidSession:
                 pass
 
 
-def _post_relay(client, url, headers, *, body=None) -> httpx.Response:
+def _post_relay(client, url, headers, *, body=None, retry_write_errors=True) -> httpx.Response:
     for attempt, delay in enumerate(RELAY_RETRY_DELAYS, start=1):
         if delay:
             time.sleep(delay)
         final_attempt = attempt == len(RELAY_RETRY_DELAYS)
         try:
             response = client.post(url, headers=headers, json=body)
-        except httpx.TransportError:
-            if final_attempt:
+        except httpx.TransportError as exc:
+            if final_attempt or (
+                not retry_write_errors and isinstance(exc, (httpx.WriteError, httpx.WriteTimeout))
+            ):
                 raise
             continue
         if final_attempt or response.status_code not in RELAY_RETRY_STATUSES:
@@ -303,7 +305,26 @@ def run_session(client, base_url, headers, manifest, appium_url, ready_devices, 
                         result = {"status": "invalid argument", "value": {"message": str(exc)[:200]}}
                     last_answer = {"command_id": command_id, "response_json": json.dumps(result)}
 
-                answer = _post_relay(client, f"{session_url}/answer", headers, body=last_answer)
+                answering_screenshot = command["name"] == "screenshot"
+                try:
+                    answer = _post_relay(
+                        client, f"{session_url}/answer", headers, body=last_answer,
+                        retry_write_errors=not answering_screenshot,
+                    )
+                except (httpx.WriteError, httpx.WriteTimeout):
+                    if not answering_screenshot:
+                        raise
+                    answer = None
+                if answering_screenshot and (answer is None or answer.status_code == 413):
+                    # A missing image should not abandon the device session.
+                    # Save the small reply under the same ID so redelivery
+                    # does not capture another image or repeat a device action.
+                    logging.getLogger(__name__).warning("Retrying the screenshot reply without the image.")
+                    last_answer = {"command_id": command_id, "response_json": json.dumps({
+                        "status": "unknown error",
+                        "value": {"message": "The runner could not upload the screenshot."},
+                    })}
+                    answer = _post_relay(client, f"{session_url}/answer", headers, body=last_answer)
                 if answer.status_code == 401:
                     return
                 if answer.status_code != 409:
