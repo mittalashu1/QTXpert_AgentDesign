@@ -106,6 +106,7 @@ still shown when a model has no configured rate.
 | `ALLOWED_UPLOAD_EXTENSIONS` | pdf,docx,txt,md,json,csv,… | Accepted document, test-data, media and APK/IPA formats |
 | `UPLOAD_STORAGE_BACKEND` | postgres_chunks | Shared Upload Repository backend (`postgres_chunks` for compatibility or `object_store` for R2/S3-compatible storage) |
 | `UPLOAD_STORAGE_PATH` | ./storage/uploads | Local working path used by the repository fallback; repository metadata and bytes remain project-scoped and reusable |
+| `EXECUTION_STALE_AFTER_SECONDS` | 300 | How long a hosted Test Execution run may go without a worker heartbeat before it is closed as interrupted |
 | `RATE_LIMIT_PER_MINUTE` | 60 | Per-client-IP request budget |
 
 ## Frontend (`frontend/.env`)

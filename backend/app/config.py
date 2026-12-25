@@ -8,7 +8,7 @@ secret or environment-specific value is ever hardcoded.
 from functools import lru_cache
 from typing import List, Literal, Optional
 
-from pydantic import Field, field_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -16,6 +16,7 @@ DEFAULT_LLM_COST_RATES_JSON = (
     '{"gemini:gemini-3.5-flash-lite":{"input":0.30,"output":2.50},'
     '"gemini:gemini-3.5-flash":{"input":1.50,"output":9.00}}'
 )
+PLACEHOLDER_JWT_SECRETS = {"", "CHANGE_ME_IN_ENV", "change_me_to_a_long_random_string"}
 
 
 class Settings(BaseSettings):
@@ -170,6 +171,9 @@ class Settings(BaseSettings):
     MAX_REQUIREMENTS_PER_GENERATION: int = 20
     MAX_SCENARIOS_PER_GENERATION: int = 40
     GENERATION_STALE_AFTER_SECONDS: int = 900
+    # Hosted Test Execution workers report every 30 seconds. A run that stays
+    # quiet for this long lost its worker and is closed as interrupted.
+    EXECUTION_STALE_AFTER_SECONDS: int = Field(default=300, ge=120, le=86400)
     ALLOWED_UPLOAD_EXTENSIONS: str = (
         "pdf,docx,pptx,txt,md,json,csv,xlsx,xls,xml,yaml,yml,html,htm,"
         "apk,ipa,zip,mp4,mov,webm,png,jpg,jpeg"
@@ -369,10 +373,12 @@ class Settings(BaseSettings):
     RATE_LIMIT_PER_MINUTE: int = 60
     LOCAL_RUNNER_RATE_LIMIT_PER_MINUTE: int = Field(default=600, ge=60, le=3000)
 
-    @field_validator("JWT_SECRET")
-    @classmethod
-    def validate_jwt_secret_in_prod(cls, v: str, info):
-        return v
+    @model_validator(mode="after")
+    def require_production_jwt_secret(self) -> "Settings":
+        """Refuse to sign production sessions with a value published in this repository."""
+        if self.APP_ENV == "production" and self.JWT_SECRET.strip() in PLACEHOLDER_JWT_SECRETS:
+            raise ValueError("Set JWT_SECRET to a long random value before starting in production.")
+        return self
 
 
 @lru_cache

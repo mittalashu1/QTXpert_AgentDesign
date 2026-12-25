@@ -47,6 +47,7 @@ from app.services.authored_execution import (
 )
 from app.services.browserstack_errors import upload_error_message
 from app.services.defect_logging import safe_target_reference, secret_safe_text
+from app.services.execution_recovery import close_interrupted_executions, execution_heartbeat
 from app.services.upload_repository import UploadRepositoryService
 
 router = APIRouter(tags=["execution"])
@@ -983,6 +984,11 @@ def _compile_steps(steps: list, base_url: str) -> list[tuple[str, str, str | Non
 
 
 async def _run_execution(run_id: UUID) -> None:
+    async with execution_heartbeat(run_id):
+        await _run_execution_worker(run_id)
+
+
+async def _run_execution_worker(run_id: UUID) -> None:
     # Keep the existing Playwright path fast and isolated while dispatching
     # mobile plans to the Appium/BrowserStack adapter.
     async with AsyncSessionLocal() as probe:
@@ -1242,8 +1248,9 @@ async def create_execution(
 
 
 @router.get("/executions", response_model=list[ExecutionRunOut])
-async def list_executions(project_id: UUID, db: Annotated[AsyncSession, Depends(get_db_session)], user: Annotated[User, Depends(get_current_user)]):
+async def list_executions(project_id: UUID, db: Annotated[AsyncSession, Depends(get_db_session)], user: Annotated[User, Depends(get_current_user)], settings: Annotated[Settings, Depends(get_settings)]):
     await _owned_project(db, project_id, user.id)
+    await close_interrupted_executions(db, project_id, settings.EXECUTION_STALE_AFTER_SECONDS)
     return (await db.scalars(select(ExecutionRun).options(
         selectinload(ExecutionRun.results).selectinload(ExecutionResult.test_case),
         selectinload(ExecutionRun.results).selectinload(ExecutionResult.execution_plan_case),
@@ -1252,7 +1259,11 @@ async def list_executions(project_id: UUID, db: Annotated[AsyncSession, Depends(
 
 
 @router.get("/executions/{run_id}", response_model=ExecutionRunOut)
-async def get_execution(run_id: UUID, db: Annotated[AsyncSession, Depends(get_db_session)], user: Annotated[User, Depends(get_current_user)]):
+async def get_execution(run_id: UUID, db: Annotated[AsyncSession, Depends(get_db_session)], user: Annotated[User, Depends(get_current_user)], settings: Annotated[Settings, Depends(get_settings)]):
+    project_id = await db.scalar(select(ExecutionRun.project_id).join(Project).where(ExecutionRun.id == run_id, Project.owner_id == user.id))
+    if project_id is None:
+        raise HTTPException(status_code=404, detail="Execution run not found")
+    await close_interrupted_executions(db, project_id, settings.EXECUTION_STALE_AFTER_SECONDS)
     run = await db.scalar(select(ExecutionRun).join(Project).options(
         selectinload(ExecutionRun.results).selectinload(ExecutionResult.test_case),
         selectinload(ExecutionRun.results).selectinload(ExecutionResult.execution_plan_case),
