@@ -13,13 +13,16 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from app.api.routes import executions
+from app.api.routes import autopilot, executions
 from app.auth.jwt import create_token
+from app.api.routes.local_runners import _digest
 from app.config import get_settings
+from app.database.models.autopilot_job import AutopilotJob
 from app.database.models.document_intelligence import DocumentAnalysisRun
 from app.database.models.execution import ExecutionResult, ExecutionRun, ExecutionStatus, ResultStatus
 from app.database.models.execution_plan import ExecutionPlan
 from app.database.models.generation_run import GenerationRun
+from app.database.models.local_runner import LocalDeviceRunner, LocalRunnerJob
 from app.database.models.project import Project
 from app.database.models.test_case import Priority, Severity, TestCase, TestCaseType
 from app.database.models.user import User, UserRole
@@ -64,6 +67,27 @@ async def world(client):
         await db.commit()
     client.headers["Authorization"] = f"Bearer {create_token(get_settings(), str(user.id), 'access', 0)}"
 
+    async def add_runner():
+        token = "qtxrunner_" + uuid4().hex * 2
+        async with sessions() as db:
+            runner = LocalDeviceRunner(
+                owner_id=user.id, project_id=project.id, name="Laptop", status="active",
+                capabilities={"platforms": ["android"]}, runner_token_hash=_digest(token),
+            )
+            db.add(runner)
+            await db.commit()
+            return runner.id, {"Authorization": f"Bearer {token}"}
+
+    async def add_paired_run(pinned_to, **job):
+        run_id, plan_id = await add_run(provider="local_runner")
+        async with sessions() as db:
+            run = await db.get(ExecutionRun, run_id)
+            run.target_kind = "android"
+            run.target_metadata = {"selected_runner_id": str(pinned_to)}
+            db.add(LocalRunnerJob(execution_run_id=run_id, **job))
+            await db.commit()
+        return run_id, plan_id
+
     async def add_run(*, status=ExecutionStatus.RUNNING, provider="playwright", updated_at=LONG_AGO):
         async with sessions() as db:
             plan = ExecutionPlan(project_id=project.id, created_by_id=user.id, name="Plan", status="running")
@@ -82,7 +106,8 @@ async def world(client):
             await db.commit()
             return run.id, plan.id
 
-    yield SimpleNamespace(client=client, sessions=sessions, project=project, user=user, add_run=add_run)
+    yield SimpleNamespace(client=client, sessions=sessions, project=project, user=user, add_run=add_run,
+                          add_runner=add_runner, add_paired_run=add_paired_run)
     app.dependency_overrides.clear()
     async with sessions() as db:
         # Results reference cases without a cascade, so remove runs first.
@@ -181,3 +206,91 @@ async def test_interrupted_document_review_is_closed(world):
 
     assert review["status"] == "failed"
     assert "start it again" in review["error_message"]
+
+
+async def _outcome(world, run_id, plan_id):
+    run = (await world.client.get(f"/api/v1/executions/{run_id}")).json()
+    plan = (await world.client.get(f"/api/v1/execution-plans/{plan_id}")).json()
+    return run["status"], plan["status"], sorted(item["status"] for item in run["results"])
+
+
+@pytest.mark.parametrize("lost_for, expected", [
+    (timedelta(minutes=5), ("running", "running", ["passed", "pending"])),
+    (timedelta(minutes=31), ("failed", "failed", ["blocked", "passed"])),
+])
+async def test_paired_run_waits_for_a_short_outage_only(world, lost_for, expected):
+    runner_id, _ = await world.add_runner()
+    run_id, plan_id = await world.add_paired_run(
+        runner_id, runner_id=runner_id, status="leased", attempt_count=1,
+        lease_expires_at=datetime.now(timezone.utc) - lost_for,
+    )
+
+    assert await _outcome(world, run_id, plan_id) == expected
+
+
+async def test_removing_a_runner_closes_the_runs_only_it_could_take(world):
+    runner_id, _ = await world.add_runner()
+    run_id, plan_id = await world.add_paired_run(runner_id, status="queued")
+
+    assert (await world.client.delete(f"/api/v1/local-runners/{runner_id}")).status_code == 204
+
+    assert await _outcome(world, run_id, plan_id) == ("failed", "failed", ["blocked", "passed"])
+
+
+async def test_exhausted_runner_retries_release_the_plan(world):
+    runner_id, headers = await world.add_runner()
+    run_id, plan_id = await world.add_paired_run(
+        runner_id, runner_id=runner_id, status="leased", attempt_count=3,
+        lease_expires_at=datetime.now(timezone.utc) - timedelta(minutes=2),
+    )
+
+    claimed = await world.client.post(f"/api/v1/local-runners/{runner_id}/jobs/claim", headers=headers)
+
+    assert claimed.status_code == 204
+    assert await _outcome(world, run_id, plan_id) == ("failed", "failed", ["blocked", "passed"])
+
+
+async def _add_suite(world, *, quiet_for):
+    beat = datetime.now(timezone.utc) - quiet_for
+    run_id = str(uuid4())
+    async with world.sessions() as db:
+        job = AutopilotJob(
+            job_id=str(uuid4()), owner_id=world.user.id, project_id=world.project.id, filename="app.apk",
+            phase="exploring", status="analyzed", updated_at=beat,
+            suite_run={"run_id": run_id, "status": "running", "updated_at": beat.isoformat(), "activity": "discovery"},
+        )
+        db.add(job)
+        await db.commit()
+        return job.job_id, run_id
+
+
+async def _suite_guard(world, job_id):
+    async with world.sessions() as db:
+        record = await autopilot._safe_job_record(db, job_id, world.user.id)
+        job = {"phase": record.phase, "updated_at": record.updated_at.isoformat()}
+        autopilot._ensure_runtime_operation_available(job, record, "start case execution")
+
+
+async def test_autopilot_can_restart_after_its_worker_was_lost_during_discovery(world):
+    live, _ = await _add_suite(world, quiet_for=timedelta(minutes=1))
+    lost, _ = await _add_suite(world, quiet_for=timedelta(minutes=6))
+
+    with pytest.raises(autopilot.HTTPException, match="409"):
+        await _suite_guard(world, live)
+    await _suite_guard(world, lost)
+
+
+async def test_autopilot_worker_keeps_a_long_discovery_alive(world, monkeypatch):
+    job_id, run_id = await _add_suite(world, quiet_for=timedelta(minutes=6))
+    monkeypatch.setattr(autopilot, "AsyncSessionLocal", world.sessions)
+    monkeypatch.setattr(autopilot, "_SUITE_HEARTBEAT_SECONDS", 0.05)
+
+    task = asyncio.create_task(autopilot._keep_suite_run_alive(job_id, run_id))
+    await asyncio.sleep(0.5)
+    task.cancel()
+
+    async with world.sessions() as db:
+        record = await autopilot._safe_job_record(db, job_id, world.user.id)
+        assert autopilot._suite_run_state(record).status == "running"
+        assert record.suite_run["activity"] == "discovery"
+        assert record.updated_at < datetime.now(timezone.utc) - timedelta(minutes=5)

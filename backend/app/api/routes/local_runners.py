@@ -37,6 +37,7 @@ from app.database.session import get_db_session
 from app.services.defect_logging import secret_safe_text
 from app.services.authored_execution import prepare_authored_cases, record_ui_outcome
 from app.services.local_autopilot import APK_SERIAL, pack, unpack
+from app.services.execution_recovery import close_run, release_plans
 from app.services.upload_repository import UploadRepositoryService
 
 router = APIRouter(prefix="/local-runners", tags=["local-device-runners"])
@@ -276,6 +277,29 @@ async def revoke_runner(
     reservation = await db.get(LocalAutopilotSession, runner.id, with_for_update=True)
     if reservation is not None:
         await db.delete(reservation)
+    # No other runner may take a run that was pinned to this one, so close it
+    # instead of leaving it queued forever.
+    now = datetime.now(timezone.utc)
+    pinned = (await db.scalars(
+        select(ExecutionRun)
+        .options(selectinload(ExecutionRun.results))
+        .where(
+            ExecutionRun.project_id == runner.project_id,
+            ExecutionRun.provider == "local_runner",
+            ExecutionRun.status.in_([ExecutionStatus.QUEUED, ExecutionStatus.RUNNING]),
+            ExecutionRun.target_metadata["selected_runner_id"].as_string() == str(runner.id),
+        )
+        .with_for_update(of=ExecutionRun)
+    )).all()
+    for run in pinned:
+        close_run(run, "The paired Android runner was removed before this test finished.", now)
+        job = await db.get(LocalRunnerJob, run.id)
+        if job is not None:
+            job.status = "failed"
+            job.last_error = "Runner removed"
+            job.lease_token_hash = None
+            job.lease_expires_at = None
+    await release_plans(db, pinned)
     jobs = await db.scalars(
         select(LocalRunnerJob).where(LocalRunnerJob.runner_id == runner.id, LocalRunnerJob.status == "leased")
     )
@@ -407,14 +431,11 @@ async def claim_job(
         if job.attempt_count >= MAX_ATTEMPTS:
             job.status = "failed"
             job.last_error = "Runner lease expired after the retry limit"
-            run.status = ExecutionStatus.FAILED
-            run.completed_at = now
-            for result in run.results:
-                if result.status == ResultStatus.PENDING:
-                    result.status = ResultStatus.BLOCKED
-                    result.error_message = "Local runner stopped responding before completing this test."
-            run.blocked_tests = sum(item.status == ResultStatus.BLOCKED for item in run.results)
-            run.failed_tests = sum(item.status == ResultStatus.FAILED for item in run.results)
+            job.lease_token_hash = None
+            job.lease_expires_at = None
+            close_run(run, "Local runner stopped responding before completing this test.", now)
+            if run.execution_plan is not None:
+                run.execution_plan.status = "failed"
             await db.commit()
             return Response(status_code=status.HTTP_204_NO_CONTENT)
         job.attempt_count += 1
