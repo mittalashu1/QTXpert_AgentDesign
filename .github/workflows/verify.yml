@@ -58,6 +58,8 @@ jobs:
           # Match the Python runtime supplied by the production Playwright image.
           python-version: "3.12"
       - run: pip install -r requirements.txt
+      # The web workflow test runs its cases in a real browser.
+      - run: python -m playwright install --with-deps chromium
       - run: python -m compileall -q app alembic
       - run: test "$(alembic heads | wc -l)" -eq 1
       - run: alembic upgrade head

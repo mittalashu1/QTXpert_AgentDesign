@@ -253,9 +253,13 @@ class TestGenerationService:
                 system_prompt = (
                     "You are a senior software test architect. Analyze only the supplied product "
                     "context and return a non-empty JSON object with keys summary and test_cases. "
-                    "Each test case must contain scenario, objective, preconditions, steps, "
-                    "expected_result, test_type, priority, severity, risk_level, and "
-                    "is_automation_candidate. steps must be an array of concise action strings. "
+                    "Each test case must contain requirement_traceability, scenario, objective, "
+                    "preconditions, test_data, steps, expected_result, test_type, priority, severity, "
+                    "risk_level, and is_automation_candidate. steps must be an array of concise action "
+                    "strings, one user action each, including any sign-in. requirement_traceability is the "
+                    "requirement's own ID or number, or a short quote of it. test_data is an object with the "
+                    "non-secret values the steps use; never put a password in it. When the context gives the "
+                    "wording of a message, copy it exactly into expected_result. "
                     "Use observable, product-specific behavior. Never emit placeholders, generic "
                     "templates, or repeat the user's instruction as the scenario."
                 )
@@ -276,7 +280,7 @@ class TestGenerationService:
                         )
                         result = await _call_json(
                             provider, system_prompt, user_prompt,
-                            timeout_seconds=45, max_retries=0, max_tokens=2200,
+                            max_retries=1, max_tokens=max(4096, self._settings.LLM_MAX_TOKENS),
                         )
                         logger.info(
                             "interactive_batch_completed run_id=%s focus=%s duration_seconds=%.2f",

@@ -127,6 +127,11 @@ export const executionPlansApi = {
     apiClient.get<ExecutionFixture[]>(`/execution-plans/${planId}/fixtures`, { params: target }),
   bindFixtures: (planId: string, bindings: Record<string, ExecutionFixtureBinding>) =>
     apiClient.patch<ExecutionPlan>(`/execution-plans/${planId}/fixtures`, { bindings }),
+  saveFixture: (planId: string, payload: {
+    target_kind: ExecutionTargetKind; app_asset_id?: string; base_url?: string; input_key: string; value: string;
+  }) => apiClient.post<ExecutionPlan>(`/execution-plans/${planId}/fixtures`, payload),
+  prepareAutomation: (planId: string, target: { target_kind: ExecutionTargetKind; app_asset_id?: string; base_url?: string }) =>
+    apiClient.post<ExecutionPlan>(`/execution-plans/${planId}/prepare-automation`, target),
   preflight: (planId: string, payload: {
     target_kind: ExecutionTargetKind;
     provider: ExecutionProvider;

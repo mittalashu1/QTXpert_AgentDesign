@@ -2,7 +2,7 @@ from datetime import datetime
 from uuid import UUID
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.schemas.authored_execution import AuthoredAutomation, FixtureBinding
 
@@ -220,6 +220,11 @@ class ExecutionRunOut(BaseModel):
     completed_at: datetime | None
     created_at: datetime
     results: list[ExecutionResultOut] = Field(default_factory=list)
+
+    @field_validator("results")
+    @classmethod
+    def in_plan_order(cls, value: list[ExecutionResultOut]) -> list[ExecutionResultOut]:
+        return sorted(value, key=lambda item: item.test_case_key)
 
 
 class ExecutionPlanCaseOut(BaseModel):

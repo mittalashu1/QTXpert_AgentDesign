@@ -391,7 +391,10 @@ def _device_was_lost(exc: Exception) -> bool:
     if type(exc).__name__ == "InvalidSessionIdException" or type(exc).__module__.startswith("urllib3"):
         return True
     message = str(exc).casefold()
-    return any(marker in message for marker in DEVICE_LOST_MARKERS)
+    return any(marker in message for marker in DEVICE_LOST_MARKERS) or bool(
+        # adb quotes the serial number: "device 'R58N12ABCDE' not found".
+        re.search(r"\bdevice '[^']*' (?:not found|is offline)", message)
+    )
 
 
 def _validate_startup_ui(source: str) -> None:

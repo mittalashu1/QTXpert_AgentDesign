@@ -346,22 +346,26 @@ class LocalRunnerProtocolTests(unittest.TestCase):
 
     def test_lost_device_blocks_tests_instead_of_reporting_product_failures(self):
         from selenium.common.exceptions import NoSuchElementException, WebDriverException
-        driver = MagicMock(capabilities={}, page_source="<node text='Home'/>")
-        driver.get_screenshot_as_png.return_value = b""
-        missing = MagicMock(side_effect=[
-            NoSuchElementException("missing"), WebDriverException("socket hang up"), AssertionError("must not run"),
-        ])
-        driver.find_element = missing
-        cases = [{"result_id": name, "steps": ["tap Pay"]} for name in ("product", "device", "after")]
-        with patch("agent.inspect_local_stack", return_value={"devices": ["usb-device"]}), patch(
-            "appium.webdriver.Remote", return_value=driver,
-        ), patch("agent.time.sleep"):
-            report = execute_android_job(Path("app.apk"), {"target_kind": "android", "cases": cases}, "http://127.0.0.1:4723")
-        self.assertEqual(
-            [(item["result_id"], item["status"]) for item in report["results"]],
-            [("product", "failed"), ("device", "blocked"), ("after", "blocked")],
-        )
-        self.assertEqual(missing.call_count, 2)
+        for reported in ("socket hang up", "adb: device 'R58N12ABCDE' not found"):
+            with self.subTest(reported):
+                driver = MagicMock(capabilities={}, page_source="<node text='Home'/>")
+                driver.get_screenshot_as_png.return_value = b""
+                missing = MagicMock(side_effect=[
+                    NoSuchElementException("missing"), WebDriverException(reported), AssertionError("must not run"),
+                ])
+                driver.find_element = missing
+                cases = [{"result_id": name, "steps": ["tap Pay"]} for name in ("product", "device", "after")]
+                with patch("agent.inspect_local_stack", return_value={"devices": ["usb-device"]}), patch(
+                    "appium.webdriver.Remote", return_value=driver,
+                ), patch("agent.time.sleep"):
+                    report = execute_android_job(
+                        Path("app.apk"), {"target_kind": "android", "cases": cases}, "http://127.0.0.1:4723",
+                    )
+                self.assertEqual(
+                    [(item["result_id"], item["status"]) for item in report["results"]],
+                    [("product", "failed"), ("device", "blocked"), ("after", "blocked")],
+                )
+                self.assertEqual(missing.call_count, 2)
 
     def test_system_crash_dialog_cannot_validate_app_startup(self):
         for source in ("", '<node resource-id="android:id/aerr_close"/>', '<node resource-id="android:id/aerr_wait"/>'):

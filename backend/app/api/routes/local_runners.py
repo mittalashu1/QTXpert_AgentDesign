@@ -28,7 +28,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps.auth_deps import get_current_user
 from app.config import get_settings
-from app.database.models.execution import ExecutionResult, ExecutionRun, ExecutionStatus, ResultStatus
+from app.database.models.execution import ExecutionResult, ExecutionRun, ExecutionStatus, ResultStatus, in_plan_order
 from app.database.models.local_runner import LocalAutopilotSession, LocalDeviceRunner, LocalRunnerJob
 from app.database.models.project import Project
 from app.database.models.user import User
@@ -393,7 +393,7 @@ async def claim_job(
         job.last_error = "Execution run no longer exists"
         await db.commit()
         return Response(status_code=status.HTTP_204_NO_CONTENT)
-    pending_results = [item for item in run.results if item.status == ResultStatus.PENDING]
+    pending_results = in_plan_order(item for item in run.results if item.status == ResultStatus.PENDING)
     authored_pending = [item for item in pending_results if (item.execution_spec or {}).get("automation")]
     if authored_pending and not (runner.capabilities or {}).get("autopilot_android"):
         await db.commit()
@@ -467,7 +467,7 @@ async def claim_job(
             "title": getattr(case, "scenario", "Mobile test"),
             "steps": list(spec["legacy_steps"] if "legacy_steps" in spec else getattr(case, "steps", []) or []),
             "ledger_identity": spec.get("ledger_identity"),
-            **authored,
+            **{key: value for key, value in authored.items() if key != "private_values"},
         })
     await db.commit()
     return {
