@@ -5,28 +5,19 @@ Set TEST_POSTGRES_URL to a disposable, migrated database to run these tests.
 import asyncio
 import os
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import update
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.pool import NullPool
+from sqlalchemy import select, update
 
 from app.api.routes import autopilot, executions
 from app.auth.jwt import create_token
-from app.api.routes.local_runners import _digest
 from app.config import get_settings
 from app.database.models.autopilot_job import AutopilotJob
 from app.database.models.document_intelligence import DocumentAnalysisRun
-from app.database.models.execution import ExecutionResult, ExecutionRun, ExecutionStatus, ResultStatus
+from app.database.models.execution import ExecutionRun, ExecutionStatus
 from app.database.models.execution_plan import ExecutionPlan
-from app.database.models.generation_run import GenerationRun
-from app.database.models.local_runner import LocalDeviceRunner, LocalRunnerJob
-from app.database.models.project import Project
-from app.database.models.test_case import Priority, Severity, TestCase, TestCaseType
-from app.database.models.user import User, UserRole
-from app.database.session import get_db_session
 from app.main import app
 from app.services import execution_recovery
 
@@ -211,3 +202,28 @@ async def test_autopilot_worker_keeps_a_long_discovery_alive(world, monkeypatch)
         assert autopilot._suite_run_state(record).status == "running"
         assert record.suite_run["activity"] == "discovery"
         assert record.updated_at < datetime.now(timezone.utc) - timedelta(minutes=5)
+
+
+async def test_discovery_with_saved_sign_in_does_not_lock_its_own_job(world, monkeypatch):
+    """Discovery updates the job from another session, so the request must not hold the row."""
+    job_id, _ = await _add_suite(world, quiet_for=timedelta(hours=1))
+    async with world.sessions() as db:
+        record = await autopilot._safe_job_record(db, job_id, world.user.id)
+        record.phase, record.suite_run = "plan_pending_review", None
+        record.setup_profile = {"job_id": job_id, "reuse_existing_test_data": True, "safe_authentication_approved": True}
+        await db.commit()
+    monkeypatch.setattr(autopilot, "credential_value_available", lambda setup: True)
+    monkeypatch.setattr(autopilot, "_require_owned_job", AsyncMock(return_value={"job_id": job_id, "phase": "plan_pending_review"}))
+
+    async def discover(*_, **__):
+        async with world.sessions() as other:
+            await other.execute(select(AutopilotJob.id).where(AutopilotJob.job_id == job_id).with_for_update(nowait=True))
+        raise autopilot.HTTPException(status_code=418, detail="reached the device")
+
+    monkeypatch.setattr(autopilot, "_discover_autopilot_target", discover)
+
+    response = await world.client.post(
+        f"/api/v1/autopilot/{job_id}/discover", json={"provider": "local_runner", "reuse_existing_test_data": True},
+    )
+
+    assert response.status_code == 418, response.text

@@ -6,6 +6,7 @@ that maps the written steps to the controls it is offered.
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs
 from uuid import uuid4
 
@@ -18,6 +19,9 @@ from app.database.models.autopilot_job import AutopilotJob
 from app.database.models.generation_run import RunStatus
 from app.database.models.test_case import Priority, Severity, TestCase, TestCaseType
 from app.llm.base import LLMResponse
+from app.schemas.autopilot import (
+    AutopilotDiscoveryResult, AutopilotSuiteRequest, DiscoveredScreen, QTXIRStep, QTXTestIR,
+)
 from app.services.autopilot import AutopilotPrototypeService
 from app.services.autopilot_input_store import _fernet
 from app.services.autopilot_web import AutopilotWebService
@@ -48,7 +52,12 @@ class Site(BaseHTTPRequestHandler):
 
     def do_GET(self):
         signed_in = "ok=1" in (self.headers.get("Cookie") or "")
-        self.page((BOOKING if signed_in else SIGN_IN).format(note=""))
+        # Like most sites, a signed-in visitor cannot return to the sign-in page.
+        if signed_in == (self.path == "/visits"):
+            return self.page((BOOKING if signed_in else SIGN_IN).format(note=""))
+        self.send_response(303)
+        self.send_header("Location", "/visits" if signed_in else "/")
+        self.end_headers()
 
     def do_POST(self):
         length = int(self.headers["Content-Length"])
@@ -232,3 +241,61 @@ async def test_steps_cannot_be_prepared_before_the_site_is_explored(world):
 
     assert refused.status_code == 409
     assert "Autopilot" in refused.json()["detail"]
+
+
+async def test_autopilot_suite_checks_the_sign_in_page_and_the_pages_behind_it(browser, site, tmp_path, monkeypatch):
+    """Checking the sign-in page must not be mistaken for a failed sign-in, which stops the suite."""
+    settings = get_settings()
+    prototype = AutopilotPrototypeService(settings)
+    monkeypatch.setattr(prototype, "load_job", AsyncMock(return_value={"target_url": site}))
+    monkeypatch.setattr(prototype, "validate_web_url", lambda url, **_: url)
+    monkeypatch.setattr(prototype, "_job_dir", lambda _: tmp_path)
+    service = AutopilotWebService(settings, prototype)
+    monkeypatch.setattr(service, "_safe_route", lambda route: route.continue_())
+    page = await browser.new_page()
+    screens = []
+    for path in ("/", "/visits"):
+        await page.goto(site + path)
+        screens.append(DiscoveredScreen(
+            screen_id=f"screen-{len(screens)}", fingerprint=path, url=page.url, title="Visits",
+            controls=service._ensure_auth_input_semantics(await service._controls(page)),
+        ))
+        if path == "/":
+            await page.fill("#email", ACCOUNT["username"])
+            await page.fill("#pw", ACCOUNT["password"])
+            await page.click("button")
+            await page.wait_for_load_state()
+    await page.close()
+    discovery = AutopilotDiscoveryResult(
+        job_id="job", status="completed", provider="playwright", target_kind="web", device_name="Chromium",
+        started_at="2026-01-01T00:00:00Z", finished_at="2026-01-01T00:00:01Z", duration_seconds=1, screens=screens,
+    )
+
+    def case(name, screen, *steps, **extra):
+        return QTXTestIR(
+            test_id=name, title=name, suite="Functional", priority="high", readiness="executable",
+            source="deterministic", page_url=screens[screen].url, **extra,
+            steps=[QTXIRStep(
+                action=action, description=action, screen_id=f"screen-{screen}", locator_strategy="css",
+                locator_value=locator, value=value, target=locator,
+            ) for action, locator, value in steps],
+        )
+
+    secrets = {f"__{key}": value for key, value in ACCOUNT.items()}
+    branch = [("fill", "#branch", "QTXpert sample"), ("assert_value", "#branch", "QTXpert sample")]
+    result = await service.safe_suite("job", AutopilotSuiteRequest(target_kind="web"), [
+        case("sign-in page", 0, ("assert_visible", "#email", None)),
+        case("visits", 1, ("assert_visible", "#date", None)),
+        case("sign-in page again", 0, ("assert_visible", "#pw", None)),
+        case("branch list", 1, *branch, synthetic_data_strategy="valid_field_probe"),
+        case("unknown branch", 1, *branch),
+    ], {**secrets, "__auth_approved": "1"}, set(secrets), discovery=discovery)
+
+    assert {item.test_id: (item.status, item.error) for item in result.tests} == {
+        "sign-in page": ("passed", None),
+        "visits": ("passed", None),
+        "sign-in page again": ("passed", None),
+        "branch list": ("passed", None),
+        "unknown branch": ("failed", "The saved value is not an option in #branch"),
+    }
+    assert result.sign_in_required is False

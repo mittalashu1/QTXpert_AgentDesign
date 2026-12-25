@@ -1794,6 +1794,10 @@ async def _prepare_runtime_test_data(
             and setup.safe_authentication_approved
             and credential_value_available(setup)
         ):
+            if commit:
+                # Release the caller's row lock. Discovery updates this job from
+                # another session and would otherwise wait for its own request.
+                await db.commit()
             return
 
     instructions, inputs, reuse, modules = _starting_instructions(payload.run_instructions, [], reuse)
