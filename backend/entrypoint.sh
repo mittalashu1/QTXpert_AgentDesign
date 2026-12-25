@@ -48,6 +48,10 @@ if [ "${AWS_APM_ENABLED:-false}" = "true" ]; then
     export OTEL_LOGS_EXPORTER="${OTEL_LOGS_EXPORTER:-none}"
   fi
 
+  # The FastAPI instrumentation in this ADOT release raises on every route of
+  # the installed FastAPI version. app.main traces requests at ASGI level instead.
+  export OTEL_PYTHON_DISABLED_INSTRUMENTATIONS="${OTEL_PYTHON_DISABLED_INSTRUMENTATIONS:+${OTEL_PYTHON_DISABLED_INSTRUMENTATIONS},}fastapi"
+
   echo "AWS APM enabled service=${service_name} environment=${environment_name} region=${aws_region} trace_sample=${OTEL_TRACES_SAMPLER_ARG}"
   exec opentelemetry-instrument uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8000}"
 fi
