@@ -1,6 +1,7 @@
 """FastAPI application entrypoint."""
 import asyncio
 import logging
+import os
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -59,6 +60,14 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     app.add_middleware(RateLimitMiddleware, settings=settings_obj)
+    if os.environ.get("AWS_APM_ENABLED") == "true":
+        # Installed with the AWS telemetry package and only needed when it is on.
+        from opentelemetry.instrumentation.asgi import OpenTelemetryMiddleware
+
+        app.add_middleware(
+            OpenTelemetryMiddleware,
+            default_span_details=lambda scope: (scope.get("method", scope["type"]), {}),
+        )
 
     prefix = settings_obj.API_V1_PREFIX
     app.include_router(auth.router, prefix=prefix)
