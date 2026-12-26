@@ -3804,6 +3804,7 @@ class AutopilotPrototypeService:
                     merged.append(test)
                     seen_runtime_ids.add(test.id)
         merged = cls._filter_tests_for_requested_scope(merged, analysis.scope.requested_test_types)
+        merged.extend(cls._web_journey_tests(discovery, screen_map))
         existing_prompt_keys = {test.id for test in merged}
         merged.extend(test for test in prompt_tests if test.id not in existing_prompt_keys)
         existing_checkpoint_keys = {test.id for test in merged}
@@ -3876,6 +3877,45 @@ class AutopilotPrototypeService:
                 "input_summary": input_summary,
             }
         )
+
+    @classmethod
+    def _web_journey_tests(
+        cls, discovery: AutopilotDiscoveryResult, screens: dict[str, DiscoveredScreen],
+    ) -> list[AutopilotTest]:
+        """One case for each transaction that was followed on a confirmed test website."""
+        tests = []
+        for journey in discovery.web_journeys:
+            screen = screens.get(journey.start_screen_id)
+            label = (screen.page_label if screen else None) or "Website"
+            verbs = {"tap": "Tap", "fill": "Enter", "select": "Choose", "check": "Tick"}
+            tests.append(AutopilotTest(
+                id=cls._runtime_case_id("TRANSACTION", journey.journey_id, "complete"),
+                suite="Functional · Positive",
+                bucket="functional_positive",
+                title=f"{label} — Complete transaction: {journey.title}",
+                priority="critical",
+                severity="critical",
+                risk_level="high",
+                objective="Verify that a customer can complete this transaction and receives a confirmation.",
+                steps=[
+                    f"Open {label}",
+                    *(f"{verbs[step.action]} {step.target}" + (
+                        f": {step.value}" if step.value and step.action in {"fill", "select"} else ""
+                    ) for step in journey.steps),
+                    "Verify the website confirms the transaction",
+                ],
+                expected=[f"The website shows: {journey.confirmation}" if journey.confirmation
+                          else "The website confirms the transaction"],
+                destructive=True,
+                dependency=journey.stopped_reason,
+                evidence_required=["each transaction step", "confirmation shown by the website"],
+                journey=screen.journey if screen else None,
+                page_label=label,
+                page_url=journey.start_url,
+                runtime_screen_id=journey.start_screen_id,
+                web_journey_id=journey.journey_id,
+            ))
+        return tests
 
     @staticmethod
     def _build_web_tests(meta: Dict[str, Any]) -> List[AutopilotTest]:

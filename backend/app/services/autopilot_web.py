@@ -32,12 +32,14 @@ from app.schemas.autopilot import (
     DiscoveredTransition,
     DiscoveryLocator,
     QTXTestIR,
+    WebJourney,
 )
 from app.services.autopilot_field_probes import visible_copy_issue
 from app.services.autopilot import AutopilotPrototypeService
 from app.services.autopilot_stop import record_discovered_screens, stop_requested
 from app.services.appium_compat import ProviderLifecycleUnavailable
 from app.services.autopilot_instructions import is_transit, matches_module, route_path, scope_allows_navigation
+from app.services.autopilot_web_transactions import WebTransactionExplorer
 from app.services.autopilot_labels import observed_journey_label, observed_page_label
 
 logger = logging.getLogger(__name__)
@@ -67,6 +69,7 @@ _AUTOMATION_REFUSED = (
     "No cases were run and no defects were logged."
 )
 _PAGE_INSPECTION_SECONDS = 90
+_TRANSACTION_SECONDS = 300
 _BROWSER_CALL_SECONDS = 20
 # How long the crawl may take to end by itself before it is ended.
 _STOP_GRACE_SECONDS = 5
@@ -509,6 +512,12 @@ class AutopilotWebService:
         screen_limit = previous_screen_count + min(request.max_screens, self.settings.AUTOPILOT_WEB_MAX_PAGES)
         transitions = list(previous_discovery.transitions) if previous_discovery else []
         previous_transition_count = len(transitions)
+        journeys: list[WebJourney] = list(previous_discovery.web_journeys) if previous_discovery else []
+        target_host = urlparse(target_url).netloc
+        complete_transactions = bool(
+            request.full_uat_exploration and request.confirm_isolated_uat
+            and self.settings.full_uat_target_is_allowed("web", target_host, target_host)
+        )
         warnings = list(previous_discovery.warnings) if previous_discovery else []
         visited: set[str] = set()
         queue = list(dict.fromkeys([
@@ -888,6 +897,14 @@ class AutopilotWebService:
                             continue
                         warnings.append(f"Could not inspect {current_url}: {type(exc).__name__}: {str(exc)[:180]}")
 
+            async def follow_transactions() -> None:
+                journey_page = await context.new_page()
+                messages: list[str] = []
+                journey_page.on("dialog", partial(self._accept_dialog, messages, self._protected_values(input_values)))
+                await WebTransactionExplorer(
+                    journey_page, self._controls, partial(_same_origin, target_url), messages, stop_requested,
+                ).explore(screens, journeys, timeout_ms=self.settings.AUTOPILOT_WEB_TIMEOUT_SECONDS * 1000)
+
             try:
                 if await _finish_by(crawl(), crawl_deadline) and not stop_requested():
                     stop_override = "The website stopped responding, so discovery ended at its time limit."
@@ -907,6 +924,11 @@ class AutopilotWebService:
                     warnings.append(stop_override)
                 if modules and not any(screen.in_requested_scope for screen in screens):
                     warnings.append("The requested module was not observed on a reachable screen.")
+                # Wait for the last pass, so that the whole site is known first.
+                more_pages = reached_budget and len(screens) > previous_screen_count
+                if complete_transactions and screens and not journeys and not refusal and not more_pages and not stop_requested():
+                    if await _finish_by(follow_transactions(), time.perf_counter() + _TRANSACTION_SECONDS):
+                        warnings.append("Some transactions were not followed to the end within the time limit.")
             finally:
                 await _close_quietly(context.close())
         finished_at = datetime.now(timezone.utc)
@@ -934,6 +956,8 @@ class AutopilotWebService:
             duration_seconds=round(time.perf_counter() - started, 2),
             device_name="Chromium (headless)",
             observe_only=request.observe_only,
+            full_uat_exploration=request.full_uat_exploration,
+            web_journeys=journeys,
             screen_count=len(screens),
             control_count=sum(len(screen.controls) for screen in screens),
             safe_control_count=sum(sum(control.risk == "safe" for control in screen.controls) for screen in screens),
@@ -1128,7 +1152,14 @@ class AutopilotWebService:
                 page = None
                 dialogs: list[str] = []
                 selected_options: dict[str, str] = {}
-                dialog_handler = partial(self._record_dialog, dialogs, self._protected_values(input_values))
+                journey_messages: list[str] = []
+                follows_transaction = any(step.action == "assert_confirmation" for step in test.steps)
+                evidence["read_only"] = not follows_transaction
+                dialog_handler = (
+                    partial(self._accept_dialog, journey_messages, self._protected_values(input_values))
+                    if follows_transaction
+                    else partial(self._record_dialog, dialogs, self._protected_values(input_values))
+                )
                 reused_context = share_sign_in and signed_in_context is not None
                 replaying_sign_in = False
                 try:
@@ -1226,7 +1257,16 @@ class AutopilotWebService:
                             evidence["business_confirmation_visible"] = True
                             actions.append(action)
                             continue
+                        if step.action == "assert_confirmation":
+                            if not await self._confirmation_appeared(page, step.assertion or "", journey_messages):
+                                raise AssertionError(
+                                    f"The website did not confirm the transaction with \"{step.assertion}\"."
+                                )
+                            evidence["transaction_confirmed"] = True
+                            actions.append(action)
+                            continue
                         if step.action not in {
+                            "check",
                             "tap",
                             "click",
                             "assert_visible",
@@ -1278,12 +1318,23 @@ class AutopilotWebService:
                         if step.locator_strategy != "css" or not step.locator_value:
                             raise AssertionError("A deterministic CSS locator is required for this journey")
                         element = page.locator(step.locator_value)
+                        if follows_transaction:
+                            # The previous step may still be opening a dialog or page.
+                            try:
+                                await element.first.wait_for(state="visible", timeout=10_000)
+                            except Exception:
+                                raise AssertionError(f"The transaction did not reach {step.target}.") from None
                         if await element.count() != 1:
                             raise AssertionError(f"Journey control is missing or ambiguous: {step.target}")
                         if not await element.is_visible():
                             raise AssertionError(f"Journey control is not visible: {step.target}")
                         if step.action in {"tap", "click"}:
                             await element.click(timeout=10000)
+                            if follows_transaction:
+                                try:
+                                    await page.wait_for_load_state("networkidle", timeout=3000)
+                                except Exception:
+                                    pass
                             if not _same_origin(target_url, page.url):
                                 raise AssertionError("Journey navigated outside the selected website")
                             expected_screen = screens.get(step.expected_resulting_screen_id or "")
@@ -1321,6 +1372,8 @@ class AutopilotWebService:
                             await element.evaluate("el => el.blur()")
                         elif step.action == "clear":
                             await element.fill("")
+                        elif step.action == "check":
+                            await element.check(timeout=10_000)
                         elif step.action == "assert_value":
                             value = selected_options.get(
                                 step.locator_value, step.value or input_values.get(step.input_key or ""),
@@ -1498,6 +1551,24 @@ class AutopilotWebService:
             bucket_counts=self._bucket_counts(tests),
             tests=results,
         )
+
+    @staticmethod
+    async def _confirmation_appeared(page: Any, expected: str, messages: list[str]) -> bool:
+        wanted = " ".join(expected.split()).casefold()
+        for _ in range(20):
+            shown = await page.evaluate("() => document.body ? document.body.innerText : ''")
+            if any(wanted in " ".join(text.split()).casefold() for text in (shown, *messages)):
+                return True
+            await asyncio.sleep(0.5)
+        return False
+
+    async def _accept_dialog(self, messages: list[str], protected_values: tuple[str, ...], dialog: Any) -> None:
+        """Answer a message like a person who wants to finish the transaction."""
+        message = str(dialog.message or "")[:400]
+        for value in protected_values:
+            message = message.replace(value, "[redacted]")
+        messages.append(self.prototype._redact_context(message).strip())
+        await dialog.accept()
 
     async def _controls(
         self, page: Any, modules: list[str] | None = None, *, in_scope: bool = False,

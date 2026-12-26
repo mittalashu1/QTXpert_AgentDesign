@@ -129,7 +129,6 @@ type ProviderStatus = {
   device_farm_trial_minutes_total?: number | null;
   device_farm_trial_minutes_checked_at?: string | null;
   device_farm_trial_minutes_error?: string | null;
-  full_uat_sandbox_verified?: boolean;
   custom_appium_available: boolean;
   playwright_available?: boolean;
   custom_appium_reason?: string | null;
@@ -283,6 +282,9 @@ type SuiteResult = {
   executed_count: number; deferred_count?: number; passed_count: number; failed_count: number; skipped_count: number;
   promoted_count: number; bucket_counts?: Record<string, number>; error?: string | null; tests: SuiteTestResult[];
   execution_counts?: Record<string, number>;
+};
+type TestSystemStatus = {
+  target_kind: TargetKind; identity: string | null; confirmed: boolean; set_by_server: boolean; confirmed_at: string | null;
 };
 type SuiteSelection = {
   test_ids: string[]; buckets: TestBucket[]; coverage_modules: string[]; max_tests: number;
@@ -517,7 +519,7 @@ function coverageFromInstructions(instructions: string) {
   const includeTransactions = /^\s*(?:transactions|transaction processing|applications and transactions)\s*:\s*(?:yes|include|full|complete)\b/im.test(instructions);
   const includeSit = /\bSIT\b/i.test(scope) || /^\s*SIT\s*:\s*(?:yes|include)\b/im.test(instructions);
   const includeUat = includeTransactions || /\bUAT\b/i.test(scope) || /^\s*UAT\s*:\s*(?:yes|include)\b/im.test(instructions);
-  return { coverage, includeTransactions, includeUat, includeSit };
+  return { coverage, includeUat, includeSit };
 }
 
 const priorityColor: Record<TestCase["priority"], "error" | "warning" | "info" | "default"> = {
@@ -1284,12 +1286,22 @@ export default function AutopilotPage() {
     queryKey: ["autopilot-providers"],
     queryFn: () => apiClient.get<ProviderStatus>("/autopilot/providers").then((response) => response.data),
   });
+  const analysisJobId = analysis?.job_id;
+  const testSystem = useQuery({
+    queryKey: ["autopilot-test-system", analysisJobId],
+    queryFn: () => apiClient.get<TestSystemStatus>(`/autopilot/${analysisJobId}/test-system`).then((response) => response.data),
+    enabled: Boolean(analysisJobId),
+  });
   const [reportTabs, setReportTabs] = useState<ReportTab[]>([]);
   const [reportTabsLoading, setReportTabsLoading] = useState(false);
   const [savedAnalysesOpen, setSavedAnalysesOpen] = useState(false);
   const [activeReportTabKey, setActiveReportTabKey] = useState("");
   const [duplicatePrompt, setDuplicatePrompt] = useState<{ message: string; existingJobId: string; createdAt: string } | null>(null);
   const [deleteReportOpen, setDeleteReportOpen] = useState(false);
+  const [testSystemDialog, setTestSystemDialog] = useState<"confirm" | "withdraw" | null>(null);
+  const [testSystemBusy, setTestSystemBusy] = useState(false);
+  const [testSystemError, setTestSystemError] = useState("");
+  const [transactionsSkippedJobId, setTransactionsSkippedJobId] = useState<string | null>(null);
   const [deleteReportBusy, setDeleteReportBusy] = useState(false);
   const [androidProvider, setAndroidProvider] = useState<AndroidProvider | "">("");
   const [pairedDeviceValue, setPairedDeviceValue] = useState("");
@@ -2775,11 +2787,11 @@ export default function AutopilotPage() {
       return;
     }
     const requestedTransactions = options.repeat?.include_transaction_submissions
-      ?? (options.testIds ? options.retrySelection?.include_transaction_submissions : coverageReview.includeTransactions);
+      ?? (options.testIds ? options.retrySelection?.include_transaction_submissions : completeTransactions);
     const includeTransactions = Boolean(!options.scopedSmoke && !options.bucket && options.review
-      && requestedTransactions && executionProviders.data?.full_uat_sandbox_verified
+      && requestedTransactions && testSystem.data?.confirmed
       && (options.repeat || options.testIds || options.scope === "complete" || coverageReview.coverage !== "quick")
-      && selectedTarget.target_kind !== "web" && !discovery?.skip_sign_in);
+      && !discovery?.skip_sign_in);
     const executionMode: SuiteMode = options.repeat?.execution_mode
       || (options.scopedSmoke ? "safe_navigation" : "functional");
     setStopReceipt(null);
@@ -3254,7 +3266,24 @@ export default function AutopilotPage() {
   const visibleCaseView = showResultCases ? caseView ?? "results" : "plan";
   const casesExpanded = resultSections["autopilot-cases"] ?? showResultCases;
   const planReady = Boolean(analysis && (discoveryVerifiedForExecution(discovery) || discoverySupportsPromptReplay(discovery, analysis.tests)));
-  const showTransactions = activeTargetKind !== "web" && Boolean(executionProviders.data?.full_uat_sandbox_verified);
+  const completeTransactions = Boolean(testSystem.data?.confirmed) && transactionsSkippedJobId !== analysis?.job_id;
+  const transactionsUnavailable = runSafeSmokeOnly || Boolean(discovery?.skip_sign_in)
+    || (runScope === "modules" && coverageReview.coverage === "quick");
+  const saveTestSystem = async () => {
+    const jobId = analysis?.job_id;
+    const identity = testSystem.data?.identity;
+    if (!jobId || !identity || !testSystemDialog) return;
+    const confirmed = testSystemDialog === "confirm";
+    setTestSystemBusy(true); setTestSystemError("");
+    try {
+      await apiClient.put(`/autopilot/${jobId}/test-system`, { identity, confirmed }, { timeout: 15000 });
+      await testSystem.refetch();
+      setTransactionsSkippedJobId(null);
+      setTestSystemDialog(null);
+    } catch (err) {
+      setTestSystemError(readableError(err, "The confirmation could not be saved"));
+    } finally { setTestSystemBusy(false); }
+  };
   const activeSafeSmoke = runSafeSmokeOnly && runScope !== "repeat";
   const startReviewLabel = activeSafeSmoke ? "Run smoke check"
     : runScope === "repeat" ? "Repeat last run"
@@ -3587,7 +3616,7 @@ export default function AutopilotPage() {
             {previousRun ? `Iteration ${previousRun.iteration} · ` : ""}
             {previousRun?.selection ? repeatSelection.coverage_modules.join(", ") || "Same case selection"
               : `${repeatSelection.test_ids.length} recorded ${repeatSelection.test_ids.length === 1 ? "case" : "cases"}`}
-            {repeatSelection.include_transaction_submissions && showTransactions ? " · Includes verified UAT submissions" : ""}
+            {repeatSelection.include_transaction_submissions && testSystem.data?.confirmed ? " · Completes transactions" : ""}
           </Typography>}
           {runScope === "modules" && <FormControl fullWidth size="small">
             <InputLabel id="autopilot-module-label" shrink>Modules</InputLabel>
@@ -3599,6 +3628,22 @@ export default function AutopilotPage() {
               </MenuItem>)}
             </Select>
           </FormControl>}
+          {runScope !== "repeat" && testSystem.data?.identity && (testSystem.data.confirmed
+            ? <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
+              <FormControlLabel sx={{ mr: 0 }} control={<Checkbox size="small"
+                checked={completeTransactions && !transactionsUnavailable} disabled={transactionsUnavailable}
+                onChange={(event) => setTransactionsSkippedJobId(event.target.checked ? null : analysis.job_id)} />}
+                label="Complete transactions, such as orders, payments and forms" />
+              {!testSystem.data.set_by_server && <Button size="small" onClick={() => { setTestSystemError(""); setTestSystemDialog("withdraw"); }}>
+                Not a test system</Button>}
+            </Stack>
+            : <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }}>
+              <Typography variant="body2" color="text.secondary">
+                Orders, payments and form submissions are skipped until you confirm that this is a test system.
+              </Typography>
+              <Button size="small" variant="outlined" sx={{ flexShrink: 0, alignSelf: "flex-start" }}
+                onClick={() => { setTestSystemError(""); setTestSystemDialog("confirm"); }}>Allow transactions</Button>
+            </Stack>)}
           {runScope !== "repeat" && <Box component="details">
           <Typography component="summary" variant="body2" sx={{ cursor: "pointer" }}>Run options</Typography>
           <TextField select size="small" fullWidth label="Coverage" sx={{ mt: 1, maxWidth: 280 }}
@@ -3612,19 +3657,13 @@ export default function AutopilotPage() {
           <Stack direction="row" sx={{ flexWrap: "wrap" }}>
             {analysis.tests.some((test) => test.bucket === "uat") && <FormControlLabel
               control={<Checkbox size="small" checked={coverageReview.includeUat}
-                disabled={runSafeSmokeOnly || coverageReview.includeTransactions && showTransactions}
+                disabled={runSafeSmokeOnly}
                 onChange={(event) => setCoverageReview((current) => ({ ...current, includeUat: event.target.checked }))} />}
               label="Include UAT cases" />}
             {analysis.tests.some((test) => test.bucket === "sit" || test.bucket === "integration") && <FormControlLabel
               control={<Checkbox size="small" checked={coverageReview.includeSit} disabled={runSafeSmokeOnly}
                 onChange={(event) => setCoverageReview((current) => ({ ...current, includeSit: event.target.checked }))} />}
               label="Include SIT cases" />}
-            {showTransactions && <FormControlLabel control={<Checkbox size="small"
-              checked={coverageReview.includeTransactions && !runSafeSmokeOnly && coverageReview.coverage !== "quick" && !discovery?.skip_sign_in}
-              disabled={runSafeSmokeOnly || coverageReview.coverage === "quick" || discovery?.skip_sign_in}
-              onChange={(event) => setCoverageReview((current) => ({
-                ...current, includeTransactions: event.target.checked, includeUat: event.target.checked || current.includeUat,
-              }))} />} label="Include UAT transaction submissions" />}
             <FormControlLabel control={<Checkbox size="small" checked={runSafeSmokeOnly}
               onChange={(event) => setRunSafeSmokeOnly(event.target.checked)} />} label="Run safe smoke only" />
           </Stack></Box>}
@@ -4179,6 +4218,21 @@ export default function AutopilotPage() {
       </DialogActions>
     </Dialog>
 
+    <Dialog open={Boolean(testSystemDialog)} onClose={() => !testSystemBusy && setTestSystemDialog(null)} fullWidth maxWidth="sm">
+      <DialogTitle>{testSystemDialog === "withdraw" ? "Stop transactions here?" : "Is this a test system?"}</DialogTitle>
+      <DialogContent><Stack spacing={1.5}>
+        <Typography variant="body1" fontWeight={700} sx={{ overflowWrap: "anywhere" }}>{testSystem.data?.identity}</Typography>
+        <Typography variant="body2">{testSystemDialog === "withdraw"
+          ? "QTXpert will skip orders, payments and form submissions here until someone confirms it again."
+          : "QTXpert will place orders, make payments and submit forms here with sample data. Confirm only if no real customers, money or stock are involved. You confirm once for this project."}</Typography>
+        {testSystemError && <Alert severity="error">{testSystemError}</Alert>}
+      </Stack></DialogContent>
+      <DialogActions>
+        <Button disabled={testSystemBusy} onClick={() => setTestSystemDialog(null)}>Cancel</Button>
+        <Button variant="contained" disabled={testSystemBusy} onClick={() => void saveTestSystem()}>
+          {testSystemDialog === "withdraw" ? "Stop transactions" : "Yes, it is a test system"}</Button>
+      </DialogActions>
+    </Dialog>
     <Dialog open={deleteReportOpen} onClose={() => !deleteReportBusy && setDeleteReportOpen(false)} fullWidth maxWidth="sm">
       <DialogTitle>Delete this Test &amp; Audit Report?</DialogTitle>
       <DialogContent>
