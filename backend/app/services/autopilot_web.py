@@ -123,6 +123,11 @@ async def _finish_by(work: Coroutine[Any, Any, None], deadline: float) -> Option
     Several browser calls have no timeout of their own and wait forever on a
     page whose script never yields. Returns why the work had to be ended.
     """
+    if (memory_used_share() or 0) >= _MEMORY_LIMIT_SHARE:
+        # A fast page would otherwise be opened and saved before the first look below.
+        work.close()
+        logger.warning("Autopilot did not start a crawl because the server was low on memory")
+        return _CRAWL_LOW_MEMORY
     task = asyncio.ensure_future(work)
     stop_seen: Optional[float] = None
     try:
