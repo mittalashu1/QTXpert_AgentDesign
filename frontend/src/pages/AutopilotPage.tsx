@@ -707,7 +707,7 @@ function concreteCheckpointRequests(requests: AutopilotInputRequest[] | undefine
 }
 
 function requestDependentTitles(request: AutopilotInputRequest, tests: TestCase[]) {
-  const location = [request.journey, request.page_label, request.field_label].filter(Boolean).join(" · ");
+  const location = [...new Set([request.journey, request.page_label, request.field_label].filter(Boolean))].join(" · ");
   if (location) return [location];
   return request.required_for.map((id) => {
     const test = tests.find((item) => item.id === id);
@@ -2605,7 +2605,8 @@ export default function AutopilotPage() {
       const cursors = new Set(continuationToken ? [continuationToken] : []);
       while (!discoveryStopped.current && discovered.can_continue && discovered.exploration_cursor
         && !cursors.has(discovered.exploration_cursor)
-        && !(discovered.input_requests || []).some(isBlockingCheckpoint)) {
+        // A website's guest pages come first. The sign-in is asked for once they are mapped.
+        && (selectedTarget.target_kind === "web" || !(discovered.input_requests || []).some(isBlockingCheckpoint))) {
         cursors.add(discovered.exploration_cursor);
         const previous = discovered;
         discovered = await discover(previous.exploration_cursor || undefined);
@@ -2791,7 +2792,7 @@ export default function AutopilotPage() {
     const includeTransactions = Boolean(!options.scopedSmoke && !options.bucket && options.review
       && requestedTransactions && testSystem.data?.confirmed
       && (options.repeat || options.testIds || options.scope === "complete" || coverageReview.coverage !== "quick")
-      && !discovery?.skip_sign_in);
+      && (!discovery?.skip_sign_in || discovery.target_kind === "web"));
     const executionMode: SuiteMode = options.repeat?.execution_mode
       || (options.scopedSmoke ? "safe_navigation" : "functional");
     setStopReceipt(null);
@@ -3267,7 +3268,7 @@ export default function AutopilotPage() {
   const casesExpanded = resultSections["autopilot-cases"] ?? showResultCases;
   const planReady = Boolean(analysis && (discoveryVerifiedForExecution(discovery) || discoverySupportsPromptReplay(discovery, analysis.tests)));
   const completeTransactions = Boolean(testSystem.data?.confirmed) && transactionsSkippedJobId !== analysis?.job_id;
-  const transactionsUnavailable = runSafeSmokeOnly || Boolean(discovery?.skip_sign_in)
+  const transactionsUnavailable = runSafeSmokeOnly || Boolean(discovery?.skip_sign_in && discovery.target_kind !== "web")
     || (runScope === "modules" && coverageReview.coverage === "quick");
   const saveTestSystem = async () => {
     const jobId = analysis?.job_id;
@@ -4357,13 +4358,12 @@ export default function AutopilotPage() {
             <Typography variant="subtitle1" fontWeight={800}>{activeCheckpointRequest.label}</Typography>
             {(activeCheckpointRequest.journey || activeCheckpointRequest.page_label) && <Stack direction="row" spacing={.75} useFlexGap flexWrap="wrap" sx={{ mt: .75 }}>
               {activeCheckpointRequest.journey && <Chip size="small" label={`Journey: ${activeCheckpointRequest.journey}`} color="primary" variant="outlined" />}
-              {activeCheckpointRequest.page_label && <Chip size="small" label={`Page: ${activeCheckpointRequest.page_label}`} variant="outlined" />}
+              {activeCheckpointRequest.page_label && activeCheckpointRequest.page_label !== activeCheckpointRequest.journey && <Chip size="small" label={`Page: ${activeCheckpointRequest.page_label}`} variant="outlined" />}
               {activeCheckpointRequest.page_url && <Button size="small" variant="text" onClick={() => window.open(activeCheckpointRequest.page_url || "", "_blank", "noopener,noreferrer")}>Open observed page</Button>}
             </Stack>}
             <Typography variant="body2" sx={{ mt: .5 }}>{activeCheckpointRequest.question || "What should Autopilot use for this setup item?"}</Typography>
             <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .75 }}>{checkpointFormatHint(activeCheckpointRequest)}</Typography>
             <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .5 }}>Needed for: {requestDependentTitles(activeCheckpointRequest, analysis?.tests || []).join(" · ") || "this checkpoint"}</Typography>
-            {activeCheckpointRequest.screen_id && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .5 }}>Screen: {activeCheckpointRequest.screen_id}{activeCheckpointRequest.locator ? ` · Control: ${activeCheckpointRequest.locator}` : ""}</Typography>}
             <CheckpointEvidencePreview request={activeCheckpointRequest} />
             {checkpointProbeGuidance(activeCheckpointRequest).length > 0 && <Box sx={{ mt: 1.25, p: 1, borderRadius: 1.5, bgcolor: "background.paper", border: "1px solid", borderColor: "divider" }}>
               <Typography variant="caption" fontWeight={800} color="text.secondary">What will be checked</Typography>

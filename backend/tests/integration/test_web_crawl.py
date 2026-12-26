@@ -117,13 +117,151 @@ async def test_a_refused_visit_is_not_mapped_as_the_app(crawl, shop):
 
 
 async def test_pages_are_named_after_themselves_and_not_after_the_menu(crawl, shop, monkeypatch):
-    monkeypatch.setitem(PAGES, "/busy", PAGES["/about"])
+    monkeypatch.setitem(PAGES, "/busy", f"<title>Offers</title>{MENU}")
 
     names = {screen.url.removeprefix(shop): screen.page_label for screen in (await crawl(shop)).screens}
     account = (await crawl(f"{shop}/account")).screens[0]
 
     assert (names["/"], names["/cart"], names["/about"]) == ("Shop", "Your cart", "About the shop")
     assert account.page_label == "Authentication"
+
+
+async def test_pages_that_share_the_sites_title_get_their_own_names(crawl, shop, monkeypatch):
+    shared = "<title>STORE</title>"
+    for path, body in {
+        "/": """<a id=cart href=/cart.html>Cart</a><a id=one href="/prod.html?id=1">Phone</a>
+            <a id=two href="/prod.html?id=2">Laptop</a><a id=terms href=/our-terms>Terms</a>
+            <button id=open onclick="document.querySelector('.modal').style.display='block'">Log in</button>
+            <div class=modal style=display:none><h5>Welcome back</h5><label for=other>Username:</label>
+            <input id=loginusername><input id=loginpassword type=password><button>Log in</button></div>""",
+        "/cart.html": "<h1>STORE</h1><h2>Products</h2>",
+        "/prod.html?id=1": "<h1>STORE</h1><h2>Galaxy phone</h2>",
+        "/prod.html?id=2": "<h1>STORE</h1>",
+        "/our-terms": "<p>Terms</p>",
+    }.items():
+        monkeypatch.setitem(PAGES, path, shared + body)
+
+    screens = (await crawl(shop, skip_sign_in=True)).screens
+
+    names = {(screen.url.removeprefix(shop), screen.page_label) for screen in screens}
+    assert names >= {
+        ("/", "STORE"), ("/cart.html", "Products"), ("/prod.html?id=1", "Galaxy phone"),
+        ("/prod.html?id=2", "Prod"), ("/our-terms", "Our terms"),
+    }, names
+
+
+async def test_a_sign_in_dialog_asks_for_named_fields(crawl, shop, monkeypatch):
+    monkeypatch.setitem(PAGES, "/", """<title>STORE</title><label for=other>Username:</label><input id=loginusername>
+        <input id=loginpassword type=password><button>Log in</button>""")
+
+    discovery = await crawl(shop)
+
+    assert [item.field_label for item in discovery.input_requests if item.category == "credential"] == ["Username", "Password"]
+
+
+DIALOG_SHOP = """<title>STORE</title><nav><a href=/index.html>Home</a><a href="#" onclick="show('contact')">Contact</a>
+    <a href="#" onclick="show('login')">Log in</a><a href=/cart>Cart</a></nav>
+    <div class=modal id=contact style=display:none><h5>New message</h5><label for=mail>Contact email:</label><input id=mail>
+    <button>Send message</button></div>
+    <div class=modal id=login style=display:none><h5>Log in</h5><label for=who>Username:</label><input id=who>
+    <label for=pw>Password:</label><input id=pw type=password><button>Log in</button></div>
+    <script>const show = id => { document.getElementById(id).style.display = "block" }</script>"""
+
+
+@pytest.fixture
+def dialog_shop(shop, monkeypatch):
+    for path in [path for path in PAGES if path != "/"]:
+        monkeypatch.delitem(PAGES, path)
+    products = "".join(f'<a href="/item?id={n}"><img src=/none></a><a href="/item?id={n}">Lamp {n}</a>' for n in range(1, 4))
+    groups = "".join(f'<a href="#" id=group>{name}</a>' for name in ("Phones", "Laptops"))
+    home = DIALOG_SHOP + groups + products
+    pages = {"/": home, "/index.html": home, "/cart": DIALOG_SHOP + "<h2>Products</h2>"}
+    pages |= {f"/item?id={n}": f"{DIALOG_SHOP}<h2>Lamp {n}</h2>" for n in range(1, 4)}
+    for path, body in pages.items():
+        monkeypatch.setitem(PAGES, path, body)
+    return shop
+
+
+async def test_a_login_dialog_does_not_keep_a_guest_from_the_pages(crawl, dialog_shop):
+    discovery = await crawl(dialog_shop, max_actions=40, max_screens=40)
+
+    assert [screen.page_label for screen in discovery.screens] == [
+        "STORE", "New message", "Log in", "Products", "Lamp 1", "Lamp 2", "Lamp 3",
+    ]
+    assert [item.field_label for item in discovery.input_requests if item.category == "credential"] == ["Username", "Password"]
+    assert "Authentication checkpoint" in discovery.stop_reason
+    controls = {control.semantic_label: control for control in discovery.screens[0].controls}
+    assert "a" not in controls
+    assert controls["Laptops"].locators[0].value == 'a:has-text("Laptops")'
+
+    openers = autopilot_web.AutopilotWebService._dialog_openers(discovery.screens, discovery.transitions)
+    log_in = next(screen.screen_id for screen in discovery.screens if screen.page_label == "Log in")
+    path = autopilot_web.AutopilotWebService._opening_path(openers, log_in)
+    assert [control.semantic_label for _, control in path] == ["Log in"]
+
+    guest = await crawl(dialog_shop, max_actions=40, max_screens=40, skip_sign_in=True)
+    assert (len(guest.screens), guest.status) == (7, "completed")
+
+
+@pytest.mark.parametrize("message, is_an_answer", [
+    ("Product added", True), ("Thanks for the message!!", True),
+    ("Error: cart is undefined", False), ("Could not save. Request failed", False),
+])
+def test_an_alert_after_a_click_fails_a_case_only_when_it_reports_a_fault(message, is_an_answer):
+    assert autopilot_web._answers_the_user(f"{autopilot_web._ALERT_PREFIX} {message}") is is_an_answer
+
+
+async def test_low_memory_restarts_the_browser_and_the_crawl_goes_on(crawl, dialog_shop, monkeypatch):
+    # The memory fills up after a while, until the browser is replaced.
+    looks = 0
+    restarts = []
+
+    def used_share():
+        nonlocal looks
+        looks += 1
+        return 0.95 if looks > 8 else 0.1
+
+    monkeypatch.setattr(autopilot_web, "memory_used_share", used_share)
+    restart = autopilot_web.AutopilotWebService._restart_browser
+
+    async def counted(manager, browser):
+        nonlocal looks
+        looks = 0
+        restarts.append(1)
+        return await restart(manager, browser)
+
+    monkeypatch.setattr(autopilot_web.AutopilotWebService, "_restart_browser", staticmethod(counted))
+
+    discovery = await crawl(dialog_shop, max_actions=40, max_screens=40, skip_sign_in=True)
+
+    assert restarts
+    assert {"STORE", "Products", "Lamp 1", "Lamp 2", "Lamp 3"} <= {screen.page_label for screen in discovery.screens}
+
+
+async def test_a_server_without_memory_is_named_as_the_reason(crawl, shop, monkeypatch):
+    monkeypatch.setattr(autopilot_web, "memory_used_share", lambda: 0.95)
+
+    discovery = await crawl(shop)
+
+    assert (discovery.status, discovery.screens) == ("failed", [])
+    assert discovery.checkpoint_message == discovery.error == autopilot_web._NOT_OPENED_LOW_MEMORY
+
+    earlier = discovery.model_copy(update={"screen_count": 1, "target_ready": True, "interactive_surface_ready": True, "status": "partial"})
+    kept = autopilot._merge_discovery_snapshot(earlier, discovery)
+    assert autopilot._discovery_is_ready_for_cases(kept)
+    assert kept.checkpoint_message == autopilot_web._NOT_OPENED_LOW_MEMORY
+
+
+async def test_continuing_as_a_guest_reuses_a_complete_guest_map(crawl, dialog_shop):
+    discovery = await crawl(dialog_shop, max_actions=40, max_screens=40)
+    request = AutopilotDiscoveryRequest(
+        provider="playwright", target_kind="web", target_url=dialog_shop, skip_sign_in=True,
+    )
+
+    assert autopilot._guest_map_is_ready(discovery, request)
+    assert not autopilot._guest_map_is_ready(discovery.model_copy(update={"can_continue": True}), request)
+    assert not autopilot._guest_map_is_ready(discovery, request.model_copy(update={"skip_sign_in": False}))
+    assert not autopilot._guest_map_is_ready(discovery, request.model_copy(update={"scope_modules": ["Cart"]}))
 
 
 async def test_a_link_whose_name_starts_another_links_name_is_still_found(crawl, shop, monkeypatch):
@@ -169,6 +307,53 @@ async def test_a_discovery_whose_worker_was_lost_ends_with_the_reason(world):
         ))
         await db.commit()
     assert await read() == (None, "failed", autopilot._DISCOVERY_LOST)
+
+
+@pytest.mark.parametrize("operation", ["discover", "suite/start"])
+async def test_a_lost_discovery_can_be_started_again_at_once(world, monkeypatch, operation):
+    job_id = str(uuid4())
+    earlier = datetime.now(timezone.utc) - timedelta(minutes=20)
+    async with world.sessions() as db:
+        db.add(AutopilotJob(
+            job_id=job_id, owner_id=world.user.id, project_id=world.project.id, filename="shop", target_kind="web",
+            target_url="https://example.com", surface_key="shop", status="analyzed", phase="exploring", updated_at=earlier,
+        ))
+        await db.commit()
+    job = {"job_id": job_id, "owner_id": str(world.user.id), "phase": "exploring", "phase_updated_at": earlier.isoformat()}
+    phases = []
+
+    class Service:
+        async def update_job(self, _, **changes):
+            phases.append(changes["phase"])
+            job.update(changes)
+
+    async def started(_, __, ___, ____, db, **options):
+        # The checks made again by the operation itself.
+        record = await autopilot._safe_job_record(db, job_id, world.user.id)
+        autopilot._ensure_runtime_operation_available(job, record, "start Runtime Discovery", owning_run_id=options.get("run_id"))
+        raise autopilot.HTTPException(status_code=418)
+
+    async def queued(_, owner_id, run_id, payload, settings):
+        async with world.sessions() as db:
+            try:
+                await started(None, None, None, None, db, run_id=run_id)
+            except autopilot.HTTPException as exc:
+                phases.append(exc.status_code)
+
+    monkeypatch.setattr(autopilot, "_service", lambda _: Service())
+    monkeypatch.setattr(autopilot, "_require_owned_job", AsyncMock(return_value=job))
+    monkeypatch.setattr(autopilot, "_discover_autopilot_target", started)
+    monkeypatch.setattr(autopilot, "_execute_queued_suite", queued)
+    monkeypatch.setattr(autopilot_stop, "AsyncSessionLocal", world.sessions)
+
+    response = await world.client.post(f"/api/v1/autopilot/{job_id}/{operation}", json={
+        "provider": "playwright", "target_kind": "web", "target_url": "https://example.com",
+    })
+
+    if operation == "discover":
+        assert (response.status_code, phases) == (418, ["failed"])
+    else:
+        assert (response.status_code, phases) == (202, ["failed", 418])
 
 
 async def test_a_working_discovery_stays_alive_while_it_is_stopping(world, monkeypatch):
