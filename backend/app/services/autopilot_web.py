@@ -38,7 +38,7 @@ from app.schemas.autopilot import (
 )
 from app.services.autopilot_field_probes import visible_copy_issue
 from app.services.autopilot import AutopilotPrototypeService
-from app.services.memory_limit import memory_used_share, release_unused_memory
+from app.services.memory_limit import is_small_server, memory_used_share, release_unused_memory
 from app.services.autopilot_stop import record_discovered_screens, stop_requested
 from app.services.appium_compat import ProviderLifecycleUnavailable
 from app.services.autopilot_instructions import is_transit, matches_module, route_path, scope_allows_navigation
@@ -106,8 +106,11 @@ _CASE_SECONDS = 240
 _CASE_LOW_MEMORY = "The server was low on memory, so this case was not checked. Run it again on its own."
 _BROWSER_LOST = "QTXpert's browser stopped while this case ran, so the case was not checked. This is not a fault in the website."
 _PAGE_NOT_LOADED = "The page did not finish loading in time, twice, so this case was not checked."
-# After this many cases in a row that the server had no room for, the run pauses.
-_PAUSE_AFTER_CASES = 3
+# After this many cases in a row that the server had no room for, the run rests
+# with its browser closed. After this many rests without a checked case, it ends.
+_REST_AFTER_CASES = 3
+_MAX_RESTS = 3
+_REST_SECONDS = 60
 _BROWSER_CALL_SECONDS = 20
 _SETTLE_SECONDS = 6
 _SAVE_RESULTS_SECONDS = 20
@@ -1426,6 +1429,8 @@ class AutopilotWebService:
         sign_in_unavailable = False
         restarted_at = -1
         without_room = 0
+        rests = 0
+        postponed: set[str] = set()
         without_pictures = False
         paused: Optional[str] = None
         videos = 0
@@ -1542,7 +1547,11 @@ class AutopilotWebService:
                     # non-sensitive continuation cases.
                     video_requested = False
                 video_status: str | None = None
-                if video_requested and videos >= self.settings.AUTOPILOT_VIDEO_MAX_ASSETS:
+                if video_requested and is_small_server():
+                    # A recording takes the memory that the page itself needs.
+                    video_requested = False
+                    evidence["video_status"] = "not_recorded_small_server"
+                elif video_requested and videos >= self.settings.AUTOPILOT_VIDEO_MAX_ASSETS:
                     # The report keeps no more recordings than this.
                     video_requested = False
                     evidence["video_status"] = "not_persisted_limit"
@@ -1976,20 +1985,37 @@ class AutopilotWebService:
                     without_pictures = True
                     without_room += 1
                 elif not_checked is None:
-                    without_room = 0
+                    without_room = rests = 0
                 if not_checked in {_CASE_LOW_MEMORY, _BROWSER_LOST, _PAGE_NOT_LOADED} and not stop_requested():
                     # Try once more in a fresh browser. A transaction is never sent twice.
-                    try_again = test.test_id not in retried and not (follows_transaction and page_loaded)
+                    sent = follows_transaction and page_loaded
+                    try_again = test.test_id not in retried and not sent
                     if try_again:
                         retried.add(test.test_id)
                         pending.appendleft(test)
+                    elif not_checked != _PAGE_NOT_LOADED and test.test_id not in postponed and not sent:
+                        # The other cases come first. This one gets two more tries after them.
+                        postponed.add(test.test_id)
+                        retried.discard(test.test_id)
+                        pending.append(test)
+                        try_again = True
+                    if without_room >= 2 * _REST_AFTER_CASES:
+                        without_room = 0
+                        rests += 1
+                        if rests < _MAX_RESTS:
+                            await _close_quietly(browser.close())
+                            await self._wait_for_room()
                     try:
                         await fresh_browser()
                     except Exception:
                         logger.exception("Autopilot could not start its browser again")
-                        without_room, try_again = 2 * _PAUSE_AFTER_CASES, False
-                        if test in pending:
-                            pending.remove(test)
+                        rests = _MAX_RESTS
+                    if rests >= _MAX_RESTS and pending:
+                        paused = (
+                            "The run paused because QTXpert's server ran out of memory. "
+                            f"{len(pending)} of {len(tests)} cases were not checked. "
+                            "The results so far are saved. This is not a fault in the website."
+                        )
                     if try_again:
                         continue
                 results.append(
@@ -2010,13 +2036,6 @@ class AutopilotWebService:
                 )
                 if on_case_progress is not None:
                     on_case_progress(len(results))
-                if without_room >= 2 * _PAUSE_AFTER_CASES and pending:
-                    # Each of these cases was tried twice.
-                    paused = (
-                        "The run paused because QTXpert's server ran out of memory. "
-                        f"{len(results) + len(pending)} cases were planned and {len(pending)} of them were not started. "
-                        "The results so far are saved. This is not a fault in the website."
-                    )
             await stop_looking()
         return summary()
 
@@ -2353,6 +2372,16 @@ class AutopilotWebService:
         for test in tests:
             counts[test.bucket] = counts.get(test.bucket, 0) + 1
         return counts
+
+    @staticmethod
+    async def _wait_for_room() -> None:
+        """Leave the server time to finish its other work, such as saving results or showing pages."""
+        until = time.perf_counter() + _REST_SECONDS
+        while time.perf_counter() < until and not stop_requested():
+            release_unused_memory()
+            if (memory_used_share() or 0) < _TRANSACTION_START_SHARE:
+                return
+            await asyncio.sleep(2)
 
     @staticmethod
     async def _browser_answers(browser: Any) -> bool:
