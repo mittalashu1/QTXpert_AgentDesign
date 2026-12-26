@@ -20,7 +20,7 @@ from sqlalchemy.orm import selectinload
 from app.api.deps.auth_deps import get_current_user
 from app.config import Settings, get_settings
 from app.database.models.autopilot_execution import AutopilotExecution
-from app.database.models.autopilot_job import AutopilotJob
+from app.database.models.autopilot_job import AutopilotJob, job_list_options
 from app.database.models.execution import Defect, DefectStatus, ExecutionResult, ExecutionRun, ExecutionStatus, ResultStatus, in_plan_order
 from app.database.models.local_runner import LocalDeviceRunner, LocalRunnerJob
 from app.database.models.generation_run import GenerationRun
@@ -234,7 +234,7 @@ async def _load_autopilot_dashboard_summary(
         jobs = list(
             (
                 await db.scalars(
-                    select(AutopilotJob).where(
+                    select(AutopilotJob).options(*job_list_options("analysis", "suite_execution")).where(
                         AutopilotJob.owner_id == user_id,
                         AutopilotJob.project_id == project_id,
                         AutopilotJob.status != "superseded",

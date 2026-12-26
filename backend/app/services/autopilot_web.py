@@ -104,6 +104,10 @@ _PAGE_INSPECTION_SECONDS = 90
 _TRANSACTION_SECONDS = 300
 _CASE_SECONDS = 240
 _CASE_LOW_MEMORY = "The server was low on memory, so this case was not checked. Run it again on its own."
+_BROWSER_LOST = "QTXpert's browser stopped while this case ran, so the case was not checked. This is not a fault in the website."
+_PAGE_NOT_LOADED = "The page did not finish loading in time, twice, so this case was not checked."
+# After this many cases in a row that the server had no room for, the run pauses.
+_PAUSE_AFTER_CASES = 3
 _BROWSER_CALL_SECONDS = 20
 _SETTLE_SECONDS = 6
 _SAVE_RESULTS_SECONDS = 20
@@ -1420,7 +1424,10 @@ class AutopilotWebService:
         signed_in_context = None
         signed_in_page = None
         sign_in_unavailable = False
-        browser_restarts = 0
+        restarted_at = -1
+        without_room = 0
+        without_pictures = False
+        paused: Optional[str] = None
         videos = 0
         looked_at: _LookedAtPage | None = None
         saved_count, saved_at = 0, time.perf_counter()
@@ -1449,6 +1456,7 @@ class AutopilotWebService:
                 deferred_count=0,
                 promoted_count=0,
                 bucket_counts=self._bucket_counts(tests),
+                error=paused,
                 tests=list(results),
             )
 
@@ -1462,7 +1470,19 @@ class AutopilotWebService:
         async with self._playwright_context() as (manager, browser):
             pending = deque(tests if sign_in_observed else _looks_together(tests))
             retried: set[str] = set()
-            while pending:
+
+            async def fresh_browser() -> None:
+                nonlocal browser, looked_at, restarted_at, signed_in_context, signed_in_page
+                signed_in_context = signed_in_page = looked_at = None
+                restarted_at = len(results)
+                try:
+                    browser = await self._restart_browser(manager, browser)
+                except Exception:
+                    logger.warning("Autopilot could not start its browser, so it tries once more", exc_info=True)
+                    await asyncio.sleep(_STOP_GRACE_SECONDS)
+                    browser = await self._restart_browser(manager, browser)
+
+            while pending and paused is None:
                 if on_results is not None and len(results) > saved_count and (
                     time.perf_counter() - saved_at >= _SAVE_RESULTS_SECONDS
                 ):
@@ -1474,12 +1494,10 @@ class AutopilotWebService:
                 test = pending.popleft()
                 # A transaction cannot be tried twice, so it starts with more room.
                 sends = any(step.action == "assert_confirmation" for step in test.steps)
-                if browser_restarts < _MAX_BROWSER_RESTARTS and (
+                if len(results) > restarted_at and (
                     (memory_used_share() or 0) >= (_TRANSACTION_START_SHARE if sends else _BROWSER_RESTART_SHARE)
                 ):
-                    browser_restarts += 1
-                    signed_in_context = signed_in_page = looked_at = None
-                    browser = await self._restart_browser(manager, browser)
+                    await fresh_browser()
                 if stop_requested() or (sign_in_unavailable and not request.skip_sign_in):
                     break
                 test_started = time.perf_counter()
@@ -1550,6 +1568,8 @@ class AutopilotWebService:
                 )
                 reused_context = share_sign_in and signed_in_context is not None
                 replaying_sign_in = False
+                page_loaded = shared_page is not None
+                not_checked: Optional[str] = None
                 guard = _CaseGuard()
                 try:
                     context_options: dict[str, Any] = {"ignore_https_errors": False}
@@ -1579,7 +1599,7 @@ class AutopilotWebService:
                                 raise
                             video_status = "unsupported"
                             context = await browser.new_context(ignore_https_errors=False)
-                        await context.route("**/*", self._route_handler(images=test.test_id not in retried))
+                        await context.route("**/*", self._route_handler(images=not without_pictures))
                     guard.context = context
                     page = (
                         signed_in_page if reused_context else shared_page.page if shared_page is not None
@@ -1596,6 +1616,7 @@ class AutopilotWebService:
                             wait_until="domcontentloaded",
                             timeout=navigation_timeout,
                         )
+                        page_loaded = True
                         if requests is not None:
                             await requests.settle()
                     if discovery and destination and sign_in_observed:
@@ -1894,10 +1915,16 @@ class AutopilotWebService:
                     status_value, error = "failed", str(exc)[:1200]
                 except Exception as exc:
                     status_value, error = "failed", f"{type(exc).__name__}: {str(exc)[:1200]}"
+                    if guard.reason is None:
+                        if "crashed" in str(exc).lower() or not await self._browser_answers(browser):
+                            not_checked = _BROWSER_LOST
+                        elif not page_loaded and type(exc).__name__ == "TimeoutError":
+                            not_checked = _PAGE_NOT_LOADED
                 finally:
                     await guard.finish()
-                    if guard.reason:
-                        status_value, error = "blocked", guard.reason
+                    not_checked = guard.reason or not_checked
+                    if not_checked:
+                        status_value, error = "blocked", not_checked
                         if context is signed_in_context:
                             signed_in_context = signed_in_page = None
                     if status_value == "failed" and not evidence.get("screenshot_path"):
@@ -1945,18 +1972,26 @@ class AutopilotWebService:
                                 video_status = video_status or "unavailable"
                     if video_requested and video_status:
                         evidence["video_status"] = video_status
-                if (
-                    guard.reason == _CASE_LOW_MEMORY and test.test_id not in retried and not follows_transaction
-                    and browser_restarts < _MAX_BROWSER_RESTARTS
-                ):
-                    # Try once more in a fresh browser, without pictures.
-                    # A transaction is never sent twice.
-                    retried.add(test.test_id)
-                    pending.appendleft(test)
-                    browser_restarts += 1
-                    signed_in_context = signed_in_page = looked_at = None
-                    browser = await self._restart_browser(manager, browser)
-                    continue
+                if not_checked in {_CASE_LOW_MEMORY, _BROWSER_LOST}:
+                    without_pictures = True
+                    without_room += 1
+                elif not_checked is None:
+                    without_room = 0
+                if not_checked in {_CASE_LOW_MEMORY, _BROWSER_LOST, _PAGE_NOT_LOADED} and not stop_requested():
+                    # Try once more in a fresh browser. A transaction is never sent twice.
+                    try_again = test.test_id not in retried and not (follows_transaction and page_loaded)
+                    if try_again:
+                        retried.add(test.test_id)
+                        pending.appendleft(test)
+                    try:
+                        await fresh_browser()
+                    except Exception:
+                        logger.exception("Autopilot could not start its browser again")
+                        without_room, try_again = 2 * _PAUSE_AFTER_CASES, False
+                        if test in pending:
+                            pending.remove(test)
+                    if try_again:
+                        continue
                 results.append(
                     AutopilotSuiteTestResult(
                         test_id=test.test_id,
@@ -1975,6 +2010,13 @@ class AutopilotWebService:
                 )
                 if on_case_progress is not None:
                     on_case_progress(len(results))
+                if without_room >= 2 * _PAUSE_AFTER_CASES and pending:
+                    # Each of these cases was tried twice.
+                    paused = (
+                        "The run paused because QTXpert's server ran out of memory. "
+                        f"{len(results) + len(pending)} cases were planned and {len(pending)} of them were not started. "
+                        "The results so far are saved. This is not a fault in the website."
+                    )
             await stop_looking()
         return summary()
 
@@ -2313,11 +2355,42 @@ class AutopilotWebService:
         return counts
 
     @staticmethod
+    async def _browser_answers(browser: Any) -> bool:
+        try:
+            context = await asyncio.wait_for(browser.new_context(), timeout=_BROWSER_CALL_SECONDS)
+        except Exception:
+            return False
+        await _close_quietly(context.close())
+        return True
+
+    @staticmethod
     async def _restart_browser(manager: Any, browser: Any) -> Any:
-        await _close_quietly(browser.close())
+        """Replace the browser and the program that drives it, which can die or grow as well."""
+        if browser.is_connected():
+            await _close_quietly(browser.close())
+        await manager.restart()
         release_unused_memory()
-        # Stopping the manager later also ends this browser.
         return await manager.chromium.launch(headless=True, args=_BROWSER_ARGUMENTS)
+
+    class _Driver:
+        """The program that drives the browsers, in a form that can be started again."""
+
+        def __init__(self) -> None:
+            self._playwright: Any = None
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._playwright, name)
+
+        async def restart(self) -> None:
+            from playwright.async_api import async_playwright
+
+            await self.stop()
+            self._playwright = await async_playwright().start()
+
+        async def stop(self) -> None:
+            if self._playwright is not None:
+                stopping, self._playwright = self._playwright.stop(), None
+                await _close_quietly(stopping)
 
     class _playwright_context:
         def __init__(self):
@@ -2325,10 +2398,9 @@ class AutopilotWebService:
             self.browser = None
 
         async def __aenter__(self):
-            from playwright.async_api import async_playwright
-
             release_unused_memory()
-            self.manager = await async_playwright().start()
+            self.manager = AutopilotWebService._Driver()
+            await self.manager.restart()
             self.browser = await self.manager.chromium.launch(headless=True, args=_BROWSER_ARGUMENTS)
             return self.manager, self.browser
 
@@ -2336,7 +2408,7 @@ class AutopilotWebService:
             if self.browser is not None and self.browser.is_connected():
                 await _close_quietly(self.browser.close())
             if self.manager is not None:
-                await _close_quietly(self.manager.stop())
+                await self.manager.stop()
             release_unused_memory()
 
 

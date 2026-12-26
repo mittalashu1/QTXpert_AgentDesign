@@ -9,8 +9,6 @@ from zipfile import BadZipFile, ZipFile
 
 from fastapi import HTTPException
 from defusedxml.common import DefusedXmlException
-from openpyxl import load_workbook
-from openpyxl.utils.exceptions import InvalidFileException
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,6 +43,8 @@ def _file_rows(content: bytes, extension: str):
         files = archive.infolist()
         if len(files) > 150 or sum(item.file_size for item in files) > 4 * 1024 * 1024:
             raise ValueError("The Test Data workbook exceeds the worksheet size limit.")
+    from openpyxl import load_workbook
+
     book = load_workbook(BytesIO(content), read_only=True, data_only=False, keep_links=False)
     try:
         cells = book.active.iter_rows(max_col=5)
@@ -133,6 +133,8 @@ async def load_test_data_selection(
             if len(content) + len(chunk) > MAX_WORKBOOK_BYTES:
                 raise HTTPException(status_code=400, detail="Choose a CSV or Excel Test Data file up to 512 KB.")
             content.extend(chunk)
+        from openpyxl.utils.exceptions import InvalidFileException
+
         try:
             inputs.extend(await asyncio.to_thread(file_initial_inputs, bytes(content), asset.extension))
         except (BadZipFile, InvalidFileException, DefusedXmlException, ValueError, KeyError, AttributeError, OSError, SyntaxError) as exc:

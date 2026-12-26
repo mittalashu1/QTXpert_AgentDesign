@@ -4,8 +4,6 @@ from io import BytesIO
 from zipfile import BadZipFile, ZipFile
 
 from defusedxml.common import DefusedXmlException
-from openpyxl import Workbook, load_workbook
-from openpyxl.utils.exceptions import InvalidFileException
 
 from app.schemas.autopilot import (
     MAX_AUTOPILOT_INPUT_SUBMISSIONS,
@@ -39,6 +37,8 @@ def pending_fixture_requests(
 
 
 def export_workbook(job_id: str, requests: dict[str, AutopilotInputRequest]) -> bytes:
+    from openpyxl import Workbook
+
     book = Workbook()
     sheet = book.active
     sheet.title = WORKSHEET
@@ -67,6 +67,9 @@ def export_workbook(job_id: str, requests: dict[str, AutopilotInputRequest]) -> 
 def import_workbook(content: bytes, job_id: str) -> list[AutopilotFixtureEntry]:
     if len(content) > MAX_WORKBOOK_BYTES:
         raise ValueError("The Test Data workbook exceeds 512 KB.")
+    from openpyxl import load_workbook
+    from openpyxl.utils.exceptions import InvalidFileException
+
     try:
         with ZipFile(BytesIO(content)) as archive:
             files = archive.infolist()

@@ -889,8 +889,8 @@ class AutopilotPrototypeService:
             )
         try:
             async with AsyncSessionLocal() as session:
-                record = await session.scalar(
-                    select(AutopilotJob)
+                return await session.scalar(
+                    select(AutopilotJob.job_id)
                     .where(
                         AutopilotJob.owner_id == uuid.UUID(str(owner_id)),
                         AutopilotJob.status != "superseded",
@@ -898,7 +898,6 @@ class AutopilotPrototypeService:
                     .order_by(AutopilotJob.created_at.desc())
                     .limit(1)
                 )
-                return record.job_id if record else None
         except Exception as exc:  # pragma: no cover - exercised by unavailable production DBs
             self._persistence_disabled_until = time.monotonic() + 60
             _disable_persistence_for()

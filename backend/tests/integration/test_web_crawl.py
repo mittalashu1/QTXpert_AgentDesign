@@ -14,7 +14,7 @@ from sqlalchemy import select, update
 
 from app.api.routes import autopilot
 from app.config import Settings
-from app.database.models.autopilot_job import AutopilotJob
+from app.database.models.autopilot_job import AutopilotJob, job_list_options, saved_analysis_sha
 from app.schemas.autopilot import (
     AutopilotDiscoveryRequest, AutopilotJobStatus, AutopilotSuiteRequest, QTXIRStep, QTXTestIR,
 )
@@ -246,6 +246,100 @@ async def test_a_slow_host_lookup_does_not_hold_up_the_server(crawl):
     assert time.monotonic() - began < 0.5
     assert await checks == [True, True, False]
     assert len(lookups) == 2
+
+
+@pytest.fixture
+async def run_cases(crawl, shop):
+    """Check that each named page shows its menu, with a hook that runs before each page is opened."""
+    discovery = await crawl(shop, max_actions=40, max_screens=40, skip_sign_in=True)
+
+    async def run(*pages):
+        return await crawl.service.safe_suite(
+            "shop", AutopilotSuiteRequest(target_kind="web", target_url=shop, skip_sign_in=True), [QTXTestIR(
+                test_id=page, title=page, suite="Page", priority="high", readiness="executable", source="deterministic",
+                bucket="page_level", page_url=f"{shop}{page}", steps=[QTXIRStep(
+                    action="assert_visible", description="menu", locator_strategy="css", locator_value="#home", target="menu",
+                )],
+            ) for page in pages], discovery=discovery,
+        )
+
+    return run
+
+
+@pytest.mark.parametrize("lost", ["browser", "driver"])
+async def test_a_browser_that_dies_is_started_again_and_the_case_is_retried(run_cases, shop, monkeypatch, lost):
+    monkeypatch.setitem(PAGES, "/busy", MENU)
+    host = autopilot_web.AutopilotWebService._playwright_context
+    started = []
+
+    class Remembered(host):
+        async def __aenter__(self):
+            started.append(await super().__aenter__())
+            return started[-1]
+
+    monkeypatch.setattr(autopilot_web.AutopilotWebService, "_playwright_context", Remembered)
+    settle = autopilot_web._PageRequests.settle
+    killed = []
+
+    async def die_once(self, *args):
+        if VISITS and VISITS[-1] == "/cart" and not killed:
+            killed.append(1)
+            manager, browser = started[0]
+            if lost == "browser":
+                await browser.close()
+            else:
+                manager._playwright._impl_obj._connection._transport._proc.kill()
+                await asyncio.sleep(0.5)
+        await settle(self, *args)
+
+    monkeypatch.setattr(autopilot_web._PageRequests, "settle", die_once)
+
+    result = await run_cases("/about", "/cart", "/busy")
+
+    assert killed
+    assert [(item.test_id, item.status, item.error) for item in result.tests] == [
+        ("/about", "passed", None), ("/cart", "passed", None), ("/busy", "passed", None),
+    ]
+
+
+async def test_a_page_that_never_loads_is_not_a_failure_of_the_website(run_cases, monkeypatch):
+    monkeypatch.setitem(PAGES, "/cart", f"{MENU}<script src=/late-1></script>")
+    monkeypatch.setattr("time.sleep", lambda _, wait=time.sleep: wait(7))
+
+    result = await run_cases("/cart", "/about")
+
+    assert [(item.status, item.error) for item in result.tests] == [
+        ("blocked", autopilot_web._PAGE_NOT_LOADED), ("passed", None),
+    ]
+
+
+async def test_a_run_without_room_pauses_and_says_so(run_cases, monkeypatch):
+    monkeypatch.setattr(autopilot_web, "memory_used_share", lambda: 0.95)
+
+    result = await run_cases("/", "/about", "/cart", "/account", "/refused")
+
+    assert [item.status for item in result.tests] == ["blocked"] * 3
+    assert result.remaining_count == 2
+    assert "5 cases were planned and 2 of them were not started" in result.error
+
+
+async def test_past_runs_are_listed_without_their_documents(world):
+    async with world.sessions() as db:
+        job = AutopilotJob(
+            job_id=str(uuid4()), owner_id=world.user.id, project_id=world.project.id, filename="shop.apk",
+            analysis={"sha256": "a" * 64, "tests": [1]}, discovery={"screens": []},
+        )
+        db.add(job)
+        await db.commit()
+    async with world.sessions() as db:
+        query = select(AutopilotJob).where(AutopilotJob.job_id == job.job_id)
+        listed = await db.scalar(query.options(*job_list_options()))
+        assert not {"analysis", "discovery"} & set(vars(listed))
+        assert saved_analysis_sha(listed) == "a" * 64
+        # The one job that is opened next is read completely.
+        opened = await db.scalar(query)
+        assert opened is listed
+        assert (opened.analysis["tests"], opened.discovery) == ([1], {"screens": []})
 
 
 async def test_a_run_reports_and_saves_its_cases_and_loads_a_page_once_for_those_that_only_look(crawl, dialog_shop, monkeypatch):

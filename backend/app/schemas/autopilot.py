@@ -1311,6 +1311,8 @@ class AutopilotSuiteRunStatus(BaseModel):
     remaining_cases: int = 0
     cases_checked: int = Field(default=0, ge=0)
     total_cases: int = Field(default=0, ge=0)
+    # Planned cases that cannot run yet, such as those that need test data.
+    waiting_cases: int = Field(default=0, ge=0)
     error: Optional[str] = None
 
 
