@@ -91,6 +91,12 @@ def create_app() -> FastAPI:
     app.include_router(usage.router, prefix=prefix)
     app.include_router(health.router, prefix=prefix)
 
+    @app.on_event("shutdown")
+    async def close_shared_storage_connections() -> None:
+        from app.services.object_storage import close_object_storage
+
+        await close_object_storage()
+
     @app.on_event("startup")
     async def recover_autopilot_after_restart() -> None:
         logger.info(

@@ -12,15 +12,32 @@ deployments and old assets readable during migration.
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
+from weakref import WeakKeyDictionary
 
 import aioboto3
 
 
 class ObjectStorageConfigurationError(RuntimeError):
     """Raised when object storage is selected but its credentials are absent."""
+
+
+# Each new client loads the whole description of the S3 service again and leaves
+# megabytes behind, so all transfers on an event loop share one.
+_CLIENTS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple, asyncio.Task[Any]]] = WeakKeyDictionary()
+_OPENED: WeakKeyDictionary[asyncio.AbstractEventLoop, list[Any]] = WeakKeyDictionary()
+
+
+async def close_object_storage() -> None:
+    """Close the connections that this event loop shares."""
+    loop = asyncio.get_running_loop()
+    _CLIENTS.pop(loop, None)
+    for opened in _OPENED.pop(loop, []):
+        await opened.__aexit__(None, None, None)
 
 
 class ObjectStorageService:
@@ -49,7 +66,8 @@ class ObjectStorageService:
     def bucket(self) -> str:
         return str(self.settings.OBJECT_STORAGE_BUCKET)
 
-    def _client(self):
+    @asynccontextmanager
+    async def _client(self) -> AsyncIterator[Any]:
         kwargs: dict[str, Any] = {
             "service_name": "s3",
             "region_name": str(getattr(self.settings, "OBJECT_STORAGE_REGION", "auto")),
@@ -59,7 +77,25 @@ class ObjectStorageService:
         endpoint = getattr(self.settings, "OBJECT_STORAGE_ENDPOINT_URL", None)
         if endpoint:
             kwargs["endpoint_url"] = str(endpoint)
-        return aioboto3.Session().client(**kwargs)
+        loop = asyncio.get_running_loop()
+        clients = _CLIENTS.setdefault(loop, {})
+        key = tuple(sorted(kwargs.items()))
+        if key not in clients:
+            clients[key] = asyncio.ensure_future(self._open(kwargs))
+        try:
+            # A transfer that is cancelled must not end the opening for the others.
+            client = await asyncio.shield(clients[key])
+        except Exception:
+            clients.pop(key, None)
+            raise
+        yield client
+
+    @staticmethod
+    async def _open(kwargs: dict[str, Any]) -> Any:
+        opening = aioboto3.Session().client(**kwargs)
+        client = await opening.__aenter__()
+        _OPENED.setdefault(asyncio.get_running_loop(), []).append(opening)
+        return client
 
     async def upload_path(
         self,

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from sqlalchemy import select, update
 
 from app.api.routes import autopilot
@@ -285,6 +286,33 @@ async def run_cases(crawl, shop):
     run.rests = []
 
     return run
+
+
+@pytest.mark.parametrize(("shows_on", "used", "status", "tries"), [
+    (2, 0.2, "passed", 2),
+    (9, 0.2, "failed", 2),
+    (9, 0.85, "blocked", 2),
+])
+async def test_a_step_that_times_out_is_a_fault_only_when_it_happens_again(
+    run_cases, shop, monkeypatch, shows_on, used, status, tries,
+):
+    monkeypatch.setattr(autopilot_web, "memory_used_share", lambda: used)
+    monkeypatch.setitem(PAGES, "/about", MENU)
+    find = autopilot_web._observed_element
+    asked = []
+
+    async def slow(page, value):
+        asked.append(1)
+        if len(asked) < shows_on:
+            raise PlaywrightTimeoutError("Timeout 10000ms exceeded.")
+        return await find(page, value)
+
+    monkeypatch.setattr(autopilot_web, "_observed_element", slow)
+
+    [case] = (await run_cases("/about")).tests
+
+    assert (case.status, len(asked)) == (status, tries)
+    assert ("Timeout" in (case.error or "")) == (status == "failed")
 
 
 @pytest.mark.parametrize("lost", ["browser", "driver"])

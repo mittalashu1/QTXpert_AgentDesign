@@ -39,6 +39,7 @@ from app.schemas.autopilot import (
 from app.services.autopilot_field_probes import visible_copy_issue
 from app.services.autopilot import AutopilotPrototypeService
 from app.services.memory_limit import is_small_server, memory_used_share, release_unused_memory
+from app.services.child_processes import Process, end_leftovers, with_descendants
 from app.services.autopilot_stop import record_discovered_screens, stop_requested
 from app.services.appium_compat import ProviderLifecycleUnavailable
 from app.services.autopilot_instructions import is_transit, matches_module, route_path, scope_allows_navigation
@@ -106,6 +107,10 @@ _CASE_SECONDS = 240
 _CASE_LOW_MEMORY = "The server was low on memory, so this case was not checked. Run it again on its own."
 _BROWSER_LOST = "QTXpert's browser stopped while this case ran, so the case was not checked. This is not a fault in the website."
 _PAGE_NOT_LOADED = "The page did not finish loading in time, twice, so this case was not checked."
+_TOO_SLOW = (
+    "QTXpert's server was short of memory and too slow for this step, so this case was not checked. "
+    "This is not a fault in the website."
+)
 # After this many cases in a row that the server had no room for, the run rests
 # with its browser closed. After this many rests without a checked case, it ends.
 _REST_AFTER_CASES = 3
@@ -163,6 +168,7 @@ class _CaseGuard:
     def __init__(self) -> None:
         self.context: Any = None
         self.reason: Optional[str] = None
+        self.short_of_memory = False
         self._task = asyncio.ensure_future(self._watch())
 
     async def _watch(self) -> None:
@@ -172,7 +178,9 @@ class _CaseGuard:
             now = time.perf_counter()
             if stop_seen is None and stop_requested():
                 stop_seen = now
-            if (memory_used_share() or 0) >= _MEMORY_LIMIT_SHARE:
+            used = memory_used_share() or 0
+            self.short_of_memory = self.short_of_memory or used >= _BROWSER_RESTART_SHARE
+            if used >= _MEMORY_LIMIT_SHARE:
                 logger.warning("Autopilot ended a case because the server was low on memory")
                 self.reason = _CASE_LOW_MEMORY
             elif stop_seen is not None and now - stop_seen >= _STOP_GRACE_SECONDS:
@@ -1959,6 +1967,11 @@ class AutopilotWebService:
                             not_checked = _BROWSER_LOST
                         elif not page_loaded and type(exc).__name__ == "TimeoutError":
                             not_checked = _PAGE_NOT_LOADED
+                        elif type(exc).__name__ == "TimeoutError" and (
+                            guard.short_of_memory or test.test_id not in retried and not follows_transaction
+                        ):
+                            # A fault in the website shows again on a second try.
+                            not_checked = _TOO_SLOW
                 finally:
                     await guard.finish()
                     not_checked = guard.reason or not_checked
@@ -2016,14 +2029,14 @@ class AutopilotWebService:
                     without_room += 1
                 elif not_checked is None:
                     without_room = rests = 0
-                if not_checked in {_CASE_LOW_MEMORY, _BROWSER_LOST, _PAGE_NOT_LOADED} and not stop_requested():
+                if not_checked in {_CASE_LOW_MEMORY, _BROWSER_LOST, _PAGE_NOT_LOADED, _TOO_SLOW} and not stop_requested():
                     # Try once more in a fresh browser. A transaction is never sent twice.
                     sent = follows_transaction and page_loaded
                     try_again = test.test_id not in retried and not sent
                     if try_again:
                         retried.add(test.test_id)
                         pending.appendleft(test)
-                    elif not_checked != _PAGE_NOT_LOADED and test.test_id not in postponed and not sent:
+                    elif not_checked in {_CASE_LOW_MEMORY, _BROWSER_LOST} and test.test_id not in postponed and not sent:
                         # The other cases come first. This one gets two more tries after them.
                         postponed.add(test.test_id)
                         retried.discard(test.test_id)
@@ -2458,8 +2471,18 @@ class AutopilotWebService:
 
         async def stop(self) -> None:
             if self._playwright is not None:
+                started = self._processes()
                 stopping, self._playwright = self._playwright.stop(), None
                 await _close_quietly(stopping)
+                # A browser that did not close in time would keep its memory until the next deploy.
+                if left := end_leftovers(started):
+                    logger.warning("Autopilot ended %s browser processes that did not close", left)
+
+        def _processes(self) -> list[Process]:
+            try:
+                return with_descendants(self._playwright._impl_obj._connection._transport._proc.pid)
+            except AttributeError:
+                return []
 
     class _playwright_context:
         def __init__(self):
