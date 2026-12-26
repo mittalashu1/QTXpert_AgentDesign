@@ -1728,6 +1728,29 @@ async def test_ai_enrichment_receives_selected_context_as_a_first_class_scope(tm
     assert "context claims are not observed evidence" in captured["messages"][0].content
 
 
+@pytest.mark.asyncio
+async def test_ai_cases_keep_plain_text_steps_and_results_readable(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    tests = [
+        {"title": "Open the app", "steps": "Launch the app\nWait for home", "expected": "MainActivity is visible"},
+        {"title": "No details", "steps": None, "expected": None},
+        {"title": "Lists", "steps": ["Launch"], "expected": ["Home is visible", "No crash"]},
+    ]
+
+    async def complete(*_args, **_kwargs):
+        return SimpleNamespace(content=json.dumps({"tests": tests}))
+
+    monkeypatch.setattr("app.services.autopilot.get_llm_provider", lambda: SimpleNamespace(complete=complete))
+    result = await _service(tmp_path)._enrich_with_ai({"platform": "android"}, "")
+
+    assert [(case.steps, case.expected) for case in result["tests"]] == [
+        (["Launch the app", "Wait for home"], ["MainActivity is visible"]),
+        ([], []),
+        (["Launch"], ["Home is visible", "No crash"]),
+    ]
+
+
 def test_report_never_claims_runtime_pass_rate_without_execution():
     from app.schemas.autopilot import AutopilotAnalysis
 

@@ -4048,7 +4048,8 @@ class AutopilotPrototypeService:
                         "control or service. During this initial pass, clarification_questions may ask only about the test "
                         "environment, prohibited actions, approval scope or release criteria; never ask for credentials, "
                         "field values or business fixtures until the runtime screen has exposed that exact checkpoint. "
-                        "Each test must contain title, suite, priority, objective, steps, expected, "
+                        "Each test must contain title, suite, priority, objective, steps (array of strings), "
+                        "expected (array of strings), "
                         "destructive. Never assume credentials or real transaction permission."
                     ),
                 ),
@@ -4066,7 +4067,7 @@ class AutopilotPrototypeService:
                 suite = str(raw.get("suite") or "AI Discovery")[:80]
                 title = str(raw["title"])[:240]
                 objective = str(raw.get("objective") or raw["title"])[:700]
-                steps = [str(x)[:500] for x in raw.get("steps", [])[:12]]
+                steps = self._string_list(raw.get("steps"), 12)
                 semantic_text = " ".join([suite, title, objective, *steps]).lower()
                 bucket = self._classify_test_bucket(suite, semantic_text)
                 requires_auth = any(
@@ -4087,7 +4088,7 @@ class AutopilotPrototypeService:
                         priority=priority,
                         objective=objective,
                         steps=steps,
-                        expected=[str(x)[:500] for x in raw.get("expected", [])[:8]],
+                        expected=self._string_list(raw.get("expected"), 8),
                         autonomous=not destructive,
                         destructive=destructive,
                         source="ai",
@@ -4320,6 +4321,9 @@ class AutopilotPrototypeService:
 
     @staticmethod
     def _string_list(value: Any, limit: int) -> List[str]:
+        if isinstance(value, str):
+            # Models sometimes return plain text where a list was asked for.
+            value = value.splitlines()
         if not isinstance(value, list):
             return []
         return [str(item)[:500] for item in value[:limit] if str(item).strip()]
