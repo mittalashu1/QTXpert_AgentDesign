@@ -1313,6 +1313,9 @@ class AutopilotSuiteRunStatus(BaseModel):
     total_cases: int = Field(default=0, ge=0)
     # Planned cases that cannot run yet, such as those that need test data.
     waiting_cases: int = Field(default=0, ge=0)
+    # The run waits, with its browser closed, until the server has memory again.
+    resting: bool = False
+    seconds_left: Optional[int] = None
     error: Optional[str] = None
 
 

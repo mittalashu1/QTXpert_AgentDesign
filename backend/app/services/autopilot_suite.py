@@ -932,6 +932,17 @@ class AutopilotSuiteService:
             return None
         return choice if choice is not None and choice.target != "app_confirmation" else None
 
+    @staticmethod
+    def _keeping_app_data(test: QTXTestIR, request: AutopilotSuiteRequest) -> QTXTestIR:
+        """A phone's permission prompt returns only after the app's data is cleared, which the person can rule out."""
+        if (
+            not request.no_reset or request.provider != "local_runner" or test.readiness != "executable"
+            or all(step.action != "prompt_choice" or step.target == "app_confirmation" for step in test.steps)
+        ):
+            return test
+        reason = "Not run, because this case clears the app's data and \"Keep app data\" is on."
+        return test.model_copy(update={"readiness": "approval_required", "readiness_reason": reason, "dependency": reason})
+
     @classmethod
     def _select_tests(
         cls,
@@ -942,7 +953,7 @@ class AutopilotSuiteService:
         requested_buckets = set(request.buckets)
         case_pool = cls._prompt_only_cases(tests) if request.prompt_only else tests
         return [
-            test
+            cls._keeping_app_data(test, request)
             for test in case_pool
             if (not requested_ids or test.test_id in requested_ids)
             # A prompt-only run spans runtime_permissions and functional

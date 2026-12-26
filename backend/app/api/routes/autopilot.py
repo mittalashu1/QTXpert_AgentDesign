@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import shutil
+import time
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
@@ -195,6 +196,10 @@ _ACTIVE_SUITE_RUNS: set[str] = set()
 _SUITE_CASES_CHECKED: dict[str, int] = {}
 _SUITE_CASES_TOTAL: dict[str, int] = {}
 _SUITE_CASES_WAITING: dict[str, int] = {}
+_SUITE_STARTED: dict[str, float] = {}
+_SUITE_RESTING: dict[str, bool] = {}
+# An estimate from fewer cases than this would jump around.
+_ESTIMATE_AFTER_CASES = 5
 # Running discovery again always looks at the website again.
 _WEB_MAP_REUSE = timedelta(minutes=60)
 _RUN_STALE_AFTER = timedelta(minutes=30)
@@ -1915,6 +1920,7 @@ def _merge_discovery_snapshot(
         latest.screens
         and latest.target_ready is not False
         and latest.interactive_surface_ready is not False
+        and not _lost_part_of_the_map(previous, latest)
     ):
         # A successful crawl is a complete observation of the current target.
         # Its prompt branches are authoritative; carrying prompt records from
@@ -1964,6 +1970,28 @@ def _merge_discovery_snapshot(
             "local_session_interrupted": latest.local_session_interrupted,
             "skip_sign_in": latest.skip_sign_in,
         }
+    )
+
+
+def _lost_part_of_the_map(previous: AutopilotDiscoveryResult, latest: AutopilotDiscoveryResult) -> bool:
+    """Whether a crawl that did not finish mapped less than the same crawl had saved before."""
+    cut_short = (
+        latest.local_session_interrupted or _web_pass_was_cut_short(latest)
+        or latest.stop_reason == _DISCOVERY_STOPPED
+        # A cloud device that disconnects leaves an error on a partial crawl.
+        or latest.status == "partial" and bool(latest.error)
+    )
+    same_crawl = all(getattr(previous, field) == getattr(latest, field) for field in (
+        "job_id", "target_kind", "target_url", "provider", "device_name", "local_runner_id",
+        "observe_only", "skip_sign_in", "full_uat_exploration",
+    )) and (
+        previous.discovery_modules is None or latest.discovery_modules is None
+        or previous.discovery_modules == latest.discovery_modules
+    )
+    return (
+        cut_short and same_crawl and previous.target_ready is True
+        and previous.interactive_surface_ready is not False
+        and previous.screen_count > latest.screen_count
     )
 
 
@@ -3416,7 +3444,7 @@ async def _resume_and_discover(
                     any(item.category == "credential" for item in persisted_discovery.input_requests)
                     or _pending_runtime_auth_requests(setup_for_discovery)
                 ),
-                authenticated_surface_observed=result.authenticated_surface_observed,
+                authenticated_surface_observed=persisted_discovery.authenticated_surface_observed,
                 version=map_version,
             )
             if record is not None:
@@ -3483,7 +3511,7 @@ async def _resume_and_discover(
                         any(item.category == "credential" for item in persisted_discovery.input_requests)
                         or _pending_runtime_auth_requests(setup_for_discovery)
                     ),
-                    authenticated_surface_observed=result.authenticated_surface_observed,
+                    authenticated_surface_observed=persisted_discovery.authenticated_surface_observed,
                     version=map_version,
                 )
                 record = await _safe_job_record(db, job_id, owner_id)
@@ -6264,10 +6292,13 @@ async def run_autopilot_discovery(
         )
 
 
+_DISCOVERY_STOPPED = "Discovery stopped. Observed screens and evidence were saved."
+
+
 def _stopped_discovery(result: AutopilotDiscoveryResult) -> AutopilotDiscoveryResult:
-    message = "Discovery stopped. Observed screens and evidence were saved."
     return result.model_copy(update={
-        "status": "partial", "stop_reason": message, "checkpoint_message": message, "can_continue": False,
+        "status": "partial", "stop_reason": _DISCOVERY_STOPPED, "checkpoint_message": _DISCOVERY_STOPPED,
+        "can_continue": False,
     })
 
 
@@ -6487,7 +6518,7 @@ async def _discover_autopilot_target(
         screens=persisted_discovery.screens,
         transitions=persisted_discovery.transitions,
         login_observed=bool(any(item.category == "credential" for item in persisted_discovery.input_requests)),
-        authenticated_surface_observed=result.authenticated_surface_observed,
+        authenticated_surface_observed=persisted_discovery.authenticated_surface_observed,
         version=map_version,
     )
     if record is not None and (result.screens or result.runtime_prompts):
@@ -6550,7 +6581,7 @@ async def _discover_autopilot_target(
             screens=persisted_discovery.screens,
             transitions=persisted_discovery.transitions,
             login_observed=bool(any(item.category == "credential" for item in persisted_discovery.input_requests)),
-            authenticated_surface_observed=result.authenticated_surface_observed,
+            authenticated_surface_observed=persisted_discovery.authenticated_surface_observed,
             version=map_version,
         )
         record = await _safe_job_record(db, job_id, owner_id)
@@ -7121,8 +7152,10 @@ async def _execute_autopilot_suite(
             if run_id:
                 _SUITE_CASES_TOTAL[run_id] = len(candidates)
                 _SUITE_CASES_WAITING[run_id] = len(deferred) if payload.include_deferred else 0
+                _SUITE_STARTED[run_id] = time.monotonic()
                 progress = {
                     "on_case_progress": partial(_SUITE_CASES_CHECKED.__setitem__, run_id),
+                    "on_rest": partial(_SUITE_RESTING.__setitem__, run_id),
                     "on_results": lambda results: _save_suite_run_progress(job_id, owner_id, run_id, results, settings),
                 }
             result = await _run_suite_without_db_connection(
@@ -7628,6 +7661,8 @@ async def _run_queued_suite(
         _SUITE_CASES_CHECKED.pop(run_id, None)
         _SUITE_CASES_TOTAL.pop(run_id, None)
         _SUITE_CASES_WAITING.pop(run_id, None)
+        _SUITE_STARTED.pop(run_id, None)
+        _SUITE_RESTING.pop(run_id, None)
 
     async with AsyncSessionLocal() as db:
         record = await db.scalar(
@@ -7705,6 +7740,14 @@ async def start_autopilot_suite(
     return run
 
 
+def _suite_seconds_left(run_id: str) -> Optional[int]:
+    """Estimate the time left from the average time of the cases checked so far."""
+    checked, total = _SUITE_CASES_CHECKED.get(run_id, 0), _SUITE_CASES_TOTAL.get(run_id, 0)
+    if run_id not in _SUITE_STARTED or checked < _ESTIMATE_AFTER_CASES or total <= checked:
+        return None
+    return round((time.monotonic() - _SUITE_STARTED[run_id]) / checked * (total - checked))
+
+
 @router.get("/{job_id}/suite/run", response_model=AutopilotSuiteRunStatus | None)
 async def get_autopilot_suite_run(
     job_id: str,
@@ -7727,6 +7770,8 @@ async def get_autopilot_suite_run(
             "cases_checked": max(run.completed_cases, _SUITE_CASES_CHECKED.get(run.run_id, 0)),
             "total_cases": _SUITE_CASES_TOTAL.get(run.run_id, 0),
             "waiting_cases": _SUITE_CASES_WAITING.get(run.run_id, 0),
+            "resting": _SUITE_RESTING.get(run.run_id, False),
+            "seconds_left": _suite_seconds_left(run.run_id),
         })
     return run
 

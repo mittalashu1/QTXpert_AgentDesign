@@ -212,6 +212,25 @@ async def test_a_login_dialog_does_not_keep_a_guest_from_the_pages(crawl, dialog
     assert (len(guest.screens), guest.status) == (7, "completed")
 
 
+@pytest.mark.parametrize("covers", [True, False])
+async def test_only_a_dialog_that_covers_the_page_keeps_its_controls_from_being_tested(crawl, dialog_shop, monkeypatch, covers):
+    # Bootstrap spreads the dialog over the whole window. A cookie banner leaves the page usable.
+    place = "inset:0" if covers else "bottom:0;left:0;right:0;height:60px"
+    style = f"<style>.modal {{ position: fixed; {place}; z-index: 1050; background: #0008 }}</style>"
+    for path in ("/", "/index.html", "/cart"):
+        monkeypatch.setitem(PAGES, path, PAGES[path] + style)
+
+    discovery = await crawl(dialog_shop, max_actions=40, max_screens=40, skip_sign_in=True)
+
+    page, dialog = (
+        {control.semantic_label: control.risk for control in screen.controls}
+        for label in ("STORE", "New message") for screen in discovery.screens if screen.page_label == label
+    )
+    assert page["Contact"] == page["Laptops"] == "safe"
+    assert dialog["Contact"] == dialog["Laptops"] == ("review" if covers else "safe")
+    assert {"Lamp 1", "Lamp 2", "Lamp 3"} <= {screen.page_label for screen in discovery.screens}
+
+
 async def test_products_that_a_slow_site_loads_late_are_visited(crawl, shop, monkeypatch):
     load = "fetch('%s').then(r => r.text()).then(t => { document.getElementById('list').innerHTML = t })"
     monkeypatch.setitem(PAGES, "/", f"""<title>STORE</title><button id=laptops onclick="{load % '/late-laptops'}">Laptops tab</button>
@@ -260,8 +279,10 @@ async def run_cases(crawl, shop):
                 bucket="page_level", page_url=f"{shop}{page}", steps=[QTXIRStep(
                     action="assert_visible", description="menu", locator_strategy="css", locator_value="#home", target="menu",
                 )],
-            ) for page in pages], discovery=discovery,
+            ) for page in pages], discovery=discovery, on_rest=run.rests.append,
         )
+
+    run.rests = []
 
     return run
 
@@ -337,6 +358,7 @@ async def test_a_run_short_of_memory_rests_and_then_finishes_every_case(run_case
     result = await run_cases("/", "/about", "/cart")
 
     assert rests == [1]
+    assert run_cases.rests == [True, False]
     assert sorted((item.test_id, item.status) for item in result.tests) == [
         ("/", "passed"), ("/about", "passed"), ("/cart", "passed"),
     ]

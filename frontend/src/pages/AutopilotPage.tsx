@@ -272,7 +272,7 @@ type SuiteRunStatus = {
   stop_requested?: boolean;
   request_id?: string | null;
   activity?: "discovery" | "execution";
-  updated_at: string; completed_cases: number; remaining_cases: number; cases_checked?: number; total_cases?: number; waiting_cases?: number; error?: string | null;
+  updated_at: string; completed_cases: number; remaining_cases: number; cases_checked?: number; total_cases?: number; waiting_cases?: number; resting?: boolean; seconds_left?: number | null; error?: string | null;
 };
 type SuiteResult = {
   job_id: string; status: "passed" | "failed" | "partial" | "blocked";
@@ -493,6 +493,7 @@ const LEGACY_RUN_INSTRUCTIONS = [
   "Use supplied or saved Test Data first. Generate other test values when appropriate. Record blockers and continue the remaining journeys.",
 ].join("\n");
 const SIGN_IN_LINES = "User ID:\nPassword:";
+const KEEP_APP_DATA_KEY = "qtxpert-keep-app-data";
 const GUEST_INSTRUCTIONS = /\b(?:as (?:a )?guest|guest only|without (?:signing|logging|sign|log)[ -]?in|(?:do not|don't) (?:sign|log) in|no (?:sign|log)[ -]?in)\b/i;
 const DEFAULT_RUN_INSTRUCTIONS = [
   "Modules: All",
@@ -1308,6 +1309,7 @@ export default function AutopilotPage() {
   const [deleteReportBusy, setDeleteReportBusy] = useState(false);
   const [androidProvider, setAndroidProvider] = useState<AndroidProvider | "">("");
   const [pairedDeviceValue, setPairedDeviceValue] = useState("");
+  const [keepAppData, setKeepAppData] = useState(() => localStorage.getItem(KEEP_APP_DATA_KEY) === "yes");
   const [cloudDevices, setCloudDevices] = useState(DEFAULT_CLOUD_DEVICES);
   const localRunners = useQuery({
     queryKey: ["paired-runners", selectedProjectId],
@@ -2268,7 +2270,7 @@ export default function AutopilotPage() {
     const common = {
       target_kind: kind,
       target_url: kind === "web" ? url : null,
-      no_reset: false,
+      no_reset: kind === "android" && androidProvider === "local_runner" && keepAppData,
       auto_grant_permissions: false,
     };
     if (kind === "web") {
@@ -3331,6 +3333,18 @@ export default function AutopilotPage() {
     && localRunners.isSuccess && pairedRunners.length === 0 && selectedProjectId
     ? <LocalRunnerPairing key={selectedProjectId} projectId={selectedProjectId} projectName={selectedProject?.name} />
     : null;
+  const keepAppDataChoice = <Box>
+    <FormControlLabel control={<Checkbox size="small" checked={keepAppData} disabled={deviceWorkBusy}
+      onChange={(event) => {
+        setKeepAppData(event.target.checked);
+        localStorage.setItem(KEEP_APP_DATA_KEY, event.target.checked ? "yes" : "no");
+      }} />} label="Keep app data on the phone" />
+    <Typography variant="body2" color={keepAppData ? "text.secondary" : "warning.main"}>
+      {keepAppData
+        ? "The app opens as you left it, signed in or not. Cases that need its data cleared are not run."
+        : "A new crawl clears this app's data on the phone, including its sign-in. Permission cases clear it too."}
+    </Typography>
+  </Box>;
   const continueDiscoveryButton = discovery?.exploration_cursor && canContinueDiscovery && (
     <Button disabled={executionUnavailable || planAwaitingApproval}
       onClick={() => void runDiscovery(discovery.job_id, discovery.exploration_cursor || undefined)}>
@@ -3472,6 +3486,7 @@ export default function AutopilotPage() {
                 Last seen {new Date(offlineRunnerLastSeen).toLocaleString()}.
               </FieldHint>}
             </Stack>}
+            {keepAppDataChoice}
           </Stack>
         </Grid>}
         {targetKind !== "web" && startExecutionTarget?.provider === "browserstack" && <Grid item xs={12} md={8}>
@@ -3571,7 +3586,7 @@ export default function AutopilotPage() {
               ? `${uploadProgress.percent}% uploaded`
               : uploadProgress || (busy && analysisStage === "reconnecting") ? targetName
               : suiteActive && suiteProgress?.activity === "execution" && (suiteProgress.cases_checked || suiteProgress.total_cases)
-              ? `${suiteProgress.cases_checked ?? 0} ${suiteProgress.total_cases ? `of ${suiteProgress.total_cases} ` : ""}cases checked${suiteProgress.waiting_cases ? ` · ${suiteProgress.waiting_cases} more need setup` : ""} · Results are saved during the run`
+              ? `${suiteProgress.cases_checked ?? 0} ${suiteProgress.total_cases ? `of ${suiteProgress.total_cases} ` : ""}cases checked${suiteProgress.waiting_cases ? ` · ${suiteProgress.waiting_cases} more need setup` : ""}${suiteProgress.seconds_left ? ` · About ${Math.max(1, Math.round(suiteProgress.seconds_left / 60))} min left` : ""} · ${suiteProgress.resting ? "Waiting for the server to free memory, then the run continues by itself" : "Results are saved during the run"}`
               : liveDiscovery ? `${liveDiscovery.screen_count} ${liveDiscovery.screen_count === 1 ? "screen" : "screens"} observed`
               : suiteActive ? targetName
               : activeActivity?.state === "discovering" || discoveryBusy ? targetName
@@ -3681,6 +3696,7 @@ export default function AutopilotPage() {
             <FormControlLabel control={<Checkbox size="small" checked={runSafeSmokeOnly}
               onChange={(event) => setRunSafeSmokeOnly(event.target.checked)} />} label="Run safe smoke only" />
           </Stack></Box>}
+          {currentExecutionTarget?.provider === "local_runner" && !scopeExpanded && keepAppDataChoice}
           {discovery?.skip_sign_in && <Typography variant="body2" color="text.secondary">Sign-in-dependent cases may need another discovery pass.</Typography>}
           <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
             <Button variant="contained" startIcon={<PlayArrowRoundedIcon />}
@@ -3695,7 +3711,8 @@ export default function AutopilotPage() {
             {(checkpointWaiting || requiredFixtureRequests.length > 0) && <Button onClick={openRequiredTestData}>Required Test Data</Button>}
             {continueDiscoveryButton}
           </Stack>
-        </> : <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
+        </> : <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
+          {currentExecutionTarget?.provider === "local_runner" && !scopeExpanded && <Box sx={{ width: "100%" }}>{keepAppDataChoice}</Box>}
           <Button variant="contained" disabled={executionUnavailable} startIcon={<TravelExploreOutlinedIcon />}
             onClick={() => planAwaitingApproval ? void approvePlanAndDiscover() : void runDiscovery()}>Run discovery</Button>
           {continueDiscoveryButton}
