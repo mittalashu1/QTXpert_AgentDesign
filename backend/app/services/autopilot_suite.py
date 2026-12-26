@@ -693,11 +693,25 @@ class AutopilotSuiteService:
         message = (error or "").casefold()
         return any(reason in message for reason in (
             "rejected the saved uat sign-in details",
-            "remained on the observed sign-in screen after one submission",
+            "remained on the observed sign-in screen after",
             "approved saved credentials are unavailable",
             "could not verify a signed-in screen",
             "approved saved sign-in inputs are required",
         ))
+
+    @staticmethod
+    def _with_failed_sign_in(discovery, error, dependency):
+        """Lead with the crawl's failed sign-in when it left the case without a screen or a way there."""
+        reason = (discovery.stop_reason or "") if discovery and discovery.authenticated_surface_observed is False else ""
+        if not any(message in str(error or "").casefold() for message in (
+            "no safe, observed navigation path", "is no longer available", "could not verify a signed-in screen",
+        )) or not any(message in reason.casefold() for message in (
+            "after login the app asked", "stayed unchanged after bounded submission",
+            "still requests the same credentials", "app rejected the saved", "account is locked",
+            "service error after sign-in",
+        )):
+            return error, dependency
+        return (f"The crawl could not sign in. {reason} This case then stopped: {error}"[:1500],) * 2
 
     def _replay_observed_entry_prompt_path(
         self,
@@ -2092,6 +2106,9 @@ class AutopilotSuiteService:
                 if local_interruption:
                     status = "blocked"
                     error = dependency = local_interruption
+                ends_run = status == "blocked" and self._sign_in_blocker(error)
+                if status == "blocked" and not local_interruption:
+                    error, dependency = self._with_failed_sign_in(discovery, error, dependency)
                 result = AutopilotSuiteTestResult(
                     test_id=test.test_id,
                     title=test.title,
@@ -2116,7 +2133,7 @@ class AutopilotSuiteService:
                     status,
                     max(0, round((time.perf_counter() - test_started) * 1000)),
                 )
-                if not request.skip_sign_in and not request.prompt_only and status == "blocked" and self._sign_in_blocker(error):
+                if not request.skip_sign_in and not request.prompt_only and ends_run:
                     break
                 if local_interruption and paused_between_cases is not None:
                     # The interrupted action might have run. Keep its case
@@ -2520,6 +2537,7 @@ class AutopilotSuiteService:
         response_stayed_on_form = any(message in reason for message in (
             "sign-in returned to the same screen",
             "sign-in form stayed unchanged after bounded submission",
+            "the app returned to its sign-in form",
         ))
         explicit_failure = any(message in reason for message in (
             "app rejected the saved uat sign-in details",
@@ -2898,15 +2916,96 @@ class AutopilotSuiteService:
             raise ProviderLifecycleUnavailable("The recorded confirmation choice did not dismiss the UAT prompt.")
         return None
 
+    @staticmethod
+    def _fill_observed_sign_in(driver, discovery, screen, control, input_values, package, target_kind):
+        """Enter the approved credentials and return the enabled sign-in control, not yet tapped."""
+        from appium.webdriver.common.appiumby import AppiumBy
+
+        from app.services.autopilot_discovery import AutopilotDiscoveryService
+
+        checkpoint_reason = AutopilotDiscoveryService._authentication_checkpoint_reason(
+            screen,
+            input_values,
+        )
+        if checkpoint_reason:
+            raise ProviderLifecycleUnavailable(checkpoint_reason)
+        for credential in AutopilotDiscoveryService._credential_controls(screen):
+            value = AutopilotDiscoveryService._credential_value(
+                screen.screen_id,
+                credential,
+                input_values,
+            )
+            if value is None:
+                raise ProviderLifecycleUnavailable(
+                    f"The saved {AutopilotDiscoveryService._credential_hint(credential)} input is unavailable "
+                    "for the observed sign-in form."
+                )
+            field = AutopilotDiscoveryService._find_discovered_element(
+                driver,
+                credential,
+                AppiumBy,
+            )
+            credential_hint = AutopilotDiscoveryService._credential_hint(credential)
+            enter_observed_text(
+                driver,
+                field,
+                value,
+                target_kind="ios" if str(target_kind).casefold() == "ios" else "android",
+                verify_text=credential_hint == "username",
+                prefer_element_entry=credential_hint in {"password", "otp"},
+            )
+        refreshed_submit = AutopilotDiscoveryService._refresh_auth_submit(
+            driver,
+            screen.model_copy(deep=True),
+            package,
+            discovery.target_activity,
+        )
+        if (
+            refreshed_submit is None
+            or refreshed_submit.semantic_label != control.semantic_label
+            or not refreshed_submit.enabled
+        ):
+            raise ProviderLifecycleUnavailable(
+                "The observed sign-in action did not become enabled after entering the approved credentials. "
+                "The sign-in was not submitted."
+            )
+        return refreshed_submit
+
+    def _sign_in_again_after_question(self, driver, discovery, transition, input_values, package, target_kind) -> bool:
+        """Send the sign-in a second time when agreeing to the app's question left its form open."""
+        from appium.webdriver.common.appiumby import AppiumBy
+
+        from app.services.autopilot_discovery import AutopilotDiscoveryService
+
+        question = AutopilotDiscoveryService._asked_question(discovery.runtime_prompts, transition.prompt_path)
+        origin = next((screen for screen in discovery.screens if screen.screen_id == transition.from_screen_id), None)
+        control = AutopilotDiscoveryService._auth_submit_control(origin.controls, include_disabled=True) if origin else None
+        if (
+            question is None or control is None or str(input_values.get("__auth_approved") or "") != "1"
+            or not AutopilotDiscoveryService._agreed(question, transition.prompt_path)
+            or any(
+                AutopilotDiscoveryService._credential_hint(item) == "otp"
+                for item in AutopilotDiscoveryService._credential_controls(origin)
+            )
+        ):
+            return False
+        submit = self._fill_observed_sign_in(driver, discovery, origin, control, input_values, package, target_kind)
+        AutopilotDiscoveryService._submit_observed_auth(
+            driver, submit, AutopilotDiscoveryService._find_discovered_element(driver, submit, AppiumBy), target_kind,
+            password_follow_up=self._is_observed_password_follow_up(discovery, origin),
+        )
+        return True
+
     def _settle_authenticated_tabs(
         self, driver, discovery, transition, source, expected_tabs, target_kind, locator_map, *,
-        prior_feedback=None, landing=None, package=None,
+        prior_feedback=None, landing=None, package=None, input_values=None,
     ):
         """Wait for the observed signed-in screen after a login submission."""
         from app.services.autopilot_discovery import AutopilotDiscoveryService
 
         deadline = time.monotonic() + 30.0
         choice_key = None
+        form_polls, signed_in_again = 0, False
         while time.monotonic() < deadline:
             live_tabs = AutopilotDiscoveryService._active_tab_labels(AutopilotDiscoveryService.parse_controls(source))
             prompt = AutopilotDiscoveryService._runtime_prompt_kind(driver, source, target_kind)
@@ -2924,6 +3023,16 @@ class AutopilotSuiteService:
             feedback = AutopilotDiscoveryService._auth_feedback_code(source)
             if feedback and feedback != prior_feedback:
                 raise ProviderLifecycleUnavailable(AutopilotDiscoveryService._auth_feedback_reason(feedback))
+            if choice_key and not signed_in_again and not prompt:
+                reached = self._identify_discovered_screen(driver, discovery, package, page_source=source)
+                form_polls = form_polls + 1 if reached and reached.screen_id == transition.from_screen_id else 0
+                if form_polls >= 6:
+                    signed_in_again = True
+                    if self._sign_in_again_after_question(
+                        driver, discovery, transition, input_values or {}, package, target_kind,
+                    ):
+                        choice_key = None
+                        deadline = time.monotonic() + 30.0
             time.sleep(0.5)
             source = safe_page_source(driver)
         raise ProviderLifecycleUnavailable("Login did not reach the observed signed-in screen within 30 seconds.")
@@ -3605,52 +3714,9 @@ class AutopilotSuiteService:
                     raise ProviderLifecycleUnavailable(
                         "The observed sign-in flow needs explicit credential approval before it can be replayed."
                     )
-                checkpoint_reason = AutopilotDiscoveryService._authentication_checkpoint_reason(
-                    source_screen,
-                    input_values,
+                refreshed_submit = self._fill_observed_sign_in(
+                    driver, discovery, source_screen, control, input_values, package, target_kind,
                 )
-                if checkpoint_reason:
-                    raise ProviderLifecycleUnavailable(checkpoint_reason)
-                for credential in credential_controls:
-                    value = AutopilotDiscoveryService._credential_value(
-                        source_screen.screen_id,
-                        credential,
-                        input_values,
-                    )
-                    if value is None:
-                        raise ProviderLifecycleUnavailable(
-                            f"The saved {AutopilotDiscoveryService._credential_hint(credential)} input is unavailable "
-                            "for the observed sign-in form."
-                        )
-                    field = AutopilotDiscoveryService._find_discovered_element(
-                        driver,
-                        credential,
-                        AppiumBy,
-                    )
-                    credential_hint = AutopilotDiscoveryService._credential_hint(credential)
-                    enter_observed_text(
-                        driver,
-                        field,
-                        value,
-                        target_kind="ios" if str(target_kind).casefold() == "ios" else "android",
-                        verify_text=credential_hint == "username",
-                        prefer_element_entry=credential_hint in {"password", "otp"},
-                    )
-                refreshed_submit = AutopilotDiscoveryService._refresh_auth_submit(
-                    driver,
-                    source_screen.model_copy(deep=True),
-                    package,
-                    discovery.target_activity,
-                )
-                if (
-                    refreshed_submit is None
-                    or refreshed_submit.semantic_label != control.semantic_label
-                    or not refreshed_submit.enabled
-                ):
-                    raise ProviderLifecycleUnavailable(
-                        "The observed sign-in action did not become enabled after entering the approved credentials. "
-                        "The sign-in was not submitted."
-                    )
                 route_control = refreshed_submit
 
             if transition.action == "back":
@@ -3692,7 +3758,7 @@ class AutopilotSuiteService:
             reached = None
             same_auth_screen_polls = 0
             applied_confirmation = None
-            resumed_route = False
+            resumed_route = signed_in_again = False
             step_deadline = time.monotonic() + (60.0 if authentication_replayed else 8.0)
             while time.monotonic() < step_deadline:
                 page_source = safe_page_source(driver)
@@ -3700,7 +3766,10 @@ class AutopilotSuiteService:
                     recovered = recover_session_timeout(page_source)
                     if recovered is not None:
                         return [*navigation, *recovered]
-                if allow_transaction_entries and transition.prompt_path and applied_confirmation is None:
+                if (
+                    (allow_transaction_entries or authentication_replayed)
+                    and transition.prompt_path and applied_confirmation is None
+                ):
                     applied_confirmation = self._replay_transition_confirmation(
                         driver, discovery, transition, page_source, target_kind, locator_map,
                     )
@@ -3743,9 +3812,19 @@ class AutopilotSuiteService:
                 if authentication_replayed:
                     if reached is not None and reached.screen_id == transition.from_screen_id:
                         same_auth_screen_polls += 1
+                        if applied_confirmation and not signed_in_again and same_auth_screen_polls >= 6:
+                            signed_in_again = True
+                            if self._sign_in_again_after_question(
+                                driver, discovery, transition, input_values, package, target_kind,
+                            ):
+                                applied_confirmation = None
+                                same_auth_screen_polls = 0
+                                step_deadline = time.monotonic() + 60.0
+                                continue
                         if same_auth_screen_polls >= 30:
                             raise ProviderLifecycleUnavailable(
-                                "The app remained on the observed sign-in screen after one submission. "
+                                "The app remained on the observed sign-in screen after "
+                                f"{'one submission' if not signed_in_again else 'a second submission'}. "
                                 "Check the saved test credentials or complete any additional verification; "
                                 "Autopilot did not submit again."
                             )
@@ -4403,6 +4482,7 @@ class AutopilotSuiteService:
                                 post_action_source, prompt_choice_key = self._settle_authenticated_tabs(
                                     driver, discovery, transition, post_action_source, expected_tabs, target_kind, locator_map,
                                     prior_feedback=prior_auth_feedback, landing=landing, package=package,
+                                    input_values=input_values,
                                 )
                                 if AutopilotDiscoveryService._is_auth_entry_control(step.target or "") and any(
                                     item["action"] == "fill" and item["screen_id"] == step.screen_id

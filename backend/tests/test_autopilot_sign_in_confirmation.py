@@ -5,7 +5,9 @@ from types import SimpleNamespace
 import pytest
 
 from app.schemas.autopilot import AutopilotDiscoveryRequest
+from app.services.appium_compat import ProviderLifecycleUnavailable
 from app.services.autopilot_discovery import AutopilotDiscoveryService
+from app.services.autopilot_suite import AutopilotSuiteService
 
 PACKAGE = "com.qtx.demo"
 
@@ -53,10 +55,12 @@ class Element:
 class Driver:
     capabilities = {"appium:appPackage": PACKAGE, "appium:appActivity": f"{PACKAGE}.MainActivity"}
 
-    def __init__(self, *, start, question, answers, guest_on_form=False):
+    def __init__(self, *, start, question, answers, guest_on_form=False, answers_again=None):
         self.start, self.state = start, start
         self.question, self.answers = question, answers
         self.guest_on_form = guest_on_form
+        # What the answers lead to from the second Login on.
+        self.answers_again = answers_again
         self.values, self.taps = {}, []
 
     @property
@@ -89,6 +93,8 @@ class Driver:
         self.taps.append(name)
         if name == "submit":
             assert self.values.get(f"{PACKAGE}:id/user") and self.values.get(f"{PACKAGE}:id/password")
+        if name == "submit" and self.answers_again and self.taps.count("submit") == 2:
+            self.answers = self.answers_again
         self.state = {
             "entry": "form", "guest": "guest", "submit": "question", "forgot": "about",
             "profile": "profile", "about": "about", **{label.lower(): after for label, after in self.answers.items()},
@@ -179,7 +185,7 @@ def test_optional_offer_after_login_is_declined(tmp_path, monkeypatch, question,
 
 
 @pytest.mark.parametrize("start", ["welcome", "form"])
-def test_failed_sign_in_is_sent_once_and_guest_screens_are_still_explored(tmp_path, monkeypatch, start):
+def test_failed_sign_in_is_sent_twice_at_most_and_guest_screens_are_still_explored(tmp_path, monkeypatch, start):
     # Back closes this app from its sign-in form, as the real one did.
     driver = Driver(
         start=start, question="Another session is active", answers={"Proceed": "form", "Cancel": "form"},
@@ -189,7 +195,118 @@ def test_failed_sign_in_is_sent_once_and_guest_screens_are_still_explored(tmp_pa
     result = _crawl(driver, tmp_path, monkeypatch)
 
     assert result["authenticated_surface_observed"] is False
-    assert driver.taps.count("submit") == 1
+    assert driver.taps.count("submit") == 2
     assert "forgot" not in driver.taps
     assert {"Guest home", "About this app"} <= _labels(result)
     assert 'After Login the app asked: "Another session is active". Autopilot answered Proceed' in result["stop_reason"]
+    assert "also after a second sign-in" in result["stop_reason"]
+    form = next(screen for screen in result["screens"] if any(item.input_kind for item in screen.controls))
+    assert form.screenshot_path.endswith("-after-question.png") and Path(form.screenshot_path).exists()
+    note = next(item for item in result["warnings"] if 'After "Another session is active" was answered' in item)
+    assert "Forgot password" in note and "qa@example.test" not in note
+    assert not any(driver.values.values())
+
+
+def test_sign_in_is_sent_again_when_agreeing_left_the_form_open(tmp_path, monkeypatch):
+    driver = Driver(
+        start="welcome", question="Another session is active", answers={"Proceed": "form", "Cancel": "form"},
+        answers_again={"Proceed": "home", "Cancel": "form"},
+    )
+
+    result = _crawl(driver, tmp_path, monkeypatch)
+
+    assert driver.taps.count("submit") == 2
+    assert result["authenticated_surface_observed"] is True
+    assert {"Profile", "Profile details"} <= _labels(result)
+
+
+def test_sign_in_is_not_sent_again_after_a_declined_offer(tmp_path, monkeypatch):
+    driver = Driver(start="welcome", question="Turn on alerts for this account?", answers={"Enable": "home", "Not now": "form"})
+
+    result = _crawl(driver, tmp_path, monkeypatch)
+
+    assert driver.taps.count("submit") == 1
+    assert "second sign-in" not in result["stop_reason"]
+
+
+@pytest.mark.parametrize("second_answer, submits", [("home", 2), ("form", 2)])
+def test_a_case_signs_in_again_once_after_the_question(tmp_path, monkeypatch, second_answer, submits):
+    crawled = Driver(start="form", question="Another session is active", answers={"Proceed": "home", "Cancel": "form"})
+    found = _crawl(crawled, tmp_path, monkeypatch)
+    discovery = SimpleNamespace(
+        **{key: found[key] for key in ("screens", "transitions", "runtime_prompts")},
+        full_uat_exploration=False, target_activity=None,
+    )
+    sign_in = next(edge for edge in discovery.transitions if edge.prompt_path)
+    landing = next(screen for screen in discovery.screens if screen.screen_id == sign_in.to_screen_id)
+    driver = Driver(
+        start="form", question="Another session is active", answers={"Proceed": "form", "Cancel": "form"},
+        answers_again={"Proceed": second_answer, "Cancel": "form"},
+    )
+    driver.values = {f"{PACKAGE}:id/user": "typed", f"{PACKAGE}:id/password": "typed"}
+    driver.tap("submit")
+    clock = iter(range(0, 100_000))
+    monkeypatch.setattr("app.services.autopilot_suite.time.monotonic", lambda: next(clock) / 4)
+    service = AutopilotSuiteService.__new__(AutopilotSuiteService)
+
+    def settle():
+        return service._settle_authenticated_tabs(
+            driver, discovery, sign_in, driver.page_source, (), "android",
+            {"id": "id", "accessibility_id": "accessibility id", "xpath": "xpath"}, landing=landing, package=PACKAGE,
+            input_values={"__auth_approved": "1", "__username": "qa@example.test", "__password": "test-only-password"},
+        )
+
+    if second_answer == "home":
+        assert settle()[1] == "proceed"
+    else:
+        with pytest.raises(ProviderLifecycleUnavailable):
+            settle()
+    assert driver.taps.count("submit") == submits
+
+
+def test_a_case_without_a_way_past_the_failed_sign_in_says_so():
+    failed = SimpleNamespace(
+        authenticated_surface_observed=False,
+        stop_reason='After Login the app asked: "Another session is active". Autopilot answered Proceed, '
+        "and the app returned to its sign-in form.",
+    )
+    no_path = "No safe, observed navigation path leads from Welcome to Home. The case was not attempted."
+    lead = AutopilotSuiteService._with_failed_sign_in
+
+    error, dependency = lead(failed, no_path, None)
+
+    assert error == dependency and error.startswith("The crawl could not sign in. After Login the app asked")
+    assert error.endswith(no_path)
+    assert lead(failed, "The phone was disconnected.", None) == ("The phone was disconnected.", None)
+    assert lead(SimpleNamespace(authenticated_surface_observed=True, stop_reason=failed.stop_reason), no_path, None) == (no_path, None)
+    assert lead(None, no_path, None) == (no_path, None)
+
+
+class TwoStepDriver(Driver):
+    """The user ID and the password are asked on separate screens."""
+
+    @property
+    def page_source(self):
+        content = {
+            "user_step": _field("user", "User ID") + _button("next", "Next"),
+            "password_step": _field("password", "Password") + _button("submit", "Login"),
+        }.get(self.state)
+        if content is None:
+            return super().page_source
+        return f"<hierarchy><node package=\"{PACKAGE}\" class=\"android.widget.FrameLayout\">{content}</node></hierarchy>"
+
+    def tap(self, name):
+        super().tap(name)
+        if self.taps[-1] == "next":
+            self.state = "password_step"
+
+
+@pytest.mark.parametrize("returns_to", ["user_step", "password_step"])
+def test_a_two_step_sign_in_is_sent_twice_at_most(tmp_path, monkeypatch, returns_to):
+    driver = TwoStepDriver(start="user_step", question="Another session is active", answers={"Proceed": returns_to, "Cancel": returns_to})
+
+    result = _crawl(driver, tmp_path, monkeypatch)
+
+    assert result["authenticated_surface_observed"] is False
+    assert driver.taps.count("submit") == 2
+    assert "also after a second sign-in" in result["stop_reason"]

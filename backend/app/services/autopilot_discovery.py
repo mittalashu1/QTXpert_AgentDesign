@@ -244,9 +244,55 @@ class AutopilotDiscoveryService:
         parts = list(dict.fromkeys(
             text for item in scope.iter() if (text := cls._prompt_copy(item, raw=True)) and cls._normalize(text) not in labels
         ))
-        message = re.sub(r"\S+@\S+", "[email]", " ".join(" ".join(parts).split()))
-        message = re.sub(r"\+?\d(?:[\s-]?\d){3,}", "[number]", message)
-        return message[:300] or None
+        return cls._without_personal_data(" ".join(parts))[:300] or None
+
+    @staticmethod
+    def _asked_question(
+        prompts: list[RuntimePromptObservation], path: list[RuntimePromptBranchRef],
+    ) -> Optional[RuntimePromptObservation]:
+        """The app's own question among the prompts that were answered on the way."""
+        return next((
+            prompt for prompt in prompts for step in path
+            if prompt.prompt_id == step.prompt_id and prompt.kind == "app_confirmation"
+        ), None)
+
+    @staticmethod
+    def _agreed(question: RuntimePromptObservation, path: list[RuntimePromptBranchRef]) -> bool:
+        return any(
+            choice.decision == "allow" and step.prompt_id == question.prompt_id and step.choice_key == choice.key
+            for choice in question.choices for step in path
+        )
+
+    @classmethod
+    def _save_form_after_question(
+        cls, driver: Any, screen: DiscoveredScreen, fields: list[DiscoveredControl],
+        question: RuntimePromptObservation, evidence_dir: Path, warnings: list[str], appium_by: Any,
+    ) -> None:
+        """Show what the app did with the answer. Typed values are removed from the form first."""
+        try:
+            for field in fields:
+                cls._find_discovered_element(driver, field, appium_by).clear()
+            root = ET.fromstring(cls._redact_page_source(safe_page_source(driver)))
+            texts = list(dict.fromkeys(
+                text for node in root.iter() if (text := cls._prompt_copy(node, raw=True))
+            ))
+            shown = cls._without_personal_data(" | ".join(texts))[:300]
+            note = f'After "{question.message or question.title}" was answered, the sign-in form showed: {shown or "no text"}'
+            if note not in warnings:
+                warnings.append(note)
+            path = evidence_dir / f"{screen.screen_id}-after-question.png"
+            driver.get_screenshot_as_file(str(path))
+            if path.exists():
+                screen.screenshot_path = str(path)
+        except AndroidDeviceDisconnected:
+            raise
+        except Exception as exc:
+            warnings.append(f"The form after the app's question could not be saved: {type(exc).__name__}")
+
+    @staticmethod
+    def _without_personal_data(text: str) -> str:
+        text = re.sub(r"\S+@\S+", "[email]", " ".join(text.split()))
+        return re.sub(r"\+?\d(?:[\s-]?\d){3,}", "[number]", text)
 
     @classmethod
     def _prompt_copy(cls, node: ET.Element, *, raw: bool = False) -> str:
@@ -3356,6 +3402,9 @@ class AutopilotDiscoveryService:
                 nonlocal actions_attempted, authenticated_surface_observed, successful_authentications
                 auth_rounds = 0
                 password_step_followed = False
+                question_answered = False
+                # The question's path, while its form is being sent a second time.
+                answered_path: list[RuntimePromptBranchRef] = []
                 while screen is not None and not stop_requested():
                     credential_controls = self._credential_controls(screen)
                     if not credential_controls:
@@ -3566,7 +3615,7 @@ class AutopilotDiscoveryService:
                             and not otp_keys and (username_stage or password_stage)
                             and not feedback_code
                             # A question from the app proves that Login was sent.
-                            and not transition_prompt_path
+                            and not transition_prompt_path and not question_answered
                             and not self._runtime_prompt_kind(driver, post_native_source, request.target_kind)
                             and submit.enabled and not is_ios
                             and current_submit is not None
@@ -3664,6 +3713,26 @@ class AutopilotDiscoveryService:
                             password_step_followed = True
                             logging.getLogger(__name__).info("autopilot_auth_continuation stage=password")
                         next_has_sensitive_inputs = bool(self._credential_controls(next_screen))
+                        question = self._asked_question(runtime_prompts, transition_prompt_path)
+                        sent_before = question_answered
+                        question_answered = question_answered or question is not None
+                        if question is not None and next_screen.screen_id == screen.screen_id and not out_of_time:
+                            self._save_form_after_question(
+                                driver, screen, credential_controls, question, evidence_dir, warnings, AppiumBy,
+                            )
+                            if (
+                                not sent_before and not otp_keys
+                                and self._agreed(question, transition_prompt_path)
+                                and not self._auth_feedback_code(safe_page_source(driver))
+                                and actions_attempted < request.max_actions
+                            ):
+                                # Agreeing can end the other session and leave this
+                                # form open. Sign in once more, and never a third time.
+                                answered_path = transition_prompt_path
+                                logging.getLogger(__name__).info("autopilot_auth_continuation stage=question_answered")
+                                continue
+                        transition_prompt_path = transition_prompt_path or answered_path
+                        answered_path = []
                         evidence_interruption = None
                         if not duplicate and not next_has_sensitive_inputs:
                             try:
@@ -3711,7 +3780,11 @@ class AutopilotDiscoveryService:
                             logging.getLogger(__name__).info("autopilot_auth_result outcome=authenticated")
                         if evidence_interruption:
                             return next_screen, True, f"Sign-in reached the app, then its foreground was interrupted: {evidence_interruption}"
-                        if same_form:
+                        back_at_sign_in = (
+                            sent_before and password_stage and next_has_sensitive_inputs
+                            and "otp" not in {self._credential_hint(item) for item in self._credential_controls(next_screen)}
+                        )
+                        if same_form or back_at_sign_in:
                             if out_of_time:
                                 return screen, True, auth_budget_reason
                             final_source = safe_page_source(driver)
@@ -3729,10 +3802,7 @@ class AutopilotDiscoveryService:
                                 "No credential values or page text were recorded."
                             )
                             logging.getLogger(__name__).info("%s", warnings[-1])
-                            question = next((
-                                prompt for prompt in runtime_prompts for step in transition_prompt_path
-                                if prompt.prompt_id == step.prompt_id and prompt.kind == "app_confirmation"
-                            ), None)
+                            question = self._asked_question(runtime_prompts, transition_prompt_path)
                             if question is not None:
                                 answers = ", ".join(
                                     choice.label for choice in question.choices for step in transition_prompt_path
@@ -3740,7 +3810,8 @@ class AutopilotDiscoveryService:
                                 )
                                 return screen, True, (
                                     f"After Login the app asked: \"{question.message or question.title}\". "
-                                    f"Autopilot answered {answers or 'it'}, and the app returned to its sign-in form. "
+                                    f"Autopilot answered {answers or 'it'}, and the app returned to its sign-in form"
+                                    f"{', also after a second sign-in' if sent_before else ''}. "
                                     "Check this account in the app before retrying."
                                 )
                             return (
