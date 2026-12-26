@@ -425,6 +425,8 @@ class AutopilotTest(BaseModel):
     page_url: Optional[str] = None
     # Stable Runtime Discovery screen association, used only as replay metadata.
     runtime_screen_id: Optional[str] = None
+    # The observed control a case is about. Several can share one name.
+    runtime_control_id: Optional[str] = None
     # Prompt branches are grounded in a separately observed dialog; system UI
     # remains outside the product screen graph.
     runtime_prompt_id: Optional[str] = None
@@ -903,6 +905,11 @@ class QTXIRStep(BaseModel):
         "assert_attribute",
         "check",
         "assert_confirmation",
+        "assert_hidden",
+        "check_layout",
+        "check_pages",
+        "check_links",
+        "check_missing_page",
     ]
     description: str
     target: Optional[str] = None

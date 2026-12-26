@@ -6720,6 +6720,11 @@ def _strip_suite_evidence_paths(result: AutopilotSuiteResult) -> AutopilotSuiteR
     return result.model_copy(update={"tests": sanitized}) if sanitized != result.tests else result
 
 
+# Enough for a screenshot and the page of about 300 cases. Cases that look at the
+# same page share one stored copy.
+_MAX_SUITE_EVIDENCE = 600
+
+
 async def _persist_suite_evidence(
     db: AsyncSession,
     user: User,
@@ -6748,9 +6753,9 @@ async def _persist_suite_evidence(
         asset for test in result.tests for asset in (test.evidence.get("evidence_assets") or [])
         if isinstance(asset, dict) and asset.get("asset_id")
     ]
-    total_assets = len(saved_assets)
+    total_assets = len({asset["asset_id"] for asset in saved_assets})
     video_assets = sum(asset.get("kind") == "video" for asset in saved_assets)
-    max_assets = 120
+    stored_copies = {asset["sha256"]: asset["asset_id"] for asset in saved_assets if asset.get("sha256")}
     evidence_prefix = f"suite-{result.run_id or result.job_id}"
     for test in result.tests:
         evidence = dict(test.evidence or {})
@@ -6792,7 +6797,7 @@ async def _persist_suite_evidence(
                 resolved_path = str(path.resolve())
                 seen_paths.add(resolved_path)
                 prompt_updates[path_key] = None
-                if total_assets >= max_assets:
+                if total_assets >= _MAX_SUITE_EVIDENCE:
                     continue
                 asset_id = await _persist_evidence_asset(
                     db,
@@ -6820,7 +6825,7 @@ async def _persist_suite_evidence(
         for path in [*direct_paths, *candidates[:8]]:
             suffix = path.suffix.lower()
             is_failure_image = test.status == "failed" and suffix == ".png" and not failure_image_saved
-            if (total_assets >= max_assets and not is_failure_image) or not path.is_file():
+            if (total_assets >= _MAX_SUITE_EVIDENCE and not is_failure_image) or not path.is_file():
                 continue
             resolved_path = str(path.resolve())
             if resolved_path in seen_paths:
@@ -6853,25 +6858,34 @@ async def _persist_suite_evidence(
                 else "text/html" if suffix == ".html"
                 else "application/xml"
             )
-            asset_id = await _persist_evidence_asset(
-                db,
-                user,
-                job_record,
-                settings,
-                str(path),
-                filename=f"{evidence_prefix}-{test.test_id[:100]}-{path.name}",
-                content_type=content_type,
-                repository_asset_id=repository_asset_id,
-                max_bytes=settings.AUTOPILOT_VIDEO_MAX_BYTES if is_video else None,
-                owner_id=owner_id,
+            digest = None if is_video else await asyncio.to_thread(
+                lambda file: hashlib.sha256(file.read_bytes()).hexdigest(), path,
             )
+            asset_id = stored_copies.get(digest) if digest else None
+            stored_before = asset_id is not None
+            if asset_id is None:
+                asset_id = await _persist_evidence_asset(
+                    db,
+                    user,
+                    job_record,
+                    settings,
+                    str(path),
+                    filename=f"{evidence_prefix}-{test.test_id[:100]}-{path.name}",
+                    content_type=content_type,
+                    repository_asset_id=repository_asset_id,
+                    max_bytes=settings.AUTOPILOT_VIDEO_MAX_BYTES if is_video else None,
+                    owner_id=owner_id,
+                )
             if asset_id is not None:
+                if digest:
+                    stored_copies[digest] = str(asset_id)
                 assets.append({
                     "asset_id": str(asset_id),
                     "filename": path.name,
                     "kind": "video" if is_video else "screenshot" if suffix == ".png" else "page_source",
+                    **({"sha256": digest} if digest else {}),
                 })
-                total_assets += 1
+                total_assets += not stored_before
                 failure_image_saved = failure_image_saved or suffix == ".png"
                 if is_video:
                     video_assets += 1

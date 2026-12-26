@@ -80,6 +80,11 @@ class AutopilotSuiteService:
         "assert_screen_changed",
         "assert_validation_feedback",
         "assert_value",
+        "assert_hidden",
+        "check_layout",
+        "check_pages",
+        "check_links",
+        "check_missing_page",
     }
     # Record only user-journey coverage.  Installation, discovery, security
     # and performance checks keep their lighter screenshot/XML evidence.

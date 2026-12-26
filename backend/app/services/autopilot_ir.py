@@ -16,6 +16,7 @@ from app.services.autopilot_progress import apply_business_answer
 from app.services.autopilot_web_transactions import stable_confirmation
 from textwrap import dedent
 from typing import Iterable, Mapping, Optional
+from urllib.parse import urlsplit
 
 from app.schemas.autopilot import (
     AutopilotAnalysis,
@@ -356,6 +357,13 @@ class AutopilotIRCompiler:
         "QT-AUTO-SEC-001",
         "QT-AUTO-SEC-DEBUG",
     }
+    # General website checks that need the pages found by discovery.
+    WEB_SITE_CHECKS = {
+        "QT-WEB-UI-001": ("check_layout", "Check the start page at desktop and phone width."),
+        "QT-WEB-FUNC-001": ("check_pages", "Request every page that discovery found."),
+        "QT-WEB-FUNC-POS-001": ("check_links", "Request the pages that the start page links to."),
+        "QT-WEB-FUNC-NEG-001": ("check_missing_page", "Request an address that does not exist."),
+    }
     WEB_EXECUTABLE_IDS = {
         "QT-WEB-SMOKE-001",
         "QT-WEB-PAGE-001",
@@ -363,6 +371,11 @@ class AutopilotIRCompiler:
         "QT-WEB-SEC-001",
     }
     _TAP_RE = re.compile(r"^(?:tap|click|open|navigate\s+to|go\s+to|select|choose|press)\s+(.+)$", re.I)
+    _OPEN_WEBSITE_RE = re.compile(
+        r"^(?:open|launch|load|visit|navigate\s+to|go\s+to)\s+(?:https?://\S+|the\s+)?"
+        r"(?:(?:configured|target|selected)\s+)?(?:(?:website|site|home\s?page|start\s+page)(?:\s+(?:url|address))?)?"
+        r"(?:\s+(?:at|on)?\s*\(?https?://\S+)?\.?$", re.I,
+    )
     _SCROLL_RE = re.compile(r"^(?:scroll|swipe)\b", re.I)
     _ASSERT_RE = re.compile(r"^(?:verify|check|ensure|assert|observe|validate)\s+(.+)$", re.I)
     _INPUT_RE = re.compile(r"^(?:enter|type|input|fill|provide)\b", re.I)
@@ -617,6 +630,9 @@ class AutopilotIRCompiler:
         full_uat: bool = False,
     ) -> QTXTestIR:
         promoted = False
+        site_check = None
+        if analysis.target_kind == "web" and discovery and discovery.screens and not test.destructive:
+            site_check = self.WEB_SITE_CHECKS.get(test.id)
         readiness_reason: Optional[str] = None
         resolved_steps: Optional[list[QTXIRStep]] = None
 
@@ -818,6 +834,14 @@ class AutopilotIRCompiler:
             # missing destination is not evidence that the action is replayable.
             readiness = "discovery_required"
             readiness_reason = test.dependency
+        elif site_check:
+            readiness = "executable"
+            readiness_reason = "A general check of the website that discovery mapped."
+            resolved_steps = [
+                QTXIRStep(action="launch_app", description="Open the website."),
+                QTXIRStep(action=site_check[0], description=site_check[1]),
+                QTXIRStep(action="capture_evidence", description="Capture website screenshot and HTML evidence."),
+            ]
         elif analysis.target_kind == "web" and test.id in self.WEB_EXECUTABLE_IDS:
             readiness = "executable"
             readiness_reason = "Deterministic Playwright public-surface check."
@@ -870,7 +894,7 @@ class AutopilotIRCompiler:
             requires_test_data=test.requires_test_data,
             autonomous_candidate=test.autonomous_candidate,
             synthetic_data_strategy=test.synthetic_data_strategy,
-            dependency=readiness_reason if needs_ledger else test.dependency,
+            dependency=readiness_reason if needs_ledger else None if site_check else test.dependency,
             promoted_by_discovery=promoted,
             readiness_reason=readiness_reason,
             steps=ir_steps,
@@ -1222,9 +1246,22 @@ class AutopilotIRCompiler:
                     locator_fallbacks=self._locator_fallbacks(control, locator, interaction=False),
                 ))
                 continue
+            if discovery.target_kind == "web" and self._OPEN_WEBSITE_RE.match(step):
+                address = re.search(r"https?://[^\s\"')>]+", step)
+                if address:
+                    wanted = self._web_address(address.group(0))
+                    current = next(
+                        (screen for screen in discovery.screens if screen.url and self._web_address(screen.url) == wanted), None,
+                    )
+                    if current is None:
+                        return None, f"Discovery did not open this address: {address.group(0)}"
+                else:
+                    current = root
+                resolved.append(QTXIRStep(action="launch_app", description=raw_step, screen_id=current.screen_id))
+                continue
             if self._INPUT_RE.match(step):
                 phrase = self._input_phrase(step)
-                control = self._best_input_control(current, phrase)
+                control = self._best_input_control(current, phrase, control_id=test.runtime_control_id)
                 if control is None:
                     return None, (
                         f"Input/test-data step still requires controlled data; no high-confidence input control "
@@ -1338,6 +1375,7 @@ class AutopilotIRCompiler:
                     requested_control,
                     interaction=True,
                     allow_full_uat=full_uat or observed_confirmation_branch,
+                    control_id=test.runtime_control_id,
                 )
                 if control is None:
                     return None, f"No high-confidence safe control matched step: {raw_step}"
@@ -1448,7 +1486,9 @@ class AutopilotIRCompiler:
                         assertion_count += 1
                         continue
                     if test.synthetic_data_strategy in {"invalid_field_probe", "invalid_upper_probe", "required_field_probe"} and assertion_phrase == "validation feedback":
-                        input_control = self._best_input_control(current, prior_input.target or "")
+                        input_control = self._best_input_control(
+                            current, prior_input.target or "", control_id=test.runtime_control_id,
+                        )
                         limit = max_text_length(input_control) if input_control else None
                         resolved.append(prior_input.model_copy(update={
                             "action": "assert_validation_feedback", "description": raw_step,
@@ -1459,6 +1499,12 @@ class AutopilotIRCompiler:
                         }))
                         assertion_count += 1
                         continue
+                if resolved and resolved[-1].action == "tap" and assertion_phrase.endswith(" is hidden"):
+                    resolved.append(resolved[-1].model_copy(update={
+                        "action": "assert_hidden", "description": raw_step, "expected_resulting_screen_id": None,
+                    }))
+                    assertion_count += 1
+                    continue
                 selected_tab = re.fullmatch(r"selected tab (.+)", assertion_phrase, re.I)
                 if selected_tab and AutopilotDiscoveryService._is_observed_tab_label(selected_tab.group(1)):
                     previous = resolved[-1] if resolved else None
@@ -1490,7 +1536,9 @@ class AutopilotIRCompiler:
                     )
                     assertion_count += 1
                     continue
-                control = self._best_control(current, assertion_phrase, interaction=False)
+                control = self._best_control(
+                    current, assertion_phrase, interaction=False, control_id=test.runtime_control_id,
+                )
                 if control is None:
                     return None, f"No high-confidence visible control matched assertion: {raw_step}"
                 locator = self._best_locator(control, interaction=False)
@@ -1628,7 +1676,14 @@ class AutopilotIRCompiler:
         )
         return re.sub(r"\s+", " ", phrase).strip(" .,:;-")
 
-    def _best_input_control(self, screen: DiscoveredScreen, phrase: str) -> Optional[DiscoveredControl]:
+    @staticmethod
+    def _web_address(address: str) -> tuple[str, str, str]:
+        parts = urlsplit(address.rstrip(".,;"))
+        return parts.netloc.casefold().removeprefix("www."), parts.path.rstrip("/"), parts.query
+
+    def _best_input_control(
+        self, screen: DiscoveredScreen, phrase: str, *, control_id: Optional[str] = None,
+    ) -> Optional[DiscoveredControl]:
         candidates = [
             control
             for control in screen.controls
@@ -1636,6 +1691,9 @@ class AutopilotIRCompiler:
         ]
         if not candidates:
             return None
+        named = next((control for control in candidates if control.control_id == control_id), None)
+        if named and self._same_words(named.semantic_label, phrase):
+            return named
         if not phrase:
             return candidates[0] if len(candidates) == 1 else None
         scored = [(self._semantic_score(phrase, control), control) for control in candidates]
@@ -1696,6 +1754,7 @@ class AutopilotIRCompiler:
         interaction: bool,
         *,
         allow_full_uat: bool = False,
+        control_id: Optional[str] = None,
     ) -> Optional[DiscoveredControl]:
         candidates: list[tuple[float, DiscoveredControl]] = []
         for control in screen.controls:
@@ -1727,11 +1786,18 @@ class AutopilotIRCompiler:
             )
         ]
         if exact:
-            return exact[0] if len(exact) == 1 else None
+            # Two buttons can share a name. The case knows which one it is about.
+            return exact[0] if len(exact) == 1 else next(
+                (control for control in exact if control.control_id == control_id), None,
+            )
         candidates.sort(key=lambda item: (-item[0], -max(locator.confidence for locator in item[1].locators)))
         if len(candidates) > 1 and candidates[0][0] - candidates[1][0] < 0.08:
             return None
         return candidates[0][1]
+
+    @staticmethod
+    def _same_words(left: str, right: str) -> bool:
+        return " ".join(left.casefold().split())[:120].strip() == " ".join(right.casefold().split())[:120].strip()
 
     def _semantic_score(self, phrase: str, control: DiscoveredControl) -> float:
         target = self._normalize_phrase(phrase)

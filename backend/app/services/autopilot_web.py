@@ -237,6 +237,14 @@ class _LookedAtPage:
     response: Any
 
 
+_LAYOUT_SIZES = {"desktop": (1366, 768), "phone": (390, 844)}
+_CHECKED_ADDRESSES = 40
+_SITE_CHECKS = frozenset({"check_layout", "check_pages", "check_links", "check_missing_page"})
+# A link such as "Add to cart" does something, wherever it stands.
+LINK_ACTS = re.compile(
+    r"^(?:add|apply|book|cancel|claim|clear|donate|download|empty|follow|install|join|like|order|place|post|print|report"
+    r"|reserve|save|send|share|start|subscribe|unsubscribe|update|upload|vote)\b", re.I,
+)
 _LOOKING_STEPS = frozenset({
     "launch_app", "inspect_ui", "capture_evidence", "wait_for_state", "assert_visible", "assert_text", "assert_url",
 })
@@ -293,8 +301,9 @@ async def _page_headings(page: Any) -> tuple[list[str], list[str]]:
             const seen = el => el.checkVisibility() && el.getBoundingClientRect().height > 0;
             const read = nodes => Array.from(nodes).filter(seen).map(el => el.innerText.trim().slice(0, 120))
                 .filter(Boolean).slice(0, 5);
-            const open = Array.from(document.querySelectorAll("dialog, [role=dialog], [aria-modal=true], .modal"))
-                .filter(seen).at(-1);
+            const dialogs = Array.from(document.querySelectorAll("dialog, [role=dialog], [aria-modal=true], .modal")).filter(seen);
+            // A message box inside a dialog belongs to that dialog.
+            const open = dialogs.filter(el => !dialogs.some(other => other !== el && other.contains(el))).at(-1);
             return [open ? read(open.querySelectorAll("h1, h2, h3, h4, h5, h6")) : [],
                 read(document.querySelectorAll("h1, h2"))];
         }"""
@@ -311,8 +320,8 @@ async def _blocking_dialog(page: Any) -> Any:
     return await page.evaluate_handle(
         """() => {
             const seen = el => el.checkVisibility() && el.getBoundingClientRect().height > 0;
-            const open = Array.from(document.querySelectorAll("dialog, [role=dialog], [aria-modal=true], .modal"))
-                .filter(seen).at(-1);
+            const dialogs = Array.from(document.querySelectorAll("dialog, [role=dialog], [aria-modal=true], .modal")).filter(seen);
+            const open = dialogs.filter(el => !dialogs.some(other => other !== el && other.contains(el))).at(-1);
             if (!open) return null;
             const reached = Array.from(document.querySelectorAll("a, button, input, select, textarea, [role=button]"))
                 .filter(el => !open.contains(el) && seen(el)).map(el => {
@@ -768,6 +777,8 @@ class AutopilotWebService:
         tried_in_menu = {edge.control_id for edge in transitions if edge.action == "tap"}
         probed_controls = {f"{edge.from_screen_id}:{edge.control_id}" for edge in transitions if edge.action == "tap"}
         link_targets: dict[str, dict[str, str]] = {}
+        # Links in a menu or a list of links that open a view on the same page.
+        view_links: set[str] = set()
         observed_pages: dict[str, DiscoveredScreen] = {}
         pending_links: dict[str, list[tuple[str, DiscoveredControl]]] = {}
         actions = 0
@@ -841,7 +852,7 @@ class AutopilotWebService:
                 # first-class, login-first checkpoint for web targets too.
                 page_links: dict[str, str] = {}
                 controls = self._ensure_auth_input_semantics(
-                    await self._controls(page, modules, in_scope=in_scope, link_targets=page_links)
+                    await self._controls(page, modules, in_scope=in_scope, link_targets=page_links, view_links=view_links)
                 )
                 page_links.update({key: same_page(address) for key, address in page_links.items()})
                 issues = list(dict.fromkeys([*issues, *(item for control in controls for item in control.ui_issues)]))
@@ -1098,7 +1109,9 @@ class AutopilotWebService:
                                 or time.perf_counter() >= crawl_deadline or stop_requested()
                             ):
                                 break
-                            if not self._safe_probe_control(control, test_system=complete_transactions):
+                            if not self._safe_probe_control(
+                                control, test_system=complete_transactions or control.control_id in view_links,
+                            ):
                                 continue
                             if control.control_id in link_targets.get(current.screen_id, {}):
                                 continue
@@ -1455,6 +1468,10 @@ class AutopilotWebService:
             screen.url for screen in discovery.screens if screen.url
             and _same_origin(target_url, screen.url) and (not scoped or screen.in_requested_scope)
         } if discovery else set()
+        opened_pages = {
+            screen.url for screen in discovery.screens if screen.url in eligible_pages
+            and not any("returned HTTP" in issue for issue in screen.observed_issues)
+        } if discovery else set()
         # A guest run of guest pages has no sign-in to replay and nothing private to hide.
         guest_run = bool(request.skip_sign_in and discovery and not discovery.authenticated_surface_observed)
         sign_in_observed = bool(discovery and not guest_run and any(
@@ -1724,6 +1741,10 @@ class AutopilotWebService:
                         if step.action in {"launch_app", "inspect_ui", "capture_evidence"}:
                             continue
                         action = {"action": step.action, "target": step.target, "screen_id": step.screen_id}
+                        if step.action in _SITE_CHECKS:
+                            actions.append(action)
+                            await self._check_site(page, step.action, target_url, opened_pages, evidence, evidence_dir)
+                            continue
                         if step.action == "wait_for_state":
                             await page.wait_for_load_state(
                                 "domcontentloaded",
@@ -1757,6 +1778,7 @@ class AutopilotWebService:
                             "assert_text",
                             "assert_url",
                             "assert_value",
+                            "assert_hidden",
                             "fill",
                             "clear",
                             "select",
@@ -1801,6 +1823,15 @@ class AutopilotWebService:
                             continue
                         if step.locator_strategy != "css" or not step.locator_value:
                             raise AssertionError("A deterministic CSS locator is required for this journey")
+                        if step.action == "assert_hidden":
+                            try:
+                                await page.locator(f"{step.locator_value} >> visible=true").first.wait_for(
+                                    state="hidden", timeout=8000,
+                                )
+                            except Exception:
+                                raise AssertionError(f"The view stayed open after {step.target} was pressed.") from None
+                            actions.append(action)
+                            continue
                         if not follows_transaction:
                             # Many pages draw their content after they have loaded.
                             try:
@@ -1928,7 +1959,7 @@ class AutopilotWebService:
                             step.locator_value for step in reversed(test.steps)
                             if step.action == "assert_visible" and step.locator_strategy == "css" and step.locator_value
                         ), None)
-                        elements = await page.locator(target_selector or
+                        elements = await page.locator(f"{target_selector} >> visible=true" if target_selector else
                             "a:visible,button:visible,input:visible,select:visible,textarea:visible,[role=button]:visible,[role=tab]:visible"
                         ).all()
                         unnamed = sum(
@@ -2086,6 +2117,57 @@ class AutopilotWebService:
             await stop_looking()
         return summary()
 
+    async def _check_site(
+        self, page: Any, check: str, target_url: str, known_pages: Iterable[str],
+        evidence: dict[str, Any], evidence_dir: Path,
+    ) -> None:
+        """Carry out a general check of the website, which only reads pages."""
+        if check == "check_layout":
+            normal, too_wide = page.viewport_size, []
+            for name, (width, height) in _LAYOUT_SIZES.items():
+                await page.set_viewport_size({"width": width, "height": height})
+                await asyncio.sleep(1)
+                await _capture_screenshot(page, evidence_dir / f"{name}.png")
+                content = await page.evaluate("() => document.documentElement.scrollWidth")
+                evidence.setdefault("page_width", {})[name] = {"screen": width, "page": content}
+                if content > width + 10:
+                    too_wide.append(f"{name} width ({width} px): the page is {content} px wide")
+            if normal:
+                await page.set_viewport_size(normal)
+            if too_wide:
+                raise AssertionError("The page scrolls sideways at " + "; ".join(too_wide) + ".")
+            return
+        if check == "check_missing_page":
+            addresses = [urljoin(target_url, f"/qtxpert-missing-page-{uuid4().hex[:8]}")]
+        elif check == "check_pages":
+            addresses = [urldefrag(address)[0] for address in known_pages]
+        else:
+            links = await page.evaluate("() => Array.from(document.querySelectorAll('a[href]'), a => [a.href, a.innerText.trim()])")
+            addresses = [
+                urldefrag(address)[0] for address, label in links
+                if _same_origin(target_url, address) and _blocked_label(label, address)[0] == "safe"
+            ]
+        responses: dict[str, Any] = {}
+        for address in list(dict.fromkeys(addresses))[:_CHECKED_ADDRESSES]:
+            try:
+                # A redirect is an answer. Following it could leave the website.
+                response = await page.request.get(address, timeout=15_000, max_redirects=0)
+                responses[address] = response.status
+                await response.dispose()
+            except Exception as exc:
+                responses[address] = "redirects" if "redirect" in str(exc).lower() else "no answer"
+        evidence["checked_addresses"] = responses
+        if not responses:
+            raise ProviderLifecycleUnavailable("The start page has no link to another page of this website.")
+        broken = [
+            f"{address} ({'no answer' if answer == 'no answer' else f'HTTP {answer}'})" for address, answer in responses.items()
+            if answer == "no answer" or isinstance(answer, int) and (
+                answer >= 500 or check != "check_missing_page" and answer in {404, 410}
+            )
+        ]
+        if broken:
+            raise AssertionError(f"{len(broken)} of {len(responses)} addresses did not open: " + ", ".join(broken[:5]))
+
     @staticmethod
     async def _confirmation_appeared(page: Any, expected: str, messages: list[str]) -> bool:
         wanted = " ".join(expected.split()).casefold()
@@ -2106,7 +2188,7 @@ class AutopilotWebService:
 
     async def _controls(
         self, page: Any, modules: list[str] | None = None, *, in_scope: bool = False,
-        link_targets: dict[str, str] | None = None,
+        link_targets: dict[str, str] | None = None, view_links: set[str] | None = None,
     ) -> list[DiscoveredControl]:
         elements = await page.locator('h1,a,button,input,select,textarea,[role=button],[role=tab],[contenteditable="true"]').all()
         controls: list[DiscoveredControl] = []
@@ -2127,7 +2209,13 @@ class AutopilotWebService:
                         const labelledBy = references.filter(Boolean).map(
                             id => el.ownerDocument.getElementById(id)?.textContent || ""
                         ).join(" ").trim();
-                        const label = Array.from(el.labels || [], item => item.textContent || "").join(" ").trim();
+                        // Two labels can name one field by mistake. The one next to it is right.
+                        const labels = Array.from(el.labels || []);
+                        const label = (labels.includes(el.previousElementSibling) ? [el.previousElementSibling] : labels)
+                            .map(item => item.textContent || "").join(" ").trim();
+                        const linksIn = node => Array.from(node?.children || []).filter(
+                            item => item.matches("a") || item.matches("li") && item.querySelector("a")
+                        ).length;
                         const style = getComputedStyle(el);
                         return {
                             tag: el.tagName.toLowerCase(),
@@ -2155,6 +2243,11 @@ class AutopilotWebService:
                             ),
                             clipsText: style.textOverflow === "ellipsis" && el.clientWidth > 0
                                 && el.scrollWidth > el.clientWidth,
+                            opensView: el.tagName === "A" && /^#?$/.test(el.getAttribute("href") ?? "x") && (
+                                Boolean(el.closest("nav, [role=navigation], [role=menu], [role=tablist]"))
+                                || linksIn(el.parentElement) > 2
+                                || el.parentElement?.tagName === "LI" && linksIn(el.parentElement.parentElement) > 2
+                            ),
                             globalNavigation: Boolean(el.closest('header, nav, [role=navigation], [role=tablist], [role=tab]')),
                             behindDialog: Boolean(dialog) && !dialog.contains(el),
                         };
@@ -2272,6 +2365,8 @@ class AutopilotWebService:
                             nameless_links[control_id] = absolute_url
                         else:
                             named_links.setdefault(absolute_url, control_id)
+                if view_links is not None and observed["opensView"] and not LINK_ACTS.search(label):
+                    view_links.add(control_id)
                 if observed["behindDialog"] and clickable and risk == "safe":
                     # The same control is tested on the page without the dialog.
                     risk, reason = "review", "An open dialog covers this control."

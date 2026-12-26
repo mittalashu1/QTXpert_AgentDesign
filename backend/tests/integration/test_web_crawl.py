@@ -17,9 +17,11 @@ from app.api.routes import autopilot
 from app.config import Settings
 from app.database.models.autopilot_job import AutopilotJob, job_list_options, saved_analysis_sha
 from app.schemas.autopilot import (
-    AutopilotDiscoveryRequest, AutopilotJobStatus, AutopilotSuiteRequest, QTXIRStep, QTXTestIR,
+    AutopilotAnalysis, AutopilotDiscoveryRequest, AutopilotJobStatus, AutopilotSuiteRequest, QTXIRStep, QTXTestIR,
 )
 from app.services import autopilot_stop, autopilot_web
+from app.services.autopilot import AutopilotPrototypeService
+from app.services.autopilot_ir import AutopilotIRCompiler
 
 # Every page has a "Log in" link and a hidden sign-in dialog, like most shops.
 MENU = """<nav><a id=home href=/>Home</a><a id=cart href=/cart>Cart</a><a id=login href=#>Log in</a></nav>
@@ -46,7 +48,8 @@ class Shop(BaseHTTPRequestHandler):
         if self.path.startswith("/late"):
             time.sleep(1.5)
         refused = self.path == "/refused"
-        self.send_response(403 if refused else 200)
+        missing = self.path == "/gone" or self.path.startswith("/qtxpert-missing")
+        self.send_response(403 if refused else 404 if missing else 200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
         body = "<title>Just a moment</title><h1>Access denied</h1>" if refused else PAGES.get(self.path, "")
@@ -629,3 +632,64 @@ async def test_a_working_discovery_stays_alive_while_it_is_stopping(world, monke
     async with world.sessions() as db:
         record = await db.scalar(select(AutopilotJob).where(AutopilotJob.job_id == job_id))
     assert datetime.now(timezone.utc) - record.updated_at < timedelta(minutes=1)
+
+
+MESSAGE_SHOP = """<title>STORE</title><style>.modal { position: fixed; inset: 0; z-index: 1050; background: #fff }
+    .hidden-text { position: absolute; width: 1px; height: 1px; overflow: hidden }</style>
+    <nav><a href=/>Home</a> <a href="#" onclick="show('contact')">Contact</a> <a href="#" onclick="show('video')">About us</a>
+    <a href="#" onclick="show('join')">Sign up</a> <a href="#" onclick="done('Subscribed')">Subscribe</a></nav>
+    <div class=modal id=contact style=display:none><h5>New message</h5>
+    <button aria-label=Close onclick="hide()">&times;</button>
+    <label for=name>Contact Email:</label><input id=mail><label for=name>Contact Name:</label><input id=name>
+    <button onclick="hide()">Close</button><button onclick="done('Sent')">Send message</button></div>
+    <div class=modal id=video style=display:none><h5>About us</h5>
+    <div role=dialog>The video could not be loaded.</div><button onclick="hide()">Close</button></div>
+    <div class=modal id=join style=display:none><h5>Sign up</h5><button onclick="done('Joined')">Join</button></div>
+    <script>const show = id => { document.getElementById(id).style.display = "block" }
+    const hide = () => document.querySelectorAll(".modal").forEach(item => { item.style.display = "none" })
+    const done = text => fetch("/did/" + text)</script>"""
+
+
+async def test_the_generated_cases_of_a_shop_with_pop_ups_can_run(crawl, shop, monkeypatch):
+    for path in list(PAGES):
+        monkeypatch.delitem(PAGES, path)
+    monkeypatch.setitem(PAGES, "/", MESSAGE_SHOP + """<div>
+        <a href="#" onclick="list('Phone')">Phones</a> <a href="#" onclick="list('Laptop')">Laptops</a>
+        <a href="#" onclick="list('Monitor')">Monitors</a></div>
+        <div><a href="#" onclick="done('Added')">Add to cart</a></div>
+        <button id=back onclick="list('Back')">Previous</button><button id=back2 onclick="list('Back2')">Previous</button>
+        <h2 id=shown>All</h2><a href=/item>Lamp</a> <a href=/gone>Old lamp</a><p style="width:700px">Wide</p>
+        <script>const list = name => { document.getElementById("shown").textContent = name }</script>""")
+    monkeypatch.setitem(PAGES, "/item", f"{MESSAGE_SHOP}<h2>Lamp</h2>")
+    VISITS.clear()
+
+    discovery = await crawl(shop, max_actions=60, max_screens=40, skip_sign_in=True)
+
+    analysis = AutopilotAnalysis(
+        job_id="shop", filename="shop", platform="web", target_kind="web", target_url=shop, app_name="Shop",
+        file_count=0, size_bytes=0, sha256="0" * 64, signing={}, tests=AutopilotPrototypeService._build_web_tests({}),
+    )
+    analysis = AutopilotPrototypeService.expand_discovered_coverage(analysis, discovery)
+    cases = AutopilotIRCompiler().compile_bundle(analysis, discovery).tests
+    waiting = {case.title.split("— ")[-1]: case.readiness_reason for case in cases if case.readiness != "executable"}
+    pressed = "Functional positive: activate {} on {}"
+    for label, page in (("Subscribe", "STORE"), ("Add to cart", "STORE"), ("Send message", "New message"), ("Join", "Sign up")):
+        assert "because it can change data" in waiting.pop(pressed.format(label, page), ""), (label, waiting)
+    assert "has not opened Old lamp" in waiting.pop(pressed.format("Old lamp", "STORE"))
+    assert not [title for title in waiting if "activate" in title or "valid Contact" in title and "invalid" not in title], waiting
+
+    result = await crawl.service.safe_suite(
+        "shop", AutopilotSuiteRequest(target_kind="web", target_url=shop, skip_sign_in=True),
+        [case for case in cases if case.readiness == "executable"], discovery=discovery,
+    )
+
+    failed = {case.test_id: case.error for case in result.tests if case.status != "passed"}
+    titles = [case.title.split("— ")[-1] for case in result.tests]
+    assert titles.count(pressed.format("Close", "New message")) == 2
+    assert titles.count(pressed.format("Previous", "STORE")) == 2
+    # Controls behind the video are tested on the page itself.
+    assert not [title for title in titles if title.endswith("on About us") and "Phones" in title]
+    assert set(failed) == {"QT-WEB-UI-001", "QT-WEB-FUNC-POS-001"}, failed
+    assert "phone width (390 px)" in failed["QT-WEB-UI-001"] and "desktop" not in failed["QT-WEB-UI-001"]
+    assert f"{shop}/gone (HTTP 404)" in failed["QT-WEB-FUNC-POS-001"]
+    assert not [path for path in VISITS if path.startswith("/did/")]

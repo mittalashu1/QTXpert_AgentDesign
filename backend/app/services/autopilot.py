@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
 from uuid import UUID, uuid4
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import urldefrag, urljoin, urlparse, urlunparse
 
 import httpx
 from sqlalchemy import select
@@ -3000,6 +3000,17 @@ class AutopilotPrototypeService:
             if transition.action == "tap" and transition.to_screen_id in screen_map
         }
 
+        from app.services.autopilot_web import LINK_ACTS, AutopilotWebService
+
+        web_views: set[str] = set()
+        if discovery.target_kind == "web":
+
+            # Dialogs and other views that a control opened without a new address.
+            web_views = set(AutopilotWebService._dialog_openers(discovery.screens, discovery.transitions))
+        # A view repeats the controls of its page, which need no second case.
+        tested_on_page: set[tuple[str, str]] = set()
+        not_opened: set[str] = set()
+
         def is_observed_navigation(screen_id: str, control: DiscoveredControl) -> bool:
             if control.input_capable:
                 return False
@@ -3554,6 +3565,12 @@ class AutopilotPrototypeService:
                 if control.clickable and is_observed_navigation(screen.screen_id, control)
             ]
             for control in safe_controls:
+                if discovery.target_kind == "web" and screen.url:
+                    on_page = (urldefrag(screen.url)[0], control.control_id)
+                    if on_page in tested_on_page:
+                        continue
+                    if screen.screen_id not in web_views:
+                        tested_on_page.add(on_page)
                 label = re.sub(r"\s+", " ", control.semantic_label).strip()[:120] or "safe control"
                 transition = next(
                     (
@@ -3598,16 +3615,28 @@ class AutopilotPrototypeService:
                     None,
                 )
                 assertion_label = target_anchor.semantic_label if target_anchor else label
-                destination_observed = is_tab_control or target_screen is not None and (
+                closes_view = screen.screen_id in web_views and re.fullmatch(r"(?:close|dismiss|[x×])", label.casefold()) is not None
+                destination_observed = closes_view or is_tab_control or target_screen is not None and (
                     not is_back_control or target_anchor is not None
                 )
+                if not destination_observed and discovery.target_kind == "web":
+                    # The same menu entry waits for one reason on every page.
+                    if control.control_id in not_opened:
+                        continue
+                    not_opened.add(control.control_id)
                 destination_dependency = (
                     None if destination_observed else
+                    f"Discovery has not opened {label} yet. Continue discovery to include it."
+                    if discovery.target_kind == "web" and control.class_name == "a" and not LINK_ACTS.search(label) else
+                    f"QTXpert did not press {label}, because it can change data on the website. "
+                    "Allow transactions to include it."
+                    if discovery.target_kind == "web" else
                     f"Runtime Discovery has not observed where {label} leads; safely map its destination before executing this case."
                 )
                 queues["functional_positive"].append(
                     AutopilotTest(
                         id=cls._runtime_case_id("FUNC-POS", screen.screen_id, control.control_id),
+                        runtime_control_id=control.control_id,
                         suite="Functional · Positive",
                         bucket="functional_positive",
                         title=f"{journey_label} — Functional positive: activate {label} on {screen_label}",
@@ -3616,11 +3645,13 @@ class AutopilotPrototypeService:
                         steps=[
                             *navigation,
                             f"Tap {label}",
-                            *([f"Verify selected tab {label}"] if is_tab_control
+                            *([f"Verify {label} is hidden"] if closes_view
+                              else [f"Verify selected tab {label}"] if is_tab_control
                               else [f"Verify {assertion_label}"] if destination_observed else []),
                         ],
                         expected=(
-                            [f"{label} is selected"] if is_tab_control
+                            [f"{screen_label} closes"] if closes_view
+                            else [f"{label} is selected"] if is_tab_control
                             else [f"Activating {label} reaches a stable state with {assertion_label} visible"]
                             if destination_observed else [f"The destination of {label} requires runtime observation"]
                         ),
@@ -3636,6 +3667,7 @@ class AutopilotPrototypeService:
                 queues["accessibility"].append(
                     AutopilotTest(
                         id=cls._runtime_case_id("A11Y", screen.screen_id, control.control_id),
+                        runtime_control_id=control.control_id,
                         suite="Accessibility",
                         bucket="accessibility",
                         title=f"{journey_label} — Accessibility: semantic name for {label} on {screen_label}",
@@ -3676,6 +3708,7 @@ class AutopilotPrototypeService:
                 queues["functional_positive"].append(
                     AutopilotTest(
                         id=cls._runtime_case_id("FUNC-INPUT-POS", screen.screen_id, control.control_id),
+                        runtime_control_id=control.control_id,
                         suite="Functional · Positive",
                         bucket="functional_positive",
                         title=f"{journey_label} — Functional positive: accept valid {label} on {screen_label}",
@@ -3727,6 +3760,7 @@ class AutopilotPrototypeService:
                     queues["functional_negative"].append(
                         AutopilotTest(
                             id=cls._runtime_case_id("FUNC-INPUT-NEG", screen.screen_id, control.control_id),
+                            runtime_control_id=control.control_id,
                             suite="Functional · Negative",
                             bucket="functional_negative",
                             title=f"{journey_label} — Functional negative: reject invalid {label} on {screen_label}",
@@ -3749,6 +3783,7 @@ class AutopilotPrototypeService:
                     queues["ui_negative"].append(
                         AutopilotTest(
                             id=cls._runtime_case_id("UI-NEG", screen.screen_id, control.control_id),
+                            runtime_control_id=control.control_id,
                             suite="UI · Negative",
                             bucket="ui_negative",
                             title=f"{journey_label} — UI negative: show {label} validation state on {screen_label}",
@@ -3772,6 +3807,7 @@ class AutopilotPrototypeService:
                     queues["uat_negative"].append(
                         AutopilotTest(
                             id=cls._runtime_case_id("UAT-NEG-INPUT", screen.screen_id, control.control_id),
+                            runtime_control_id=control.control_id,
                             suite="UAT · Negative",
                             bucket="uat",
                             title=f"{journey_label} — UAT negative: validate {label} on {screen_label}",
@@ -3957,10 +3993,9 @@ class AutopilotPrototypeService:
                 bucket="ui",
                 title="Visual layout and responsive UI baseline",
                 priority="medium",
-                objective="Capture a visual baseline for the public pages at supported viewport sizes.",
-                steps=["Render the page at desktop and mobile viewports", "Capture screenshots", "Check for overflow, clipping and unreadable controls"],
-                expected=["No obvious layout breakage is observed at the approved viewports"],
-                dependency="Approved viewport matrix and visual baselines are required.",
+                objective="Check that the start page fits a desktop and a phone screen.",
+                steps=["Open the website at desktop and at phone width", "Capture a screenshot of each", "Check that the page does not scroll sideways"],
+                expected=["The page fits the width of both screens"],
             ),
             AutopilotTest(
                 id="QT-WEB-A11Y-001",
@@ -3990,8 +4025,8 @@ class AutopilotPrototypeService:
                 title="Public entry and navigation baseline",
                 priority="critical",
                 objective="Exercise only the public entry point and same-origin navigation that static HTML/runtime evidence exposes.",
-                steps=["Open the configured website URL", "Follow observed same-origin links without submitting forms", "Capture each reachable page and response", "Record any concrete login or input checkpoint when encountered"],
-                expected=["The public entry point renders", "Observed links reach the expected same-origin page or produce a clear error", "No credential or business workflow is assumed before runtime evidence"],
+                steps=["Open the website", "Request every page that discovery found", "Record the response of each page"],
+                expected=["The start page renders", "Every page that discovery found still opens"],
                 dependency="Runtime browser discovery is required before page-level locators or authenticated journeys are emitted.",
                 evidence_required=["page screenshots", "HTML/response evidence", "navigation trace"],
             ),
@@ -4030,8 +4065,8 @@ class AutopilotPrototypeService:
                     title="Public navigation — reachable link flow",
                     priority="critical",
                     objective="Exercise same-origin links observed in the public HTML and verify the destination evidence.",
-                    steps=["Open the configured website URL", "Follow a bounded sample of observed same-origin links", "Capture each destination page and response"],
-                    expected=["Observed links reach the expected same-origin destination or produce a clear error", "No login or business workflow is assumed without runtime evidence"],
+                    steps=["Open the website", "Request the pages that its start page links to", "Record the response of each page"],
+                    expected=["No link on the start page leads to a missing page or a server error"],
                     dependency="Runtime browser discovery is required to resolve and exercise each observed link.",
                     evidence_required=["page screenshots", "HTML/response evidence", "navigation trace"],
                 ),
@@ -4041,9 +4076,9 @@ class AutopilotPrototypeService:
                     bucket="functional_negative",
                     title="Public navigation — unavailable link handling",
                     priority="high",
-                    objective="Detect broken, blocked or server-error public links without submitting forms or performing writes.",
-                    steps=["Open the configured website URL", "Inspect a bounded sample of observed same-origin links", "Record 4xx/5xx responses, redirect loops or client errors"],
-                    expected=["Unavailable routes are reported with their response evidence", "No unsafe action or credential prompt is introduced"],
+                    objective="Check that the website stays in control when a visitor opens an address that does not exist.",
+                    steps=["Open the website", "Request an address that does not exist", "Record the response"],
+                    expected=["The website answers without a server error"],
                     dependency="Runtime browser discovery is required to resolve and verify each observed link.",
                     evidence_required=["response evidence", "navigation trace"],
                 ),
