@@ -72,6 +72,44 @@ def _mobile_command(body: dict, package: str) -> None:
     raise ValueError("This native action falls outside the selected Android application.")
 
 
+class RunnerNotReady(RuntimeError):
+    """A session could not start. The message is shown to the person in QTXpert."""
+
+
+def _prepare_session(client, url, headers, session, ready_devices, prepare_apk) -> None:
+    for delay in (2, 4, None):
+        if session.device in ready_devices():
+            break
+        if delay is None:
+            raise RunnerNotReady(
+                "The phone is not reachable from the laptop. Reconnect it, unlock it and allow USB debugging, then run again."
+            )
+        time.sleep(delay)
+    try:
+        prepare_apk(client, url, headers, session.apk, session.digest)
+    except (httpx.HTTPError, OSError, RuntimeError) as exc:
+        logging.getLogger(__name__).warning("The application could not be downloaded (%s).", type(exc).__name__)
+        raise RunnerNotReady(
+            "The laptop could not download the app from QTXpert. Check its internet connection and free disk space, then run again."
+        ) from exc
+
+
+def _interruption(exc: Exception, command: str) -> str:
+    """Name what stopped the command, without passing on provider or file details."""
+    if isinstance(exc, RunnerNotReady):
+        return str(exc)
+    if isinstance(exc, httpx.ConnectError):
+        return "Appium is not running on the laptop. Start the local runner again, then retry."
+    if isinstance(exc, httpx.TimeoutException) and command == "newSession":
+        return (
+            "The phone did not install or open the app in time. "
+            "Unlock it, accept any installation prompt on its screen, then run again."
+        )
+    if isinstance(exc, httpx.TimeoutException):
+        return "The phone stopped responding during the run. Unlock it and check the cable, then run again."
+    return "The connection between the laptop and the phone was interrupted. Check the cable, then run again."
+
+
 class AndroidSession:
     def __init__(self, appium: httpx.Client, manifest: dict, apk: Path, adb: str):
         self.appium = appium
@@ -291,16 +329,18 @@ def run_session(client, base_url, headers, manifest, appium_url, ready_devices, 
                 if last_answer is None or last_answer["command_id"] != command_id:
                     try:
                         if command["name"] == "newSession" and not apk.is_file():
-                            if session.device not in ready_devices():
-                                raise RuntimeError("The selected ADB device is unavailable.")
-                            prepare_apk(client, f"{session_url}/artifact", headers, apk, manifest["app_sha256"])
+                            _prepare_session(
+                                client, f"{session_url}/artifact", headers, session, ready_devices, prepare_apk,
+                            )
                         result = session.execute(command["name"], command["params"])
                         if len(json.dumps(result)) > 7_900_000:
                             raise ValueError("Appium evidence exceeded the command size limit.")
-                    except (httpx.HTTPError, OSError, RuntimeError):
+                    except (httpx.HTTPError, OSError, RuntimeError) as exc:
                         if command["name"] == "newSession" and not session.session_id:
                             apk.unlink(missing_ok=True)
-                        result = {"interrupted": "The runner could not reach the Android device or install its repository APK."}
+                        reason = _interruption(exc, command["name"])
+                        logging.getLogger(__name__).warning("%s (%s)", reason, type(exc).__name__)
+                        result = {"interrupted": reason}
                     except ValueError as exc:
                         result = {"status": "invalid argument", "value": {"message": str(exc)[:200]}}
                     last_answer = {"command_id": command_id, "response_json": json.dumps(result)}

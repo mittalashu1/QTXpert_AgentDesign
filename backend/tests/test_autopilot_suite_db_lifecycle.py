@@ -448,6 +448,41 @@ async def test_queued_crawl_keeps_a_verified_map_for_replay_after_a_timeout(monk
     assert saved.last_attempt_status == "failed"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reconnects", [True, False])
+async def test_queued_crawl_reports_a_lost_phone_instead_of_asking_for_sign_in(monkeypatch, reconnects):
+    user = SimpleNamespace(id=uuid4())
+    db = SimpleNamespace(get=AsyncMock(return_value=user))
+    signed_in = AutopilotDiscoveryResult(
+        job_id="job", status="completed", provider="local_runner", target_kind="android", device_name="usb",
+        started_at="", finished_at="", duration_seconds=1, target_ready=True, interactive_surface_ready=True,
+        authenticated_surface_observed=True, last_attempt_reason=None,
+        screens=[DiscoveredScreen(screen_id="screen-001", fingerprint="fixture", title="Fixture")],
+    )
+    lost = signed_in.model_copy(update={
+        "status": "blocked", "local_session_interrupted": True, "authenticated_surface_observed": False,
+        "last_attempt_status": "blocked", "last_attempt_reason": "The phone is not reachable from the laptop.",
+        "input_requests": [AutopilotInputRequest(
+            key="email", label="Email", category="credential", reason="Sign-in observed", input_hint="username",
+        )],
+    })
+    discover = AsyncMock(side_effect=[lost, signed_in] if reconnects else [lost, lost, lost])
+    monkeypatch.setattr(autopilot, "_service", lambda _: SimpleNamespace(load_job=AsyncMock(return_value={"phase": "ready"})))
+    monkeypatch.setattr(autopilot, "_safe_job_record", AsyncMock(return_value=None))
+    monkeypatch.setattr(autopilot, "_discover_autopilot_target", discover)
+    request = AutopilotSuiteRequest(run_all_eligible=True, discover_first=True, provider="local_runner")
+
+    run = autopilot._discover_for_queued_suite("job", user.id, "run-id", request, Settings(), db)
+    if reconnects:
+        await run
+        assert discover.await_count == 2
+        return
+    with pytest.raises(HTTPException, match="The phone is not reachable") as stopped:
+        await run
+    assert not isinstance(stopped.value, autopilot.AutopilotSignInRequired)
+    assert discover.await_count == 3
+
+
 class _SessionStub:
     def __init__(self):
         self.connection_checked_out = True

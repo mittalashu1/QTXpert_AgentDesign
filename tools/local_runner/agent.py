@@ -249,10 +249,22 @@ def _download_artifact(client: httpx.Client, credentials: dict[str, str], job: d
     if not relative.startswith(expected_prefix) or not relative.endswith("/artifact"):
         raise RuntimeError("QTXpert returned an invalid artifact route; refusing the download")
     url = urljoin(credentials["api_url"], relative)
+    _stream_verified_artifact(
+        client, url, _headers(credentials, lease), destination, str(job.get("app_sha256") or ""),
+        timeout=httpx.Timeout(1800, connect=15),
+    )
+
+
+def _stream_verified_artifact(
+    client: httpx.Client, url: str, headers: dict[str, str], destination: Path, expected: str,
+    *, timeout: httpx.Timeout | float,
+) -> None:
+    import httpx
+
     for delay in DOWNLOAD_RETRY_DELAYS:
         try:
-            with client.stream("GET", url, headers=_headers(credentials, lease), timeout=httpx.Timeout(1800, connect=15)) as response:
-                _write_verified_artifact(response, destination, str(job.get("app_sha256") or ""))
+            with client.stream("GET", url, headers=headers, timeout=timeout) as response:
+                _write_verified_artifact(response, destination, expected)
             return
         except (httpx.TransportError, httpx.HTTPStatusError) as exc:
             retryable = not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code in RETRY_STATUSES
@@ -304,8 +316,7 @@ def _prepare_autopilot_apk(
         else:
             LOG.info("Using a local APK verified against the selected Repository build.")
             return
-    with client.stream("GET", url, headers=headers, timeout=120) as artifact:
-        _write_verified_artifact(artifact, destination, expected)
+    _stream_verified_artifact(client, url, headers, destination, expected, timeout=120)
 
 
 def _locator(strategy: str | None):

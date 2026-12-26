@@ -7284,7 +7284,10 @@ async def _discover_for_queued_suite(
             job_id, discovery_request, actor, settings, db, run_id=run_id,
         )
         check_stop_requested()
-        _require_verified_sign_in(result, request)
+        # Losing the phone says nothing about the sign-in. Reconnect first.
+        phone_lost = result.local_session_interrupted and not _discovery_observed_credential_rejection(result)
+        if not phone_lost:
+            _require_verified_sign_in(result, request)
         advanced = previous is None or (
             result.screen_count > previous.screen_count
             or result.control_count > previous.control_count
@@ -7310,6 +7313,15 @@ async def _discover_for_queued_suite(
         cursors.add(cursor)
         previous = result
         discovery_request = discovery_request.model_copy(update={"continuation_token": cursor})
+
+    if phone_lost:
+        try:
+            _require_verified_sign_in(result, request)
+        except AutopilotSignInRequired as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=result.last_attempt_reason or result.error or "The Android phone disconnected during discovery.",
+            ) from exc
 
     discovery_for_replay = None
     job = await _service(settings).load_job(job_id)
