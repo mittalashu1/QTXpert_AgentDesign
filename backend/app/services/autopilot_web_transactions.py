@@ -112,7 +112,9 @@ class WebTransactionExplorer:
     def __init__(
         self, page: Any, read_controls: Callable[[Any], Awaitable[list[DiscoveredControl]]],
         same_site: Callable[[str], bool], dialogs: list[str], stop: Callable[[], bool],
+        opening_path: Callable[[str], list[tuple[str, DiscoveredControl]]] = lambda _: [],
     ):
+        self.opening_path = opening_path
         self.page = page
         self.read_controls = read_controls
         self.same_site = same_site
@@ -152,6 +154,15 @@ class WebTransactionExplorer:
         try:
             await self.page.goto(screen.url, wait_until="domcontentloaded", timeout=timeout_ms)
             await self._settle()
+            for _, opener in self.opening_path(screen.screen_id):
+                # The first step is in a dialog that a control on this page opens.
+                locator = await self._locator(opener)
+                if locator is None:
+                    break
+                await self.page.locator(locator).click(timeout=10_000)
+                steps.append(WebJourneyStep(action="tap", target=opener.semantic_label, locator=locator))
+                await self._settle()
+            self.dialogs.clear()
             controls = await self._controls()
             before = await self._confirmation_text()
             target = next((item for item in controls if item.control_id == start.control_id), None)

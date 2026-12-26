@@ -13,6 +13,7 @@ import hashlib
 import logging
 import re
 import time
+from collections import deque
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -36,7 +37,7 @@ from app.schemas.autopilot import (
 )
 from app.services.autopilot_field_probes import visible_copy_issue
 from app.services.autopilot import AutopilotPrototypeService
-from app.services.memory_limit import memory_used_share
+from app.services.memory_limit import memory_used_share, release_unused_memory
 from app.services.autopilot_stop import record_discovered_screens, stop_requested
 from app.services.appium_compat import ProviderLifecycleUnavailable
 from app.services.autopilot_instructions import is_transit, matches_module, route_path, scope_allows_navigation
@@ -58,7 +59,7 @@ _AUTH_SUBMIT_TERMS = (
 _SAFE_INTERACTIVE_TERMS = (
     "menu", "more", "settings", "help", "about", "search", "filter", "sort",
     "back", "home", "privacy", "terms", "language", "profile", "dashboard",
-    "explore", "learn", "view", "detail", "tab", "accordion", "expand", "collapse",
+    "explore", "learn", "view", "detail", "contact", "tab", "accordion", "expand", "collapse",
     "previous", "next", "open",
 )
 _PROMPT_CHOICE_PATTERN = re.compile(
@@ -88,10 +89,20 @@ _MEMORY_LIMIT_SHARE = 0.92
 _CRAWL_LOW_MEMORY = (
     "Discovery paused because the server was low on memory. The pages found so far were saved."
 )
+# Above this share a fresh browser is started, before a page has to be interrupted.
+_BROWSER_RESTART_SHARE = 0.8
+_TRANSACTION_START_SHARE = 0.6
+_MAX_BROWSER_RESTARTS = 12
+_NOT_OPENED_LOW_MEMORY = (
+    "QTXpert's server was low on memory, so the website could not be opened. "
+    "Wait a minute, then run discovery again. This is not a fault in the website."
+)
+_INDEX_PAGE = re.compile(r"/index\.(?:html?|php)$", re.I)
 _CRAWL_TIME_LIMIT = "The website stopped responding, so discovery ended at its time limit."
 _PAGE_INSPECTION_SECONDS = 90
 _TRANSACTION_SECONDS = 300
 _CASE_SECONDS = 240
+_CASE_LOW_MEMORY = "The server was low on memory, so this case was not checked. Run it again on its own."
 _BROWSER_CALL_SECONDS = 20
 # How long the crawl may take to end by itself before it is ended.
 _STOP_GRACE_SECONDS = 5
@@ -147,7 +158,7 @@ class _CaseGuard:
                 stop_seen = now
             if (memory_used_share() or 0) >= _MEMORY_LIMIT_SHARE:
                 logger.warning("Autopilot ended a case because the server was low on memory")
-                self.reason = "The server was low on memory, so this case was not checked. Run it again on its own."
+                self.reason = _CASE_LOW_MEMORY
             elif stop_seen is not None and now - stop_seen >= _STOP_GRACE_SECONDS:
                 self.reason = "The run was stopped before this case was checked."
             elif now - started >= _CASE_SECONDS:
@@ -163,6 +174,34 @@ class _CaseGuard:
         if self.reason is None or self.context is None:
             self._task.cancel()
         await asyncio.wait({self._task})
+
+
+def _page_key(address: str) -> str:
+    """One key for a folder and its index page, such as / and /index.html."""
+    parts = urlparse(address.removesuffix("#"))
+    return parts._replace(path=_INDEX_PAGE.sub("/", parts.path or "/")).geturl()
+
+
+_ALERT_PREFIX = "Browser alert interrupted the journey."
+_ALERT_REPORTS_FAULT = re.compile(
+    r"\b(?:errors?|fail(?:ed|ure|s)?|exception|undefined|null|nan|unable|cannot|can't|could not|wrong|invalid|denied)\b", re.I,
+)
+
+
+def _answers_the_user(message: str) -> bool:
+    """Whether an alert that followed a click only reports back, such as "Product added"."""
+    return message.startswith(_ALERT_PREFIX) and not _ALERT_REPORTS_FAULT.search(message[len(_ALERT_PREFIX):])
+
+
+async def _observed_element(page: Any, value: str) -> Any:
+    """Find a control. Several copies of which one is visible, such as the Close
+    button of each hidden dialog, are not ambiguous."""
+    element = page.locator(value)
+    if await asyncio.wait_for(element.count(), timeout=_BROWSER_CALL_SECONDS) > 1:
+        visible = page.locator(f"{value} >> visible=true")
+        if await asyncio.wait_for(visible.count(), timeout=_BROWSER_CALL_SECONDS) == 1:
+            return visible
+    return element
 
 
 async def _page_headings(page: Any) -> tuple[list[str], list[str]]:
@@ -451,6 +490,9 @@ class AutopilotWebService:
         submit = cls._auth_submit_control(controls, include_disabled=True)
         if not inputs or submit is None:
             return controls
+        if submit.class_name == "a" and not any(control.input_type == "password" for control in inputs):
+            # A "Log in" link in the menu does not submit the form next to it.
+            return controls
         submit_label = re.sub(r"\s+", " ", (submit.semantic_label or "").strip().lower())
         explicit_auth_submit = any(
             re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", submit_label)
@@ -497,10 +539,14 @@ class AutopilotWebService:
         return updated
 
     @staticmethod
-    def _safe_probe_control(control: DiscoveredControl) -> bool:
+    def _safe_probe_control(control: DiscoveredControl, *, test_system: bool = False) -> bool:
         """Allow only reversible UI/navigation probes beyond ordinary links."""
         if not control.enabled or not control.clickable or control.input_capable or control.risk != "safe" or not control.locators:
             return False
+        if test_system:
+            # The owner confirmed that nothing here is real, so try every control
+            # that is not marked as destructive.
+            return True
         label = (control.semantic_label or "").strip().lower()
         return label in _AUTH_SUBMIT_TERMS or any(term in label for term in _SAFE_INTERACTIVE_TERMS) or bool(
             _PROMPT_CHOICE_PATTERN.search(label)
@@ -603,7 +649,16 @@ class AutopilotWebService:
             urldefrag(target_url)[0],
             *(urldefrag(screen.url)[0] for screen in screens if screen.url and _same_origin(target_url, screen.url)),
         ]))
+        start_pages: dict[str, str] = {}
+
+        def same_page(address: str) -> str:
+            """Use one address for a folder and its index page, such as / and /index.html."""
+            return start_pages.setdefault(_page_key(address), address)
+
+        queue = list(dict.fromkeys(map(same_page, queue)))
         module_urls = {urldefrag(screen.url)[0] for screen in screens if screen.url and screen.in_requested_scope}
+        # The site's menu is the same on every page, so each entry is tried once.
+        tried_in_menu = {edge.control_id for edge in transitions if edge.action == "tap"}
         probed_controls = {f"{edge.from_screen_id}:{edge.control_id}" for edge in transitions if edge.action == "tap"}
         link_targets: dict[str, dict[str, str]] = {}
         observed_pages: dict[str, DiscoveredScreen] = {}
@@ -621,6 +676,9 @@ class AutopilotWebService:
             await context.route("**/*", self._safe_route)
             dialogs: list[str] = []
             document_status: dict[str, int] = {}
+            current_page_url: Optional[str] = None
+            browser_restarts = 0
+            interrupted: set[str] = set()
 
             def observe_document_response(response):
                 if response.request.is_navigation_request():
@@ -634,6 +692,22 @@ class AutopilotWebService:
 
             page = await open_page()
 
+            async def restart_browser() -> bool:
+                """Continue in a fresh browser, which gives back the memory of the pages so far."""
+                nonlocal browser, browser_restarts, context, page
+                browser_restarts += 1
+                try:
+                    session = await asyncio.wait_for(context.storage_state(), timeout=_BROWSER_CALL_SECONDS)
+                except Exception:
+                    session = None
+                browser = await self._restart_browser(manager, browser)
+                if (memory_used_share() or 0) >= _BROWSER_RESTART_SHARE:
+                    return False
+                context = await browser.new_context(ignore_https_errors=False, storage_state=session)
+                await context.route("**/*", self._route_handler(images=not interrupted))
+                page = await open_page()
+                return True
+
             async def append_screen(**options):
                 return await asyncio.wait_for(inspect_page(**options), timeout=_PAGE_INSPECTION_SECONDS)
 
@@ -641,6 +715,8 @@ class AutopilotWebService:
                                    within_module: bool = False):
                 html = await page.content()
                 title = (await page.title())[:300]
+                # A click on href="#" adds an empty fragment to the same page.
+                page_url = page.url.removesuffix("#")
                 in_scope = bool(modules and (
                     within_module or urldefrag(page.url)[0] in module_urls
                     or matches_module(modules, title, _module_route(page.url))
@@ -656,9 +732,10 @@ class AutopilotWebService:
                 controls = self._ensure_auth_input_semantics(
                     await self._controls(page, modules, in_scope=in_scope, link_targets=page_links)
                 )
+                page_links.update({key: same_page(address) for key, address in page_links.items()})
                 issues = list(dict.fromkeys([*issues, *(item for control in controls for item in control.ui_issues)]))
                 fingerprint = hashlib.sha256(
-                    f"{page.url}|{title}|{','.join(item.control_id for item in controls)}".encode("utf-8")
+                    f"{page_url}|{title}|{','.join(item.control_id for item in controls)}".encode("utf-8")
                 ).hexdigest()
                 existing = next((item for item in screens if item.fingerprint == fingerprint), None)
                 if existing is not None:
@@ -716,7 +793,7 @@ class AutopilotWebService:
                     in_requested_scope=in_scope,
                     observed_issues=issues,
                     fingerprint=fingerprint,
-                    url=page.url,
+                    url=page_url,
                     title=title or None,
                     journey=observed_journey_label(described),
                     page_label=observed_page_label(described),
@@ -830,10 +907,10 @@ class AutopilotWebService:
                             pending_links.setdefault(href, []).append((current.screen_id, control))
                     if href not in visited and href not in queue:
                         link_items.append((href, label))
-                # Visit sign-in/account links before the rest of the
-                # public site so authentication is always the first
-                # user-facing checkpoint.
-                link_items.sort(key=lambda item: 0 if any(term in item[1].lower() for term in _AUTH_SUBMIT_TERMS) else 1)
+                # With sign-in details at hand, sign in before the rest of the
+                # site. Without them, map what a guest can reach first.
+                sign_in_first = input_values.get("__auth_approved") == "1"
+                link_items.sort(key=lambda item: any(term in item[1].lower() for term in _AUTH_SUBMIT_TERMS) != sign_in_first)
                 for href, _label in link_items:
                     if actions >= request.max_actions:
                         break
@@ -845,13 +922,19 @@ class AutopilotWebService:
             crawl_deadline = started + window - min(30, window / 4)
 
             async def crawl() -> None:
-                nonlocal actions, page, page_served, refusal, stop_override
+                nonlocal actions, current_page_url, page, page_served, refusal, stop_override
+                opened_pages = 0
                 while queue and len(screens) < screen_limit and time.perf_counter() < crawl_deadline and not stop_requested():
                     current_url = queue.pop(0)
                     current_url = urldefrag(urljoin(target_url, current_url))[0]
                     if current_url in visited or not _same_origin(target_url, current_url):
                         continue
+                    if opened_pages and (memory_used_share() or 0) >= _BROWSER_RESTART_SHARE:
+                        queue.insert(0, current_url)
+                        return
+                    opened_pages += 1
                     visited.add(current_url)
+                    current_page_url = current_url
                     try:
                         response = await page.goto(
                             current_url,
@@ -870,7 +953,7 @@ class AutopilotWebService:
                             return
                         page_served = page_served or status_code is None or status_code < 400
                         current, _ = await append_screen(status_code=status_code)
-                        if (status_code is None or status_code < 400) and urldefrag(page.url)[0] == current_url:
+                        if (status_code is None or status_code < 400) and same_page(urldefrag(page.url)[0]) == current_url:
                             observed_pages[current_url] = current
                             for source_id, link in pending_links.pop(current_url, []):
                                 record_link(source_id, link, current)
@@ -881,7 +964,8 @@ class AutopilotWebService:
 
                         before_sign_in = current
                         current, auth_reason = await follow_sign_in(current)
-                        stop_override = stop_override or auth_reason
+                        if not request.skip_sign_in:
+                            stop_override = stop_override or auth_reason
                         if not _same_origin(target_url, page.url):
                             continue
                         # Links already added to the queue counted against
@@ -901,7 +985,7 @@ class AutopilotWebService:
                                 or time.perf_counter() >= crawl_deadline or stop_requested()
                             ):
                                 break
-                            if not self._safe_probe_control(control):
+                            if not self._safe_probe_control(control, test_system=complete_transactions):
                                 continue
                             if control.control_id in link_targets.get(current.screen_id, {}):
                                 continue
@@ -911,19 +995,23 @@ class AutopilotWebService:
                             if probe_key in probed_controls:
                                 continue
                             probed_controls.add(probe_key)
-                            locator = page.locator(control.locators[0].value)
                             try:
+                                locator = await _observed_element(page, control.locators[0].value)
                                 if await asyncio.wait_for(locator.count(), timeout=_BROWSER_CALL_SECONDS) != 1 or not (
                                     await asyncio.wait_for(locator.is_visible(), timeout=_BROWSER_CALL_SECONDS)
                                 ):
                                     continue
+                                in_menu = await asyncio.wait_for(locator.evaluate(
+                                    "element => Boolean(element.closest('header, nav, [role=navigation]'))"
+                                ), timeout=_BROWSER_CALL_SECONDS)
                                 if modules and not scope_allows_navigation(
                                     modules, control.semantic_label, inside=current.in_requested_scope,
-                                    global_navigation=await locator.evaluate(
-                                        "element => Boolean(element.closest('header, nav, [role=navigation]'))"
-                                    ),
+                                    global_navigation=in_menu,
                                 ):
                                     continue
+                                if in_menu and control.control_id in tried_in_menu:
+                                    continue
+                                tried_in_menu.add(control.control_id)
                                 base_url = page.url
                                 await locator.click(timeout=10000)
                                 actions += 1
@@ -931,6 +1019,7 @@ class AutopilotWebService:
                                     await page.wait_for_load_state("domcontentloaded", timeout=3000)
                                 except Exception:
                                     pass
+                                dialogs[:] = [item for item in dialogs if not _answers_the_user(item)]
                                 probe_screen, duplicate = await append_screen(within_module=bool(
                                     modules and not is_transit(control.semantic_label) and (
                                         current.in_requested_scope or matches_module(modules, control.semantic_label)
@@ -949,12 +1038,13 @@ class AutopilotWebService:
                                 if _same_origin(target_url, page.url) and self._sign_in_fields(probe_screen.controls):
                                     before_sign_in = probe_screen
                                     probe_screen, auth_reason = await follow_sign_in(probe_screen)
-                                    stop_override = stop_override or auth_reason
+                                    if not request.skip_sign_in:
+                                        stop_override = stop_override or auth_reason
                                     queue_links(before_sign_in)
                                     if probe_screen.screen_id != before_sign_in.screen_id:
                                         queue_links(probe_screen)
                                 if probe_screen.url and _same_origin(target_url, probe_screen.url):
-                                    normalized_probe_url = urldefrag(probe_screen.url)[0]
+                                    normalized_probe_url = same_page(urldefrag(probe_screen.url)[0])
                                     if normalized_probe_url not in visited and normalized_probe_url not in queue:
                                         queue.append(normalized_probe_url)
                                 await page.goto(
@@ -989,13 +1079,35 @@ class AutopilotWebService:
                 journey_page.on("dialog", partial(self._accept_dialog, messages, self._protected_values(input_values)))
                 await WebTransactionExplorer(
                     journey_page, self._controls, partial(_same_origin, target_url), messages, stop_requested,
+                    partial(self._opening_path, self._dialog_openers(screens, transitions)),
                 ).explore(screens, journeys, timeout_ms=self.settings.AUTOPILOT_WEB_TIMEOUT_SECONDS * 1000)
 
             try:
-                ended = await _finish_by(crawl(), crawl_deadline)
+                while True:
+                    ended = await _finish_by(crawl(), crawl_deadline)
+                    if ended == _CRAWL_LOW_MEMORY and current_page_url:
+                        if current_page_url in interrupted:
+                            warnings.append(f"{current_page_url} needs more memory than the server has, so it was left out.")
+                        else:
+                            # Look at this page again, without its pictures.
+                            interrupted.add(current_page_url)
+                            visited.discard(current_page_url)
+                            queue.insert(0, current_page_url)
+                    memory_is_short = ended == _CRAWL_LOW_MEMORY or (
+                        ended is None and not refusal and (memory_used_share() or 0) >= _BROWSER_RESTART_SHARE
+                    )
+                    if (
+                        not memory_is_short or not queue or stop_requested() or request.observe_only and screens
+                        or len(screens) >= screen_limit
+                        or time.perf_counter() >= crawl_deadline or browser_restarts >= _MAX_BROWSER_RESTARTS
+                    ):
+                        break
+                    if not await restart_browser():
+                        ended = _CRAWL_LOW_MEMORY
+                        break
                 if ended and not stop_requested():
                     stop_override = ended
-                reached_budget = ended == _CRAWL_LOW_MEMORY or len(screens) >= screen_limit or actions >= request.max_actions or time.perf_counter() >= crawl_deadline
+                reached_budget = bool(memory_is_short and queue) or ended == _CRAWL_LOW_MEMORY or len(screens) >= screen_limit or actions >= request.max_actions or time.perf_counter() >= crawl_deadline
                 stop_reason = refusal or stop_override or (
                     "Observe-only discovery captured the initial page"
                     if request.observe_only
@@ -1014,6 +1126,8 @@ class AutopilotWebService:
                 # Wait for the last pass, so that the whole site is known first.
                 more_pages = ended is not None or reached_budget and len(screens) > previous_screen_count
                 if complete_transactions and screens and not journeys and not refusal and not more_pages and not stop_requested():
+                    if (memory_used_share() or 0) >= _BROWSER_RESTART_SHARE:
+                        await restart_browser()
                     unfinished = await _finish_by(follow_transactions(), time.perf_counter() + _TRANSACTION_SECONDS)
                     if unfinished:
                         warnings.append(
@@ -1027,6 +1141,9 @@ class AutopilotWebService:
         if refusal:
             # A refusal page is not a page of the app. Keep it out of the map.
             screens, transitions, reached_budget = [], [], False
+        not_opened = None if screens else refusal or (
+            _NOT_OPENED_LOW_MEMORY if ended == _CRAWL_LOW_MEMORY else stop_override or next(iter(warnings[-1:]), None)
+        )
         made_progress = len(screens) > previous_screen_count or len(transitions) > previous_transition_count
         can_continue = reached_budget and made_progress and not request.observe_only
         status_value = "blocked" if refusal else "completed" if screens and not warnings and not can_continue else "partial" if screens else "failed"
@@ -1059,20 +1176,20 @@ class AutopilotWebService:
             target_ready=bool(screens),
             interactive_surface_ready=bool(screens),
             authenticated_surface_observed=authenticated,
-            checkpoint_message=refusal or (
+            checkpoint_message=not_opened or (
                 "The browser provider did not expose an interactive page. Check the selected website and browser session, then retry discovery."
                 if not screens
                 else None
             ),
             target_identity=urlparse(target_url).netloc if screens else None,
-            target_identity_reason=refusal or (
+            target_identity_reason=not_opened or (
                 None if screens else "The browser provider did not expose a readable page for the selected website."
             ),
             screens=screens,
             transitions=transitions,
             input_requests=self._runtime_input_requests(screens),
             warnings=warnings,
-            error=refusal or (None if screens else "No website page could be inspected."),
+            error=not_opened or (None if screens else "No website page could be inspected."),
             exploration_cursor=cursor,
             can_continue=can_continue,
             visited_screen_count=len(screens),
@@ -1158,6 +1275,39 @@ class AutopilotWebService:
             raise ProviderLifecycleUnavailable("The application redirected away from the observed case page.")
         return response
 
+    @staticmethod
+    def _dialog_openers(
+        observed: Iterable[DiscoveredScreen], transitions: Iterable[DiscoveredTransition | dict[str, Any]],
+    ) -> dict[str, tuple[str, DiscoveredControl]]:
+        """The control that opened each view which has no address of its own."""
+        screens = {screen.screen_id: screen for screen in observed}
+        openers: dict[str, tuple[str, DiscoveredControl]] = {}
+        for edge in map(DiscoveredTransition.model_validate, transitions):
+            source, opened = screens.get(edge.from_screen_id), screens.get(edge.to_screen_id)
+            if (
+                edge.action != "tap" or source is None or opened is None or source is opened
+                or opened.screen_id in openers
+                # The address of an earlier screen shows that page itself.
+                or opened.screen_id < source.screen_id
+                or urldefrag(source.url or "")[0] != urldefrag(opened.url or "")[0]
+            ):
+                continue
+            control = next((item for item in source.controls if item.control_id == edge.control_id), None)
+            if control is not None and control.locators:
+                openers[opened.screen_id] = (source.screen_id, control)
+        return openers
+
+    @staticmethod
+    def _opening_path(
+        openers: Mapping[str, tuple[str, DiscoveredControl]], screen_id: str,
+    ) -> list[tuple[str, DiscoveredControl]]:
+        path: list[tuple[str, DiscoveredControl]] = []
+        while screen_id in openers and len(path) < 5:
+            source_id, control = openers[screen_id]
+            path.append((screen_id, control))
+            screen_id = source_id
+        return path[::-1]
+
     async def safe_suite(
         self,
         job_id: str,
@@ -1186,16 +1336,31 @@ class AutopilotWebService:
             screen.url for screen in discovery.screens if screen.url
             and _same_origin(target_url, screen.url) and (not scoped or screen.in_requested_scope)
         } if discovery else set()
-        sign_in_observed = bool(discovery and any(
+        # A guest run of guest pages has no sign-in to replay and nothing private to hide.
+        guest_run = bool(request.skip_sign_in and discovery and not discovery.authenticated_surface_observed)
+        sign_in_observed = bool(discovery and not guest_run and any(
             self._sign_in_fields(screen.controls) for screen in discovery.screens
         ))
         screens = {screen.screen_id: screen for screen in discovery.screens} if discovery else {}
+        openers = self._dialog_openers(discovery.screens, discovery.transitions) if discovery else {}
         signed_in_context = None
         signed_in_page = None
         sign_in_unavailable = False
+        browser_restarts = 0
         evidence_root = self.prototype._job_dir(job_id) / "evidence" / "web-suite" / uuid4().hex
         async with self._playwright_context() as (manager, browser):
-            for test in tests:
+            pending = deque(tests)
+            retried: set[str] = set()
+            while pending:
+                test = pending.popleft()
+                # A transaction cannot be tried twice, so it starts with more room.
+                sends = any(step.action == "assert_confirmation" for step in test.steps)
+                if browser_restarts < _MAX_BROWSER_RESTARTS and (
+                    (memory_used_share() or 0) >= (_TRANSACTION_START_SHARE if sends else _BROWSER_RESTART_SHARE)
+                ):
+                    browser_restarts += 1
+                    signed_in_context = signed_in_page = None
+                    browser = await self._restart_browser(manager, browser)
                 if stop_requested() or (sign_in_unavailable and not request.skip_sign_in):
                     break
                 test_started = time.perf_counter()
@@ -1279,7 +1444,7 @@ class AutopilotWebService:
                                 raise
                             video_status = "unsupported"
                             context = await browser.new_context(ignore_https_errors=False)
-                        await context.route("**/*", self._safe_route)
+                        await context.route("**/*", self._route_handler(images=test.test_id not in retried))
                     guard.context = context
                     page = signed_in_page if reused_context else await context.new_page()
                     page.on("dialog", dialog_handler)
@@ -1327,6 +1492,17 @@ class AutopilotWebService:
                     if status_code is not None and status_code >= 400:
                         raise AssertionError(f"Website returned HTTP {status_code}")
                     actions.append({"action": "navigate", "screen_id": first_screen.screen_id if first_screen else None})
+                    for opened_id, opener in self._opening_path(openers, first_screen.screen_id if first_screen else ""):
+                        # The screen is a dialog or view that a control opens on this page.
+                        element = page.locator(f"{opener.locators[0].value} >> visible=true").first
+                        try:
+                            await element.click(timeout=10_000)
+                        except Exception:
+                            raise ProviderLifecycleUnavailable(
+                                f"{opener.semantic_label} did not open the view that this case checks."
+                            ) from None
+                        dialogs[:] = [item for item in dialogs if not _answers_the_user(item)]
+                        actions.append({"action": "open", "target": opener.semantic_label, "screen_id": opened_id})
                     if share_sign_in:
                         signed_in_context = context
                         signed_in_page = page
@@ -1411,7 +1587,15 @@ class AutopilotWebService:
                             continue
                         if step.locator_strategy != "css" or not step.locator_value:
                             raise AssertionError("A deterministic CSS locator is required for this journey")
-                        element = page.locator(step.locator_value)
+                        if not follows_transaction:
+                            # Many pages draw their content after they have loaded.
+                            try:
+                                await page.locator(f"{step.locator_value} >> visible=true").first.wait_for(
+                                    state="visible", timeout=5000,
+                                )
+                            except Exception:
+                                pass
+                        element = await _observed_element(page, step.locator_value)
                         if follows_transaction:
                             # The previous step may still be opening a dialog or page.
                             try:
@@ -1432,10 +1616,10 @@ class AutopilotWebService:
                             if not _same_origin(target_url, page.url):
                                 raise AssertionError("Journey navigated outside the selected website")
                             expected_screen = screens.get(step.expected_resulting_screen_id or "")
-                            if expected_screen and expected_screen.url and page.url != expected_screen.url:
+                            if expected_screen and expected_screen.url and _page_key(page.url) != _page_key(expected_screen.url):
                                 try:
                                     await page.wait_for_url(
-                                        lambda url: url == expected_screen.url, wait_until="domcontentloaded", timeout=5000,
+                                        lambda url: _page_key(url) == _page_key(expected_screen.url), wait_until="domcontentloaded", timeout=5000,
                                     )
                                 except Exception:
                                     raise AssertionError(f"{step.target} did not open its observed destination.") from None
@@ -1494,6 +1678,13 @@ class AutopilotWebService:
                             if expected_url and expected_url not in page.url:
                                 raise AssertionError("The observed URL did not match the grounded expectation")
                         actions.append(action)
+                        if step.action in {"tap", "click"}:
+                            answers = [item for item in dialogs if _answers_the_user(item)]
+                            if answers:
+                                evidence.setdefault("app_messages", []).extend(
+                                    item.removeprefix(_ALERT_PREFIX).strip() for item in answers
+                                )
+                                dialogs[:] = [item for item in dialogs if item not in answers]
                         if dialogs:
                             raise AssertionError(dialogs[0])
                     # Every executed web case gets its own screenshot and HTML
@@ -1607,6 +1798,18 @@ class AutopilotWebService:
                                 video_status = video_status or "unavailable"
                     if video_requested and video_status:
                         evidence["video_status"] = video_status
+                if (
+                    guard.reason == _CASE_LOW_MEMORY and test.test_id not in retried and not follows_transaction
+                    and browser_restarts < _MAX_BROWSER_RESTARTS
+                ):
+                    # Try once more in a fresh browser, without pictures.
+                    # A transaction is never sent twice.
+                    retried.add(test.test_id)
+                    pending.appendleft(test)
+                    browser_restarts += 1
+                    signed_in_context = signed_in_page = None
+                    browser = await self._restart_browser(manager, browser)
+                    continue
                 results.append(
                     AutopilotSuiteTestResult(
                         test_id=test.test_id,
@@ -1676,6 +1879,8 @@ class AutopilotWebService:
         elements = await page.locator('h1,a,button,input,select,textarea,[role=button],[role=tab],[contenteditable="true"]').all()
         controls: list[DiscoveredControl] = []
         seen: set[str] = set()
+        named_links: dict[str, str] = {}
+        nameless_links: dict[str, str] = {}
         # Preserve the complete observed control inventory.  Execution remains
         # safe because only allow-listed, non-destructive controls are replayed;
         # truncating the inventory here would hide real journeys from the plan.
@@ -1705,6 +1910,9 @@ class AutopilotWebService:
                                 ? el.getAttribute("value") || "" : "",
                             text: ["INPUT", "SELECT", "TEXTAREA"].includes(el.tagName) || el.isContentEditable
                                 ? "" : (el.innerText || "").slice(0, 200),
+                            imageText: el.tagName === "A" ? el.querySelector("img[alt]")?.alt || "" : "",
+                            sharesId: Boolean(el.id) && Array.from(el.getRootNode().querySelectorAll("[id]"))
+                                .filter(other => other.id === el.id).length > 1,
                             linkUrl: el.tagName === "A" && el.hasAttribute("href") ? el.href : "",
                             editable: el.isContentEditable || false,
                             readOnly: el.readOnly === true,
@@ -1741,10 +1949,13 @@ class AutopilotWebService:
                 technical_name = name or element_id
                 label = (
                     aria or observed["label"] or placeholder or text or title
+                    or observed.get("imageText", "").strip()
                     or (input_capable and observed.get("labelBefore", "").rstrip(" :*"))
                     or (field_label_from_name(technical_name, input_type) if input_capable else technical_name)
                     or tag
                 ).strip()[:160]
+                if input_capable:
+                    label = label.rstrip(" :") or tag
                 # Password controls are often exposed without a visible label
                 # (for example ``id=pass``). Promote the semantic label so the
                 # checkpoint asks for a password instead of treating it as a
@@ -1784,7 +1995,7 @@ class AutopilotWebService:
                     continue
                 seen.add(control_id)
                 risk, reason = _blocked_label(label, link_url or href)
-                if element_id:
+                if element_id and not observed.get("sharesId"):
                     locator_value = _safe_css(element_id)
                     locator_confidence = 0.95
                 elif name:
@@ -1803,19 +2014,29 @@ class AutopilotWebService:
                         if await page.locator(exact).count() == 1:
                             locator_value = exact
                     locator_confidence = 0.82
+                elif tag == "a" and href:
+                    escaped_href = href.replace("\\", "\\\\").replace('"', '\\"')
+                    locator_value = f'a[href="{escaped_href}"]'
+                    locator_confidence = 0.82
                 else:
                     locator_value = f"{tag}"
                     locator_confidence = 0.55
+                if locator_confidence == 0.82:
+                    unique = await (await _observed_element(page, locator_value)).count() == 1
+                    locator_confidence = 0.93 if unique else 0.82
                 if link_url and not href.startswith("#") and risk == "safe":
                     absolute_url = urldefrag(link_url)[0]
                     if _same_origin(page.url, absolute_url) and (
                         not modules or _scope_allows_link(modules, page.url, absolute_url, label, inside=in_scope)
                     ):
-                        if locator_confidence >= 0.82:
-                            unique = await page.locator(locator_value).count() == 1
-                            locator_confidence = max(locator_confidence, 0.93) if unique else 0.82
+                        if locator_confidence > 0.93 and await page.locator(locator_value).count() != 1:
+                            locator_confidence = 0.82
                         if link_targets is not None:
                             link_targets[control_id] = absolute_url
+                        if label == tag:
+                            nameless_links[control_id] = absolute_url
+                        else:
+                            named_links.setdefault(absolute_url, control_id)
                 controls.append(
                     DiscoveredControl(
                         control_id=control_id,
@@ -1852,6 +2073,18 @@ class AutopilotWebService:
                 )
             except Exception:
                 continue
+        # A picture that links to the same page as a named link is not a second
+        # function to test. Its missing name is still reported.
+        by_id = {control.control_id: control for control in controls}
+        for control_id, address in nameless_links.items():
+            named = by_id.get(named_links.get(address, ""))
+            if named is None:
+                continue
+            if by_id[control_id].ui_issues:
+                named.ui_issues.append(f'A picture link to "{named.semantic_label}" has no accessible name.')
+            controls.remove(by_id[control_id])
+            if link_targets is not None:
+                link_targets.pop(control_id, None)
         return controls
 
     @staticmethod
@@ -1869,8 +2102,8 @@ class AutopilotWebService:
         # data until the surrounding controls (for example a Sign in button or
         # a paired password field) provide concrete login evidence.  The
         # auth-semantic pass below promotes it when that evidence is present.
-        if input_type.strip().lower() == "email":
-            auth_signal = " ".join([label, name, element_id, aria, placeholder]).casefold()
+        auth_signal = " ".join([label, name, element_id, aria, placeholder]).casefold()
+        if input_type.strip().lower() == "email" or input_type != "password" and re.search(r"e-?mail", auth_signal):
             if not any(
                 token in auth_signal
                 for token in ("user", "username", "user id", "login", "sign in", "password")
@@ -1901,14 +2134,25 @@ class AutopilotWebService:
 
         return AutopilotDiscoveryService.runtime_input_requests(screens)
 
+    def _route_handler(self, *, images: bool):
+        # Playwright counts a handler's parameters to choose what it passes.
+        async def handle(route: Any) -> None:
+            await self._filter_request(route, images)
+
+        return handle
+
     async def _safe_route(self, route: Any) -> None:
+        await self._filter_request(route, True)
+
+    async def _filter_request(self, route: Any, images: bool) -> None:
         """Abort navigation/resource requests to private hosts.
 
         Playwright follows redirects and page JavaScript can request arbitrary
         URLs. The same URL policy used by the HTTP analyzer is therefore also
         applied at the browser network boundary.
         """
-        if getattr(route.request, "resource_type", None) == "media":
+        kind = getattr(route.request, "resource_type", None)
+        if kind == "media" or kind == "image" and not images:
             # Videos need a lot of memory and no check uses them.
             await route.abort("blockedbyclient")
             return
@@ -1931,6 +2175,13 @@ class AutopilotWebService:
             counts[test.bucket] = counts.get(test.bucket, 0) + 1
         return counts
 
+    @staticmethod
+    async def _restart_browser(manager: Any, browser: Any) -> Any:
+        await _close_quietly(browser.close())
+        release_unused_memory()
+        # Stopping the manager later also ends this browser.
+        return await manager.chromium.launch(headless=True, args=_BROWSER_ARGUMENTS)
+
     class _playwright_context:
         def __init__(self):
             self.manager = None
@@ -1939,14 +2190,16 @@ class AutopilotWebService:
         async def __aenter__(self):
             from playwright.async_api import async_playwright
 
+            release_unused_memory()
             self.manager = await async_playwright().start()
             self.browser = await self.manager.chromium.launch(headless=True, args=_BROWSER_ARGUMENTS)
             return self.manager, self.browser
 
         async def __aexit__(self, exc_type, exc, tb):
-            if self.browser is not None:
+            if self.browser is not None and self.browser.is_connected():
                 await _close_quietly(self.browser.close())
             if self.manager is not None:
                 await _close_quietly(self.manager.stop())
+            release_unused_memory()
 
 

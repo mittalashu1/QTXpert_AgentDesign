@@ -1,4 +1,6 @@
 """How close this container is to the memory limit at which it is ended."""
+import ctypes
+import gc
 from pathlib import Path
 from typing import Optional
 
@@ -33,3 +35,17 @@ def memory_used_share(root: Path = _CGROUP) -> Optional[float]:
         if limit and used is not None and limit < 2**50:
             return used / limit
     return None
+
+
+def release_unused_memory() -> None:
+    """Give memory that Python no longer uses back to the system.
+
+    Without this the server keeps growing after each crawl, until too little is
+    left to open a browser.
+    """
+    gc.collect()
+    try:
+        ctypes.CDLL(None).malloc_trim(0)
+    except (AttributeError, OSError, TypeError):
+        # Only the GNU C library has this call.
+        pass

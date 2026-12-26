@@ -2996,6 +2996,11 @@ class AutopilotPrototypeService:
             and transition.to_screen_id not in expired_session_screens
         } if discovery.full_uat_exploration else set()
 
+        web_taps = {
+            transition.control_id for transition in discovery.transitions
+            if transition.action == "tap" and transition.to_screen_id in screen_map
+        }
+
         def is_observed_navigation(screen_id: str, control: DiscoveredControl) -> bool:
             if control.input_capable:
                 return False
@@ -3561,6 +3566,10 @@ class AutopilotPrototypeService:
                     ),
                     None,
                 )
+                if transition is None and discovery.target_kind == "web" and control.control_id in web_taps:
+                    # The same control, such as a menu entry, is tested on the page
+                    # where its result was observed.
+                    continue
                 target_screen = screen_map.get(transition.to_screen_id) if transition else None
                 is_tab_control = discovery.target_kind in {"android", "ios"} and (
                     bool(re.search(r"\s+tab\s+\d+\s+of\s+\d+$", label, re.I))

@@ -100,7 +100,7 @@ from app.services.autopilot import (
     normalize_surface_identity,
 )
 from app.services.autopilot_discovery import AutopilotDiscoveryService
-from app.services.autopilot_web import AutopilotWebService
+from app.services.autopilot_web import _CRAWL_LOW_MEMORY, _CRAWL_TIME_LIMIT, AutopilotWebService
 from app.services.autopilot_context import default_context, get_profile, list_profiles
 from app.services.autopilot_ir import (
     AutopilotIRCompiler,
@@ -1956,7 +1956,9 @@ def _merge_discovery_snapshot(
             "checkpoint_message": checkpoint_message,
             "warnings": warnings[-20:],
             "runtime_prompts": merged_prompts,
-            "last_attempt_status": latest.status,
+            # A web pass that QTXpert's own server ended says nothing about the
+            # saved pages, so they can still be tested.
+            "last_attempt_status": None if _web_pass_was_cut_short(latest) else latest.status,
             "request_id": latest.request_id,
             "last_attempt_reason": str(reason)[:1200],
             "last_attempt_at": latest.finished_at,
@@ -1965,6 +1967,26 @@ def _merge_discovery_snapshot(
             "skip_sign_in": latest.skip_sign_in,
         }
     )
+
+
+def _web_pass_was_cut_short(discovery: AutopilotDiscoveryResult) -> bool:
+    return discovery.target_kind == "web" and discovery.stop_reason in {_CRAWL_LOW_MEMORY, _CRAWL_TIME_LIMIT}
+
+
+def _guest_map_is_ready(discovery: Optional[AutopilotDiscoveryResult], payload: AutopilotDiscoveryRequest) -> bool:
+    """Whether a crawl that just asked for sign-in already mapped all guest pages."""
+    if (
+        discovery is None or not payload.skip_sign_in or discovery.skip_sign_in or payload.continuation_token
+        or discovery.target_kind != "web" or discovery.can_continue or discovery.observe_only
+        or discovery.authenticated_surface_observed or not _discovery_is_ready_for_cases(discovery)
+        or discovery.full_uat_exploration != payload.full_uat_exploration
+        or (discovery.discovery_modules or []) != (payload.scope_modules or [])
+        or _web_pass_was_cut_short(discovery)
+        or not any(item.category == "credential" for item in discovery.input_requests)
+    ):
+        return False
+    finished = datetime.fromisoformat(str(discovery.finished_at).replace("Z", "+00:00"))
+    return datetime.now(timezone.utc) - finished < timedelta(minutes=15)
 
 
 def _discovery_target_is_verified(discovery: Optional[AutopilotDiscoveryResult]) -> bool:
@@ -2917,6 +2939,14 @@ def _require_verified_sign_in(
         rejected or any(item.category == "credential" for item in discovery.input_requests)
     )) or (rejected and discovery.last_attempt_status in {"partial", "blocked", "failed"}):
         raise AutopilotSignInRequired(discovery)
+
+
+def _sign_in_is_missing(discovery: AutopilotDiscoveryResult, request: AutopilotSuiteRequest) -> bool:
+    try:
+        _require_verified_sign_in(discovery, request)
+    except AutopilotSignInRequired:
+        return True
+    return False
 
 
 def _public_cases_can_run(discovery: AutopilotDiscoveryResult) -> bool:
@@ -6266,7 +6296,8 @@ async def _discover_autopilot_target(
         ):
             raise HTTPException(status_code=409, detail="The discovery checkpoint has changed. Refresh this run before continuing.")
         if (
-            continuation.provider != payload.provider or continuation.device_name != payload.device_name
+            continuation.provider != payload.provider
+            or target_kind != "web" and continuation.device_name != payload.device_name
             or continuation.local_runner_id != payload.local_runner_id
             or continuation.full_uat_exploration != payload.full_uat_exploration
             or continuation.transaction_journey_mapping_requested != payload.include_transaction_journeys
@@ -6326,7 +6357,14 @@ async def _discover_autopilot_target(
         existing_discovery,
         **({"include_authentication": False} if payload.skip_sign_in else {}),
     )
-    if target_kind == "web":
+    if _guest_map_is_ready(existing_discovery, payload):
+        reason = "The pages that need no sign-in were mapped by the previous pass."
+        result = existing_discovery.model_copy(deep=True, update={
+            "status": "completed", "stop_reason": reason, "checkpoint_message": None,
+            "started_at": datetime.now(timezone.utc).isoformat(), "finished_at": datetime.now(timezone.utc).isoformat(),
+            "warnings": [item for item in existing_discovery.warnings if not item.startswith("Authentication checkpoint")],
+        })
+    elif target_kind == "web":
         web_request = payload.model_copy(update={
             "target_kind": "web",
             "provider": "playwright",
@@ -6524,9 +6562,10 @@ async def _discover_autopilot_target(
             "discovery": persisted_discovery.model_dump(mode="json"),
             "application_map": application_map.model_dump(mode="json"),
         }
-        latest_discovery_ready = _discovery_is_ready_for_cases(result)
-        latest_target_blocked = not _discovery_target_is_verified(result)
-        latest_surface_blocked = _discovery_target_is_verified(result) and not latest_discovery_ready
+        usable = persisted_discovery if _web_pass_was_cut_short(result) else result
+        latest_discovery_ready = _discovery_is_ready_for_cases(usable)
+        latest_target_blocked = not _discovery_target_is_verified(usable)
+        latest_surface_blocked = _discovery_target_is_verified(usable) and not latest_discovery_ready
         discovery_phase = (
             "partial" if stopped else "cases_pending_review" if latest_discovery_ready
             else "partial" if latest_surface_blocked
@@ -7339,7 +7378,8 @@ async def _discover_for_queued_suite(
         effective_modules = [] if request.full_application else stored_modules
         if (
             saved and saved.can_continue and saved.exploration_cursor
-            and saved.provider == discovery_request.provider and saved.device_name == discovery_request.device_name
+            and saved.provider == discovery_request.provider
+            and (saved.target_kind == "web" or saved.device_name == discovery_request.device_name)
             and saved.local_runner_id == discovery_request.local_runner_id and saved.skip_sign_in == request.skip_sign_in
             and saved.full_uat_exploration == explore_isolated_uat and not saved.observe_only
             and saved.transaction_journey_mapping_requested == discovery_request.include_transaction_journeys
@@ -7350,6 +7390,7 @@ async def _discover_for_queued_suite(
     previous = None
     local_recoveries = 0
     while True:
+        sign_in_needed: Optional[AutopilotSignInRequired] = None
         check_stop_requested()
         actor = await db.get(User, owner_id)
         if actor is None:
@@ -7363,9 +7404,13 @@ async def _discover_for_queued_suite(
         if not phone_lost:
             try:
                 _require_verified_sign_in(result, request)
-            except AutopilotSignInRequired:
-                if not _public_cases_can_run(result):
+            except AutopilotSignInRequired as exc:
+                if result.target_kind == "web" and result.can_continue and result.exploration_cursor:
+                    # Finish the pages a guest can reach, then ask.
+                    sign_in_needed = exc
+                elif not _public_cases_can_run(result):
                     raise
+            if sign_in_needed is None and _sign_in_is_missing(result, request):
                 # One failed sign-in is enough. Test what needs no account, then
                 # ask the person about the sign-in with those results in hand.
                 logger.info("autopilot_pipeline_continues_without_sign_in job_id=%s", job_id)
@@ -7392,6 +7437,8 @@ async def _discover_for_queued_suite(
             bool(continue_crawl),
         )
         if not continue_crawl:
+            if sign_in_needed is not None:
+                raise sign_in_needed
             break
         cursors.add(cursor)
         previous = result

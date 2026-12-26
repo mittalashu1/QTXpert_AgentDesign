@@ -2605,7 +2605,8 @@ export default function AutopilotPage() {
       const cursors = new Set(continuationToken ? [continuationToken] : []);
       while (!discoveryStopped.current && discovered.can_continue && discovered.exploration_cursor
         && !cursors.has(discovered.exploration_cursor)
-        && !(discovered.input_requests || []).some(isBlockingCheckpoint)) {
+        // A website's guest pages come first. The sign-in is asked for once they are mapped.
+        && (selectedTarget.target_kind === "web" || !(discovered.input_requests || []).some(isBlockingCheckpoint))) {
         cursors.add(discovered.exploration_cursor);
         const previous = discovered;
         discovered = await discover(previous.exploration_cursor || undefined);
@@ -2791,7 +2792,7 @@ export default function AutopilotPage() {
     const includeTransactions = Boolean(!options.scopedSmoke && !options.bucket && options.review
       && requestedTransactions && testSystem.data?.confirmed
       && (options.repeat || options.testIds || options.scope === "complete" || coverageReview.coverage !== "quick")
-      && !discovery?.skip_sign_in);
+      && (!discovery?.skip_sign_in || discovery.target_kind === "web"));
     const executionMode: SuiteMode = options.repeat?.execution_mode
       || (options.scopedSmoke ? "safe_navigation" : "functional");
     setStopReceipt(null);
@@ -3267,7 +3268,7 @@ export default function AutopilotPage() {
   const casesExpanded = resultSections["autopilot-cases"] ?? showResultCases;
   const planReady = Boolean(analysis && (discoveryVerifiedForExecution(discovery) || discoverySupportsPromptReplay(discovery, analysis.tests)));
   const completeTransactions = Boolean(testSystem.data?.confirmed) && transactionsSkippedJobId !== analysis?.job_id;
-  const transactionsUnavailable = runSafeSmokeOnly || Boolean(discovery?.skip_sign_in)
+  const transactionsUnavailable = runSafeSmokeOnly || Boolean(discovery?.skip_sign_in && discovery.target_kind !== "web")
     || (runScope === "modules" && coverageReview.coverage === "quick");
   const saveTestSystem = async () => {
     const jobId = analysis?.job_id;
