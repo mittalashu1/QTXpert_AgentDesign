@@ -975,7 +975,9 @@ function SuiteExecutionResults({
     groups.set(reason, (groups.get(reason) || 0) + 1);
     return groups;
   }, new Map<string, number>());
-  const runLabel = (run: SuiteIteration) => run.status === "completed" ? run.outcome || run.status : run.status;
+  // "Partial" would read as unfinished. A run that ended early has an error.
+  const runLabel = (run: SuiteIteration) => run.status !== "completed" ? run.status
+    : run.outcome === "partial" && !run.error ? "finished" : run.outcome || run.status;
   const changePage = (next: number) => {
     setSelectedId(null);
     setOffset(next);
@@ -1332,6 +1334,8 @@ export default function AutopilotPage() {
   const [suiteSubmitting, setSuiteBusy] = useState(false);
   const [suiteRequest, setSuiteRequest] = useState<{ jobId: string; runId: string } | null>(null);
   const [suiteProgress, setSuiteProgress] = useState<(SuiteRunStatus & { jobId: string }) | null>(null);
+  // The job whose run is on screen as active, until its results replace it.
+  const watchedSuiteJobId = useRef<string | null>(null);
   const loadedSuiteRunId = useRef<string | null>(null);
   const resumedDiscovery = useRef<{ jobId: string; requestId?: string } | null>(null);
   const suiteBusy = suiteSubmitting || Boolean(suiteProgress && suiteProgress.jobId === analysis?.job_id);
@@ -1870,7 +1874,8 @@ export default function AutopilotPage() {
     let watching = true;
     let timer: number | undefined;
     const requestedRunId = suiteRequest?.jobId === jobId ? suiteRequest.runId : workspaceRunId;
-    let observedActive = Boolean(requestedRunId && requestedRunId !== loadedSuiteRunId.current);
+    let observedActive = watchedSuiteJobId.current === jobId
+      || Boolean(requestedRunId && requestedRunId !== loadedSuiteRunId.current);
     let lastCompleted = 0;
     let connectionFailures = 0;
     let checking = false;
@@ -1881,13 +1886,9 @@ export default function AutopilotPage() {
       try {
         const { data: run } = await apiClient.get<SuiteRunStatus | null>(`/autopilot/${jobId}/suite/run`, { timeout: 15000 });
         if (!watching) return;
-        if (run && !["queued", "running"].includes(run.status)) {
-          // The workspace status can still name the run that just ended.
-          queryClient.setQueryData<typeof workspaceActivity>(["autopilot-activity", selectedProjectId], (activity) =>
-            activity?.run_id === run.run_id && ["queued", "running", "stopping", "discovering"].includes(activity.state) ? null : activity);
-        }
         if (run?.status === "queued" || run?.status === "running") {
           observedActive = true;
+          watchedSuiteJobId.current = jobId;
           setSuiteProgress({ ...run, jobId });
           setContextNotice((notice) => notice === EXECUTION_NOT_CONFIRMED ? "" : notice);
           if (run.completed_cases > lastCompleted) {
@@ -1909,6 +1910,7 @@ export default function AutopilotPage() {
           if (job.status === "rejected" && isTemporaryAutopilotError(job.reason)) throw job.reason;
           loadedSuiteRunId.current = run?.run_id || requestedRunId || null;
           clearReconnecting("execution");
+          watchedSuiteJobId.current = null;
           setSuiteProgress(null);
           setSuiteRequest((current) => current?.jobId === jobId ? null : current);
           if (job.status === "fulfilled") applyJob(job.value.data);
@@ -1916,6 +1918,12 @@ export default function AutopilotPage() {
           else if (run?.status === "waiting_for_input") setContextNotice(run.error || "Sign-in is required to continue.");
           else if (run?.error) setError(run.error);
           await Promise.all([refreshSuiteDefects(jobId), refreshReport(jobId), refreshWorkflow(jobId)]);
+        }
+        if (run && !["queued", "running"].includes(run.status)) {
+          // The workspace status can still name the run that just ended. Clearing it
+          // starts this effect again, so do it only after the results are shown.
+          queryClient.setQueryData<typeof workspaceActivity>(["autopilot-activity", selectedProjectId], (activity) =>
+            activity?.run_id === run.run_id && ["queued", "running", "stopping", "discovering"].includes(activity.state) ? null : activity);
         }
         connectionFailures = 0;
       } catch (error) {
