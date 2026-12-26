@@ -241,6 +241,11 @@ type Discovery = {
   last_attempt_screens?: DiscoveredScreen[];
   screens: DiscoveredScreen[]; transitions?: unknown[]; runtime_prompts?: RuntimePrompt[]; input_requests?: AutopilotInputRequest[]; warnings: string[]; error?: string | null;
 };
+const discoveryAdvanced = (previous: Discovery, next: Discovery) =>
+  next.screen_count > previous.screen_count
+  || next.control_count > previous.control_count
+  || (next.transitions?.length ?? 0) > (previous.transitions?.length ?? 0)
+  || (next.unvisited_edge_count ?? 0) < (previous.unvisited_edge_count ?? 0);
 type AutomationTest = {
   test_id: string; title: string; suite: string; priority: "critical" | "high" | "medium" | "low";
   readiness: "executable" | "discovery_required" | "approval_required";
@@ -1296,6 +1301,7 @@ export default function AutopilotPage() {
   const [busy, setBusy] = useState(false);
   const [analysisJobInProgress, setAnalysisJobInProgress] = useState<string | null>(null);
   const [stopBusy, setStopBusy] = useState(false);
+  const discoveryStopped = useRef(false);
   const [stopReceipt, setStopReceipt] = useState<{ jobId: string; runId: string | null } | null>(null);
   const [analysisProgress, setAnalysisProgress] = useState(0);
   const [analysisStage, setAnalysisStage] = useState("");
@@ -2519,6 +2525,7 @@ export default function AutopilotPage() {
     setScopeExpanded(false);
     setStopReceipt(null);
     setDiscoveryBusy(true);
+    discoveryStopped.current = false;
     setDiscoveryError("");
     setError("");
     setContextNotice("");
@@ -2552,15 +2559,21 @@ export default function AutopilotPage() {
           return { active: current.phase === "exploring" };
         },
       });
-      const started = Date.now();
+      // Crawl in short passes, so that progress shows and Stop acts quickly,
+      // until the app is mapped, input is needed, or a pass finds nothing new.
       let discovered = await discover(continuationToken);
       if (activeProjectId.current !== discoveringProjectId) return;
       setDiscovery(discovered);
-      if (Date.now() - started < 45_000 && !continuationToken && discovered.can_continue
-        && discovered.exploration_cursor && !(discovered.input_requests || []).some(isBlockingCheckpoint)) {
-        discovered = await discover(discovered.exploration_cursor);
+      const cursors = new Set(continuationToken ? [continuationToken] : []);
+      while (!discoveryStopped.current && discovered.can_continue && discovered.exploration_cursor
+        && !cursors.has(discovered.exploration_cursor)
+        && !(discovered.input_requests || []).some(isBlockingCheckpoint)) {
+        cursors.add(discovered.exploration_cursor);
+        const previous = discovered;
+        discovered = await discover(previous.exploration_cursor || undefined);
         if (activeProjectId.current !== discoveringProjectId) return;
         setDiscovery(discovered);
+        if (!discoveryAdvanced(previous, discovered)) break;
       }
       const [latestJob, nextSetup] = await Promise.all([
         readAutopilotWithRetry(() => apiClient.get<AnalysisJob>(jobPath, {
@@ -3053,6 +3066,8 @@ export default function AutopilotPage() {
     if (!stopTarget || stopBusy || stopping) return;
     setStopBusy(true);
     try {
+      // The server clears a stop when the next pass starts, so remember it here.
+      discoveryStopped.current = true;
       const { data } = await apiClient.post<AutopilotActivity>(`/autopilot/${stopTarget.jobId}/stop`, null, {
         params: { run_id: stopTarget.runId || undefined }, timeout: 15000,
       });
