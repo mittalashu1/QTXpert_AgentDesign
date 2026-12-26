@@ -16,12 +16,14 @@ from app.database.models.user import User, UserRole
 from tests.integration.conftest import DATABASE_URL
 
 PASSWORD = "Fixture-Password-1"
+WRITE_ENTRY = middleware.AuditTrailMiddleware._write
 
 
 @pytest.fixture
 async def people(world, monkeypatch):
     sessions = async_sessionmaker(create_async_engine(DATABASE_URL, poolclass=NullPool), expire_on_commit=False)
     monkeypatch.setattr(middleware, "AsyncSessionLocal", sessions)
+    monkeypatch.setattr(middleware.AuditTrailMiddleware, "_write", staticmethod(WRITE_ENTRY))
 
     async def add(role):
         async with sessions() as db:
