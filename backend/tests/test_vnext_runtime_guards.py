@@ -93,6 +93,25 @@ async def test_paired_android_raises_an_appium_error_for_a_missing_locator(monke
 
 
 @pytest.mark.asyncio
+async def test_paired_android_learns_the_build_number_before_installing(monkeypatch):
+    target = LocalAndroidTarget(uuid4(), uuid4(), uuid4(), uuid4(), "qa-usb", "com.qtx.demo", "a" * 64, "380")
+    transport = LocalAutopilotTransport(Settings(), target)
+    sent = []
+    monkeypatch.setattr(local_autopilot, "pack", lambda _settings, value: sent.append(value))
+    monkeypatch.setattr(local_autopilot, "unpack", lambda _settings, _value: {"value": None})
+    monkeypatch.setattr(transport, "_enqueue", AsyncMock())
+    monkeypatch.setattr(transport, "_answer", AsyncMock(return_value="answer"))
+
+    await transport._exchange("newSession", {"capabilities": {}})
+    await transport._exchange("getPageSource", {})
+
+    assert sent == [
+        {"name": "newSession", "params": {"capabilities": {}, "app_version_code": "380"}},
+        {"name": "getPageSource", "params": {}},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_android_relay_recovers_lost_database_responses_and_reuses_the_replied_slot(monkeypatch):
     target = LocalAndroidTarget(uuid4(), uuid4(), uuid4(), uuid4(), "qa-usb", "com.qtx.demo", "a" * 64)
     transport = LocalAutopilotTransport(Settings(), target)
