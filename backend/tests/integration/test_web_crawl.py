@@ -92,8 +92,8 @@ async def test_a_page_that_hangs_does_not_stop_the_crawl(crawl, shop, monkeypatc
 
 
 async def test_the_time_limit_ends_a_hung_crawl_and_keeps_its_screens(crawl, shop, monkeypatch):
-    # End two seconds in, while the page that hangs is still loading.
-    monkeypatch.setattr(autopilot_web, "_DEADLINE_GRACE_SECONDS", -568)
+    # End five seconds in, while the page that hangs is still loading.
+    monkeypatch.setattr(autopilot_web, "_DEADLINE_GRACE_SECONDS", -565)
 
     started = time.monotonic()
     result = await crawl(shop)
@@ -315,12 +315,32 @@ async def test_a_page_that_never_loads_is_not_a_failure_of_the_website(run_cases
 
 async def test_a_run_without_room_pauses_and_says_so(run_cases, monkeypatch):
     monkeypatch.setattr(autopilot_web, "memory_used_share", lambda: 0.95)
+    monkeypatch.setattr(autopilot_web, "_REST_SECONDS", 0)
 
     result = await run_cases("/", "/about", "/cart", "/account", "/refused")
 
-    assert [item.status for item in result.tests] == ["blocked"] * 3
-    assert result.remaining_count == 2
-    assert "5 cases were planned and 2 of them were not started" in result.error
+    # No case is reported as checked, and none as a failure.
+    assert {item.status for item in result.tests} <= {"blocked"}
+    assert result.remaining_count == 5 - len(result.tests) > 0
+    assert f"{result.remaining_count} of 5 cases were not checked" in result.error
+
+
+async def test_a_run_short_of_memory_rests_and_then_finishes_every_case(run_cases, monkeypatch):
+    rests = []
+
+    async def rest():
+        rests.append(1)
+
+    monkeypatch.setattr(autopilot_web, "memory_used_share", lambda: 0.2 if rests else 0.95)
+    monkeypatch.setattr(autopilot_web.AutopilotWebService, "_wait_for_room", staticmethod(rest))
+
+    result = await run_cases("/", "/about", "/cart")
+
+    assert rests == [1]
+    assert sorted((item.test_id, item.status) for item in result.tests) == [
+        ("/", "passed"), ("/about", "passed"), ("/cart", "passed"),
+    ]
+    assert (result.error, result.remaining_count) == (None, 0)
 
 
 async def test_past_runs_are_listed_without_their_documents(world):

@@ -1,4 +1,5 @@
 import os
+import time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
@@ -6,8 +7,10 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.session import get_db_session
+from app.services.memory_limit import memory_report
 
 router = APIRouter(tags=["health"])
+_STARTED = time.monotonic()
 
 @router.get("/health/live")
 async def health_live():
@@ -28,4 +31,6 @@ async def health(db: Annotated[AsyncSession, Depends(get_db_session)]):
     return {
         "status": "ok" if db_status == "ok" else "degraded",
         "database": db_status,
+        "uptime_seconds": round(time.monotonic() - _STARTED),
+        "memory": memory_report(),
     }

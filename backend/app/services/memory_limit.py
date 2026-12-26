@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Optional
 
 _CGROUP = Path("/sys/fs/cgroup")
+_highest_share = 0.0
 
 
 def _number(path: Path) -> Optional[int]:
@@ -25,6 +26,7 @@ def _usage(path: Path, names: tuple[str, ...]) -> Optional[int]:
 
 def memory_used_share(root: Path = _CGROUP) -> Optional[float]:
     """Share of the limit held by memory that the system cannot reclaim."""
+    global _highest_share
     for limit_path, stat_path, names in (
         (root / "memory.max", root / "memory.stat", ("anon", "shmem")),
         (root / "memory/memory.limit_in_bytes", root / "memory/memory.stat", ("total_rss", "total_shmem")),
@@ -33,8 +35,26 @@ def memory_used_share(root: Path = _CGROUP) -> Optional[float]:
         used = _usage(stat_path, names)
         # Version 1 reports a limit near 2**63 when none is set.
         if limit and used is not None and limit < 2**50:
+            _highest_share = max(_highest_share, used / limit)
             return used / limit
     return None
+
+
+def memory_report(root: Path = _CGROUP) -> dict[str, Optional[int]]:
+    """The memory limit and what is used of it, in MB."""
+    limit = _number(root / "memory.max") or _number(root / "memory/memory.limit_in_bytes")
+    share = memory_used_share(root)
+    return {
+        "limit_mb": limit // 2**20 if limit and share is not None else None,
+        "used_mb": round(share * limit / 2**20) if limit and share is not None else None,
+        "highest_mb": round(_highest_share * limit / 2**20) if limit and share is not None else None,
+    }
+
+
+def is_small_server(root: Path = _CGROUP) -> bool:
+    """Whether memory is too tight for extras such as video recordings."""
+    limit = memory_report(root)["limit_mb"]
+    return limit is not None and limit < 1024
 
 
 def release_unused_memory() -> None:
