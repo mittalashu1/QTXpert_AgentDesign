@@ -707,7 +707,7 @@ function concreteCheckpointRequests(requests: AutopilotInputRequest[] | undefine
 }
 
 function requestDependentTitles(request: AutopilotInputRequest, tests: TestCase[]) {
-  const location = [request.journey, request.page_label, request.field_label].filter(Boolean).join(" · ");
+  const location = [...new Set([request.journey, request.page_label, request.field_label].filter(Boolean))].join(" · ");
   if (location) return [location];
   return request.required_for.map((id) => {
     const test = tests.find((item) => item.id === id);
@@ -4357,13 +4357,12 @@ export default function AutopilotPage() {
             <Typography variant="subtitle1" fontWeight={800}>{activeCheckpointRequest.label}</Typography>
             {(activeCheckpointRequest.journey || activeCheckpointRequest.page_label) && <Stack direction="row" spacing={.75} useFlexGap flexWrap="wrap" sx={{ mt: .75 }}>
               {activeCheckpointRequest.journey && <Chip size="small" label={`Journey: ${activeCheckpointRequest.journey}`} color="primary" variant="outlined" />}
-              {activeCheckpointRequest.page_label && <Chip size="small" label={`Page: ${activeCheckpointRequest.page_label}`} variant="outlined" />}
+              {activeCheckpointRequest.page_label && activeCheckpointRequest.page_label !== activeCheckpointRequest.journey && <Chip size="small" label={`Page: ${activeCheckpointRequest.page_label}`} variant="outlined" />}
               {activeCheckpointRequest.page_url && <Button size="small" variant="text" onClick={() => window.open(activeCheckpointRequest.page_url || "", "_blank", "noopener,noreferrer")}>Open observed page</Button>}
             </Stack>}
             <Typography variant="body2" sx={{ mt: .5 }}>{activeCheckpointRequest.question || "What should Autopilot use for this setup item?"}</Typography>
             <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .75 }}>{checkpointFormatHint(activeCheckpointRequest)}</Typography>
             <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .5 }}>Needed for: {requestDependentTitles(activeCheckpointRequest, analysis?.tests || []).join(" · ") || "this checkpoint"}</Typography>
-            {activeCheckpointRequest.screen_id && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .5 }}>Screen: {activeCheckpointRequest.screen_id}{activeCheckpointRequest.locator ? ` · Control: ${activeCheckpointRequest.locator}` : ""}</Typography>}
             <CheckpointEvidencePreview request={activeCheckpointRequest} />
             {checkpointProbeGuidance(activeCheckpointRequest).length > 0 && <Box sx={{ mt: 1.25, p: 1, borderRadius: 1.5, bgcolor: "background.paper", border: "1px solid", borderColor: "divider" }}>
               <Typography variant="caption" fontWeight={800} color="text.secondary">What will be checked</Typography>

@@ -41,7 +41,9 @@ from app.services.autopilot_stop import record_discovered_screens, stop_requeste
 from app.services.appium_compat import ProviderLifecycleUnavailable
 from app.services.autopilot_instructions import is_transit, matches_module, route_path, scope_allows_navigation
 from app.services.autopilot_web_transactions import WebTransactionExplorer
-from app.services.autopilot_labels import observed_journey_label, observed_page_label
+from app.services.autopilot_labels import (
+    distinct_page_title, field_label_from_name, observed_journey_label, observed_page_label,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +163,22 @@ class _CaseGuard:
         if self.reason is None or self.context is None:
             self._task.cancel()
         await asyncio.wait({self._task})
+
+
+async def _page_headings(page: Any) -> tuple[list[str], list[str]]:
+    """The visible headings of an open dialog, and those of the page."""
+    dialog, main = await page.evaluate(
+        """() => {
+            const seen = el => el.checkVisibility() && el.getBoundingClientRect().height > 0;
+            const read = nodes => Array.from(nodes).filter(seen).map(el => el.innerText.trim().slice(0, 120))
+                .filter(Boolean).slice(0, 5);
+            const open = Array.from(document.querySelectorAll("dialog, [role=dialog], [aria-modal=true], .modal"))
+                .filter(seen).at(-1);
+            return [open ? read(open.querySelectorAll("h1, h2, h3, h4, h5, h6")) : [],
+                read(document.querySelectorAll("h1, h2"))];
+        }"""
+    )
+    return dialog, main
 
 
 async def _close_quietly(closing: Awaitable[Any]) -> None:
@@ -674,6 +692,25 @@ class AutopilotWebService:
                     # repository. The immediate post-auth screen is not saved at
                     # all, so user identifiers never become evidence.
                     source_path.write_text(_redact_html(html), encoding="utf-8")
+                name = title
+                sharing = [item for item in screens if item.url and (item.title or "") == title]
+                if sharing:
+                    # Many websites give every page the site's own title.
+                    try:
+                        dialog, headings = await asyncio.wait_for(_page_headings(page), timeout=5)
+                    except Exception:
+                        dialog, headings = [], []
+                    address = urldefrag(page.url)[0]
+                    others = [item.page_label or "" for item in screens if urldefrag(item.url or "")[0] != address]
+                    if all(urldefrag(item.url)[0] != address for item in sharing):
+                        name = distinct_page_title([*dialog, *headings], address, [title, *others]) or title
+                    elif dialog:
+                        name = distinct_page_title(dialog, "", [title]) or title
+                # The site's name, repeated as a heading, must not replace the page's own.
+                described = DiscoveredScreen(
+                    screen_id=screen_id, fingerprint=fingerprint, url=page.url, title=name or None,
+                    controls=[item for item in controls if name == title or item.class_name != "h1"],
+                )
                 screen = DiscoveredScreen(
                     screen_id=screen_id,
                     in_requested_scope=in_scope,
@@ -681,24 +718,8 @@ class AutopilotWebService:
                     fingerprint=fingerprint,
                     url=page.url,
                     title=title or None,
-                    journey=observed_journey_label(
-                        DiscoveredScreen(
-                            screen_id=screen_id,
-                            fingerprint=fingerprint,
-                            url=page.url,
-                            title=title or None,
-                            controls=controls,
-                        )
-                    ),
-                    page_label=observed_page_label(
-                        DiscoveredScreen(
-                            screen_id=screen_id,
-                            fingerprint=fingerprint,
-                            url=page.url,
-                            title=title or None,
-                            controls=controls,
-                        )
-                    ),
+                    journey=observed_journey_label(described),
+                    page_label=observed_page_label(described),
                     screenshot_path=captured_screenshot if persist_evidence else None,
                     page_source_path=str(source_path) if persist_evidence else None,
                     controls=controls,
@@ -1674,6 +1695,8 @@ class AutopilotWebService:
                             tag: el.tagName.toLowerCase(),
                             aria: labelledBy || el.getAttribute("aria-label") || "",
                             label,
+                            labelBefore: el.previousElementSibling?.tagName === "LABEL"
+                                ? el.previousElementSibling.textContent.trim() : "",
                             attributes: Object.fromEntries(
                                 ["id", "name", "title", "placeholder", "type", "autocomplete", "href", "role"]
                                     .map(key => [key, el.getAttribute(key) || ""])
@@ -1715,7 +1738,13 @@ class AutopilotWebService:
                     text_editable or tag in {"select", "textarea"} or observed["editable"]
                 )
                 text = observed["buttonValue"][:200] if input_button else observed["text"]
-                label = (aria or observed["label"] or placeholder or text or title or name or element_id or tag).strip()[:160]
+                technical_name = name or element_id
+                label = (
+                    aria or observed["label"] or placeholder or text or title
+                    or (input_capable and observed.get("labelBefore", "").rstrip(" :*"))
+                    or (field_label_from_name(technical_name, input_type) if input_capable else technical_name)
+                    or tag
+                ).strip()[:160]
                 # Password controls are often exposed without a visible label
                 # (for example ``id=pass``). Promote the semantic label so the
                 # checkpoint asks for a password instead of treating it as a

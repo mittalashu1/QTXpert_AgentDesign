@@ -117,13 +117,46 @@ async def test_a_refused_visit_is_not_mapped_as_the_app(crawl, shop):
 
 
 async def test_pages_are_named_after_themselves_and_not_after_the_menu(crawl, shop, monkeypatch):
-    monkeypatch.setitem(PAGES, "/busy", PAGES["/about"])
+    monkeypatch.setitem(PAGES, "/busy", f"<title>Offers</title>{MENU}")
 
     names = {screen.url.removeprefix(shop): screen.page_label for screen in (await crawl(shop)).screens}
     account = (await crawl(f"{shop}/account")).screens[0]
 
     assert (names["/"], names["/cart"], names["/about"]) == ("Shop", "Your cart", "About the shop")
     assert account.page_label == "Authentication"
+
+
+async def test_pages_that_share_the_sites_title_get_their_own_names(crawl, shop, monkeypatch):
+    shared = "<title>STORE</title>"
+    for path, body in {
+        "/": """<a id=cart href=/cart.html>Cart</a><a id=one href="/prod.html?id=1">Phone</a>
+            <a id=two href="/prod.html?id=2">Laptop</a><a id=terms href=/our-terms>Terms</a>
+            <button id=open onclick="document.querySelector('.modal').style.display='block'">Log in</button>
+            <div class=modal style=display:none><h5>Welcome back</h5><label for=other>Username:</label>
+            <input id=loginusername><input id=loginpassword type=password><button>Log in</button></div>""",
+        "/cart.html": "<h1>STORE</h1><h2>Products</h2>",
+        "/prod.html?id=1": "<h1>STORE</h1><h2>Galaxy phone</h2>",
+        "/prod.html?id=2": "<h1>STORE</h1>",
+        "/our-terms": "<p>Terms</p>",
+    }.items():
+        monkeypatch.setitem(PAGES, path, shared + body)
+
+    screens = (await crawl(shop, skip_sign_in=True)).screens
+
+    names = {(screen.url.removeprefix(shop), screen.page_label) for screen in screens}
+    assert names >= {
+        ("/", "STORE"), ("/cart.html", "Products"), ("/prod.html?id=1", "Galaxy phone"),
+        ("/prod.html?id=2", "Prod"), ("/our-terms", "Our terms"),
+    }, names
+
+
+async def test_a_sign_in_dialog_asks_for_named_fields(crawl, shop, monkeypatch):
+    monkeypatch.setitem(PAGES, "/", """<title>STORE</title><label for=other>Username:</label><input id=loginusername>
+        <input id=loginpassword type=password><button>Log in</button>""")
+
+    discovery = await crawl(shop)
+
+    assert [item.field_label for item in discovery.input_requests if item.category == "credential"] == ["Username", "Password"]
 
 
 async def test_a_link_whose_name_starts_another_links_name_is_still_found(crawl, shop, monkeypatch):
@@ -169,6 +202,53 @@ async def test_a_discovery_whose_worker_was_lost_ends_with_the_reason(world):
         ))
         await db.commit()
     assert await read() == (None, "failed", autopilot._DISCOVERY_LOST)
+
+
+@pytest.mark.parametrize("operation", ["discover", "suite/start"])
+async def test_a_lost_discovery_can_be_started_again_at_once(world, monkeypatch, operation):
+    job_id = str(uuid4())
+    earlier = datetime.now(timezone.utc) - timedelta(minutes=20)
+    async with world.sessions() as db:
+        db.add(AutopilotJob(
+            job_id=job_id, owner_id=world.user.id, project_id=world.project.id, filename="shop", target_kind="web",
+            target_url="https://example.com", surface_key="shop", status="analyzed", phase="exploring", updated_at=earlier,
+        ))
+        await db.commit()
+    job = {"job_id": job_id, "owner_id": str(world.user.id), "phase": "exploring", "phase_updated_at": earlier.isoformat()}
+    phases = []
+
+    class Service:
+        async def update_job(self, _, **changes):
+            phases.append(changes["phase"])
+            job.update(changes)
+
+    async def started(_, __, ___, ____, db, **options):
+        # The checks made again by the operation itself.
+        record = await autopilot._safe_job_record(db, job_id, world.user.id)
+        autopilot._ensure_runtime_operation_available(job, record, "start Runtime Discovery", owning_run_id=options.get("run_id"))
+        raise autopilot.HTTPException(status_code=418)
+
+    async def queued(_, owner_id, run_id, payload, settings):
+        async with world.sessions() as db:
+            try:
+                await started(None, None, None, None, db, run_id=run_id)
+            except autopilot.HTTPException as exc:
+                phases.append(exc.status_code)
+
+    monkeypatch.setattr(autopilot, "_service", lambda _: Service())
+    monkeypatch.setattr(autopilot, "_require_owned_job", AsyncMock(return_value=job))
+    monkeypatch.setattr(autopilot, "_discover_autopilot_target", started)
+    monkeypatch.setattr(autopilot, "_execute_queued_suite", queued)
+    monkeypatch.setattr(autopilot_stop, "AsyncSessionLocal", world.sessions)
+
+    response = await world.client.post(f"/api/v1/autopilot/{job_id}/{operation}", json={
+        "provider": "playwright", "target_kind": "web", "target_url": "https://example.com",
+    })
+
+    if operation == "discover":
+        assert (response.status_code, phases) == (418, ["failed"])
+    else:
+        assert (response.status_code, phases) == (202, ["failed", 418])
 
 
 async def test_a_working_discovery_stays_alive_while_it_is_stopping(world, monkeypatch):

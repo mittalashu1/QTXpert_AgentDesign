@@ -330,6 +330,16 @@ def _ensure_runtime_operation_available(
         )
 
 
+async def _close_lost_phase(service: AutopilotPrototypeService, job: dict[str, Any], *, lost: bool) -> None:
+    """End a phase whose worker was lost, once the new operation is saved.
+
+    Saving the new operation refreshes the record, which would otherwise make
+    the lost phase look active again and refuse the operation it belongs to.
+    """
+    if lost:
+        await service.update_job(job["job_id"], phase="failed")
+
+
 def _build_resumed_full_uat_suite_request(request: AutopilotDiscoveryRequest) -> AutopilotSuiteRequest:
     """Convert approved discovery settings into a full-UAT suite request.
 
@@ -6053,6 +6063,7 @@ async def resume_autopilot_checkpoint(
                 detail="Full UAT continuation is not enabled for this exact allowlisted app package.",
             )
     _ensure_runtime_operation_available(job, record, "resume the checkpoint")
+    lost_phase = phase_for_job(job) in {"running", "exploring"} and _device_worker_was_lost(job, record)
     try:
         analysis = await service.load_analysis(job_id)
     except FileNotFoundError as exc:
@@ -6139,6 +6150,7 @@ async def resume_autopilot_checkpoint(
         record.stop_requested = False
         record.activity_detail = None
         await db.commit()
+    await _close_lost_phase(service, job, lost=lost_phase)
     await service.update_job(
         job_id,
         status="analyzing",
@@ -6186,6 +6198,7 @@ async def run_autopilot_discovery(
         AutopilotJob.job_id == job_id, AutopilotJob.owner_id == user.id,
     ).with_for_update())
     _ensure_runtime_operation_available(job, record, "start Runtime Discovery")
+    lost_phase = phase_for_job(job) in {"running", "exploring"} and _device_worker_was_lost(job, record)
     if has_runtime_inputs and record is None:
         raise HTTPException(status_code=503, detail="Secure Test Data storage is unavailable. Try again when storage is online.")
     if record is not None:
@@ -6196,6 +6209,7 @@ async def run_autopilot_discovery(
         payload = AutopilotDiscoveryRequest.model_validate(payload.model_dump())
     elif record is not None:
         await db.commit()
+    await _close_lost_phase(service, job, lost=lost_phase)
     if payload.full_uat_exploration:
         settings = await _settings_for_job(db, settings, record)
     async with watch_stop_request(job_id, enabled=record is not None):
@@ -7592,6 +7606,7 @@ async def start_autopilot_suite(
     if current and current.status in {"queued", "running"}:
         return current
     _ensure_runtime_operation_available(job, record, "start case execution")
+    lost_phase = phase_for_job(job) in {"running", "exploring"} and _device_worker_was_lost(job, record)
     if current and current.status == "failed" and current.error:
         await save_suite_iteration(db, job_id, current.run_id, "failed", error=current.error)
     record.stop_requested = False
@@ -7605,6 +7620,7 @@ async def start_autopilot_suite(
     record.suite_run = run.model_dump(mode="json")
     db.add(queued_suite_iteration(job_id, run.run_id, payload))
     await db.commit()
+    await _close_lost_phase(service, job, lost=lost_phase)
     _ACTIVE_SUITE_RUNS.add(run.run_id)
     execution = AutopilotSuiteRequest.model_validate(payload.model_dump())
     background_tasks.add_task(_execute_queued_suite, job_id, owner_id, run.run_id, execution, settings)

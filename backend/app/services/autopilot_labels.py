@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from typing import Iterable
+from urllib.parse import parse_qsl, unquote, urlparse
 
 from app.schemas.autopilot import DiscoveredControl, DiscoveredScreen
 
@@ -83,6 +84,38 @@ def _web_page_evidence(screen: DiscoveredScreen) -> list[str]:
 
 def _is_web_page(screen: DiscoveredScreen) -> bool:
     return bool(screen.url and any(control.class_name in _HTML_TAGS for control in screen.controls))
+
+
+def field_label_from_name(name: str, input_type: str = "") -> str:
+    """Turn a field's technical name, such as ``loginusername``, into words."""
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", _clean(name))
+    words = re.sub(r"[_\-.\[\]]+", " ", words).strip()
+    compact = words.replace(" ", "").casefold()
+    if input_type == "password" and "password" in compact and " " not in words:
+        return "Password"
+    if re.fullmatch(r"(?:log|login|sign|signin|signup|auth)user(?:name|id)?", compact):
+        return "Username"
+    return words[:1].upper() + words[1:]
+
+
+def distinct_page_title(headings: Iterable[str], url: str, taken: Iterable[str]) -> str | None:
+    """Name one of several pages that share a title: its heading, else its address."""
+    used = {_normalized(item) for item in taken}
+    for heading in headings:
+        if _meaningful(heading) and _normalized(heading) not in used:
+            return _clean(heading, limit=80)
+    parts = urlparse(url)
+    words = re.sub(r"\.[a-z]{2,5}$", "", unquote(parts.path).rstrip("/").rsplit("/", 1)[-1], flags=re.I)
+    words = _clean(re.sub(r"[_\-+.]+", " ", words), limit=60)
+    if not words or words.casefold() == "index":
+        return None
+    # A short value, such as a product number, tells two pages of one kind apart.
+    values = [value for _, value in parse_qsl(parts.query) if re.fullmatch(r"[A-Za-z0-9 ]{1,12}", value)]
+    for name in (words, " ".join([words, *values[:2]])):
+        name = name[:1].upper() + name[1:]
+        if _meaningful(name) and _normalized(name) not in used:
+            return name
+    return None
 
 
 def observed_journey_label(screen: DiscoveredScreen, index: int = 1) -> str:
