@@ -139,8 +139,7 @@ class _CaseGuard:
     async def _watch(self) -> None:
         started = time.perf_counter()
         stop_seen: Optional[float] = None
-        while self.reason is None:
-            await asyncio.sleep(0.25)
+        while True:
             now = time.perf_counter()
             if stop_seen is None and stop_requested():
                 stop_seen = now
@@ -151,11 +150,15 @@ class _CaseGuard:
                 self.reason = "The run was stopped before this case was checked."
             elif now - started >= _CASE_SECONDS:
                 self.reason = "The page stopped responding, so this case was not checked."
-        if self.context is not None:
-            await _close_quietly(self.context.close())
+            if self.reason is not None:
+                break
+            await asyncio.sleep(0.25)
+        while self.context is None:
+            await asyncio.sleep(0.05)
+        await _close_quietly(self.context.close())
 
     async def finish(self) -> None:
-        if self.reason is None:
+        if self.reason is None or self.context is None:
             self._task.cancel()
         await asyncio.wait({self._task})
 
@@ -1765,6 +1768,11 @@ class AutopilotWebService:
                     # rejected at interaction time.
                     escaped_text = text.replace("\\", "\\\\").replace('"', '\\"')[:120]
                     locator_value = f'{tag}:has-text("{escaped_text}")'
+                    if len(text) <= 120 and await page.locator(locator_value).count() > 1:
+                        # "Item 1" is also part of "Item 10".
+                        exact = f'{tag}:text-is("{escaped_text}")'
+                        if await page.locator(exact).count() == 1:
+                            locator_value = exact
                     locator_confidence = 0.82
                 else:
                     locator_value = f"{tag}"

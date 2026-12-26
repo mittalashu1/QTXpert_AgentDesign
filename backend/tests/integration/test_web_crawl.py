@@ -126,6 +126,15 @@ async def test_pages_are_named_after_themselves_and_not_after_the_menu(crawl, sh
     assert account.page_label == "Authentication"
 
 
+async def test_a_link_whose_name_starts_another_links_name_is_still_found(crawl, shop, monkeypatch):
+    monkeypatch.setitem(PAGES, "/", "<title>Shop</title><a href=/about>Item 1</a><a href=/cart>Item 10</a>")
+
+    discovery = await crawl(shop)
+
+    home = next(screen for screen in discovery.screens if screen.title == "Shop" and len(screen.controls) == 2)
+    assert [control.locators[0].value for control in home.controls] == ['a:text-is("Item 1")', 'a:has-text("Item 10")']
+
+
 async def test_a_very_long_page_is_captured_without_rendering_all_of_it(crawl, shop, monkeypatch):
     monkeypatch.setitem(PAGES, "/", "<title>Long</title><h1>Long</h1><div style=height:20000px></div>")
 
