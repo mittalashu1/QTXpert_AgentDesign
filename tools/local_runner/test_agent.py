@@ -387,6 +387,62 @@ class LocalRunnerProtocolTests(unittest.TestCase):
             _download_artifact(client, credentials, job, "lease", path)
             self.assertEqual(path.read_bytes(), content)
 
+    def _start_session(self, *, devices, prepare=None, appium=None):
+        """Deliver one newSession command and return the messages the server would receive."""
+        commands = iter([{"command_id": "start", "name": "newSession", "params": {}}, None])
+        replies = []
+
+        def relay(request):
+            if request.url.path.endswith("/next"):
+                command = next(commands)
+                return httpx.Response(200, json=command) if command else httpx.Response(409)
+            replies.append(json.loads(json.loads(request.content)["response_json"]))
+            return httpx.Response(204)
+
+        def prepare_apk(_client, _url, _headers, destination, _digest):
+            if prepare:
+                raise prepare
+            destination.write_bytes(b"apk")
+
+        manifest = {
+            "session_id": "session", "device_name": "usb-device",
+            "package_name": "com.example.app", "app_sha256": "a" * 64,
+        }
+        with httpx.Client(transport=httpx.MockTransport(relay)) as client, patch(
+            "autopilot_android.time.sleep",
+        ), patch.object(AndroidSession, "_start", side_effect=appium, return_value={"value": {}}):
+            run_session(
+                client, "https://design.example/autopilot", {}, manifest, "http://127.0.0.1:4723",
+                MagicMock(side_effect=devices), prepare_apk, adb="adb",
+            )
+        return replies
+
+    def test_each_session_start_fault_has_its_own_message(self):
+        ready = [["usb-device"]]
+        for expected, options in {
+            "The phone is not reachable": {"devices": [[], [], []]},
+            "could not download the app": {"devices": ready, "prepare": httpx.ReadError("lost")},
+            "Appium is not running": {"devices": ready, "appium": httpx.ConnectError("refused")},
+            "did not install or open the app in time": {"devices": ready, "appium": httpx.ReadTimeout("slow")},
+        }.items():
+            with self.subTest(expected):
+                (reply,) = self._start_session(**options)
+                self.assertIn(expected, reply["interrupted"])
+
+    def test_session_starts_when_the_phone_reappears(self):
+        self.assertEqual(self._start_session(devices=[[], ["usb-device"]]), [{"value": {}}])
+
+    def test_autopilot_application_download_is_retried(self):
+        content = b"complete application"
+        replies = iter([httpx.Response(502), httpx.Response(200, content=content)])
+        with httpx.Client(transport=httpx.MockTransport(lambda _: next(replies))) as client, \
+                tempfile.TemporaryDirectory() as temp, patch("agent.time.sleep"):
+            path = Path(temp) / "app.apk"
+            _prepare_autopilot_apk(
+                client, "https://design.example/artifact", {}, path, hashlib.sha256(content).hexdigest(), local_apk=None,
+            )
+            self.assertEqual(path.read_bytes(), content)
+
     def test_lost_device_blocks_tests_instead_of_reporting_product_failures(self):
         from selenium.common.exceptions import NoSuchElementException, WebDriverException
         for reported in ("socket hang up", "adb: device 'R58N12ABCDE' not found"):

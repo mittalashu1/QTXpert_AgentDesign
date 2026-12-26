@@ -1,3 +1,4 @@
+import os
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
@@ -11,7 +12,7 @@ router = APIRouter(tags=["health"])
 @router.get("/health/live")
 async def health_live():
     """Return a dependency-free liveness response for the process probe."""
-    return {"status": "ok"}
+    return {"status": "ok", "version": os.environ.get("RENDER_GIT_COMMIT", "")[:7] or None}
 
 
 

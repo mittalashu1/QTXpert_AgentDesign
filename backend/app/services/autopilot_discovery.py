@@ -2280,12 +2280,14 @@ class AutopilotDiscoveryService:
             )
             error = provider_interruption or (payload.get("target_identity_reason") if target_ready is False else None)
         except Exception as exc:
+            # Device messages are written for the person, so show them as they are.
+            reason = str(exc) if isinstance(exc, LocalDeviceUnavailable) else f"{type(exc).__name__}: {exc}"
             payload = {
                 "screens": [], "transitions": [], "actions_attempted": 0,
                 "stop_reason": "Discovery could not start or complete", "warnings": [],
                 "target_ready": False,
                 "interactive_surface_ready": False,
-                "target_identity_reason": f"{type(exc).__name__}: {exc}"[:1200],
+                "target_identity_reason": reason[:1200],
             }
             status = "blocked" if isinstance(exc, LocalDeviceUnavailable) or self.prototype._looks_like_connector_problem(exc) else "failed"
             error = payload["target_identity_reason"]
