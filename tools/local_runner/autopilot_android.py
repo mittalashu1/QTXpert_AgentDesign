@@ -76,7 +76,7 @@ class RunnerNotReady(RuntimeError):
     """A session could not start. The message is shown to the person in QTXpert."""
 
 
-def _prepare_session(client, url, headers, session, ready_devices, prepare_apk) -> None:
+def _prepare_session(client, url, headers, session, ready_devices, prepare_apk, version_code=None) -> None:
     for delay in (2, 4, None):
         if session.device in ready_devices():
             break
@@ -85,6 +85,13 @@ def _prepare_session(client, url, headers, session, ready_devices, prepare_apk) 
                 "The phone is not reachable from the laptop. Reconnect it, unlock it and allow USB debugging, then run again."
             )
         time.sleep(delay)
+    installed = session.installed_version_code()
+    if installed is not None and str(version_code or "").isdecimal() and installed > int(version_code):
+        raise RunnerNotReady(
+            f"The phone has a newer build ({installed}) than the one selected ({version_code}). Installing the older "
+            "build would remove the newer one and its app data. Select the newer build in QTXpert, or uninstall "
+            "the app from the phone first, then run again."
+        )
     try:
         prepare_apk(client, url, headers, session.apk, session.digest)
     except (httpx.HTTPError, OSError, RuntimeError) as exc:
@@ -121,6 +128,19 @@ class AndroidSession:
         self.session_id: str | None = None
         if not PACKAGE.fullmatch(self.package) or not ID.fullmatch(self.device):
             raise ValueError("The APK package or selected device is invalid.")
+
+    def installed_version_code(self) -> int | None:
+        """The build number on the phone, or None when the app is missing or cannot be read."""
+        command = [self.adb, "-s", self.device, "shell", "dumpsys", "package", self.package]
+        try:
+            output = subprocess.run(
+                command, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=15,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        # A preinstalled app is also listed under hidden packages. The first entry is the active one.
+        found = re.search(rf"Package \[{re.escape(self.package)}\].*?\bversionCode=(\d+)", output, re.S)
+        return int(found[1]) if found else None
 
     def _has_selected_apk(self) -> bool:
         """Only skip installation when the standalone installed APK matches the repository bytes."""
@@ -331,6 +351,7 @@ def run_session(client, base_url, headers, manifest, appium_url, ready_devices, 
                         if command["name"] == "newSession" and not apk.is_file():
                             _prepare_session(
                                 client, f"{session_url}/artifact", headers, session, ready_devices, prepare_apk,
+                                command["params"].get("app_version_code"),
                             )
                         result = session.execute(command["name"], command["params"])
                         if len(json.dumps(result)) > 7_900_000:

@@ -43,6 +43,7 @@ class LocalAndroidTarget:
     device_name: str
     package_name: str
     sha256: str
+    version_code: str | None = None
 
 
 def now() -> datetime:
@@ -181,6 +182,9 @@ class LocalAutopilotTransport:
             if self.interruption:
                 raise LocalDeviceUnavailable(self.interruption)
             command_id = uuid4()
+            if command == "newSession":
+                # The runner compares it with the installed build before replacing it.
+                params = {**params, "app_version_code": self.target.version_code}
             payload = pack(self.settings, {"name": command, "params": params})
             for attempt in range(3):
                 try:

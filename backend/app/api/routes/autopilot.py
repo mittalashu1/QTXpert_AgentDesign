@@ -1335,6 +1335,7 @@ def _local_autopilot_options(
         device_name=request.device_name,
         package_name=analysis.package_name,
         sha256=analysis.sha256,
+        version_code=analysis.version_code,
     )}
 
 

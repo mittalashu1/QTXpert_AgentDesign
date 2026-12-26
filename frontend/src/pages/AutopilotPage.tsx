@@ -2609,13 +2609,13 @@ export default function AutopilotPage() {
       if (err instanceof AutopilotRequestUnconfirmed || isTemporaryAutopilotError(err)) {
         resumedDiscovery.current = { jobId, requestId: err instanceof AutopilotRequestUnconfirmed ? err.requestId : undefined };
         if (err instanceof AutopilotRequestUnconfirmed) setContextNotice(err.message);
-        void queryClient.invalidateQueries({ queryKey: ["autopilot-activity", selectedProjectId] });
       } else {
         setDiscoveryError(readableError(err, "Runtime discovery failed"));
       }
     } finally {
       stopKeepalive();
       clearReconnecting("discovery");
+      void queryClient.invalidateQueries({ queryKey: ["autopilot-activity", discoveringProjectId] });
       setDiscoveryBusy(false);
     }
   };
@@ -3467,7 +3467,7 @@ export default function AutopilotPage() {
             onChange={(event) => setSaveInitialInputsForReuse(event.target.checked)} />} label="Save other inputs to Test Data" />
           <Button size="small" onClick={resetToDefaultBrief} disabled={deviceWorkBusy || contextBusy}>Reset brief</Button>
           {analysis && <Button size="small" disabled={deviceWorkBusy || !selectedProjectId || Boolean(startAnalysisIssue)}
-            onClick={startRerun}>Reanalyze build</Button>}
+            onClick={startRerun}>{activeTargetKind === "web" ? "Reanalyze and explore website" : "Reanalyze and explore app on device"}</Button>}
         </Stack>
         {contextScope && <Typography variant="body2" color="text.secondary" sx={{ mt: .75 }}>{contextScope.summary}</Typography>}
         <TextField select fullWidth size="small" label="Domain profile" value={selectedProfile.id}

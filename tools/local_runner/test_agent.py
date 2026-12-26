@@ -387,9 +387,9 @@ class LocalRunnerProtocolTests(unittest.TestCase):
             _download_artifact(client, credentials, job, "lease", path)
             self.assertEqual(path.read_bytes(), content)
 
-    def _start_session(self, *, devices, prepare=None, appium=None):
+    def _start_session(self, *, devices, prepare=None, appium=None, selected=None, on_phone=None):
         """Deliver one newSession command and return the messages the server would receive."""
-        commands = iter([{"command_id": "start", "name": "newSession", "params": {}}, None])
+        commands = iter([{"command_id": "start", "name": "newSession", "params": {"app_version_code": selected}}, None])
         replies = []
 
         def relay(request):
@@ -408,9 +408,13 @@ class LocalRunnerProtocolTests(unittest.TestCase):
             "session_id": "session", "device_name": "usb-device",
             "package_name": "com.example.app", "app_sha256": "a" * 64,
         }
+        found = MagicMock(stdout=on_phone and (
+            f"Packages:\n  Package [com.example.app] (1a2b3c):\n    versionCode={on_phone} minSdk=24 targetSdk=34\n"
+            "Hidden system packages:\n  Package [com.example.app] (4d5e6f):\n    versionCode=1 minSdk=24\n"
+        ) or "Unable to find package: com.example.app")
         with httpx.Client(transport=httpx.MockTransport(relay)) as client, patch(
             "autopilot_android.time.sleep",
-        ), patch.object(AndroidSession, "_start", side_effect=appium, return_value={"value": {}}):
+        ), patch("autopilot_android.subprocess.run", return_value=found), patch.object(AndroidSession, "_start", side_effect=appium, return_value={"value": {}}):
             run_session(
                 client, "https://design.example/autopilot", {}, manifest, "http://127.0.0.1:4723",
                 MagicMock(side_effect=devices), prepare_apk, adb="adb",
@@ -431,6 +435,14 @@ class LocalRunnerProtocolTests(unittest.TestCase):
 
     def test_session_starts_when_the_phone_reappears(self):
         self.assertEqual(self._start_session(devices=[[], ["usb-device"]]), [{"value": {}}])
+
+    def test_an_older_build_never_replaces_a_newer_one_on_the_phone(self):
+        ready = [["usb-device"]]
+        (reply,) = self._start_session(devices=ready, selected="380", on_phone="404", prepare=AssertionError("no download"))
+        self.assertIn("newer build (404) than the one selected (380)", reply["interrupted"])
+        for selected, on_phone in (("404", "404"), ("405", "404"), ("380", None), (None, "404")):
+            with self.subTest(selected=selected, on_phone=on_phone):
+                self.assertEqual(self._start_session(devices=ready, selected=selected, on_phone=on_phone), [{"value": {}}])
 
     def test_autopilot_application_download_is_retried(self):
         content = b"complete application"
