@@ -216,7 +216,7 @@ function observedModuleName(screen: DiscoveredScreen) {
 }
 
 type RuntimePrompt = {
-  prompt_id: string; kind: string; title?: string | null; observation_ref?: string | null;
+  prompt_id: string; kind: string; title?: string | null; message?: string | null; observation_ref?: string | null;
   choices: Array<{
     key: string; label: string; decision: "allow" | "deny" | "other";
     outcome_status: "observed" | "planned" | "unavailable"; resulting_screen_id?: string | null;
@@ -1187,6 +1187,7 @@ export default function AutopilotPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedJobId = searchParams.get("job") || "";
   const requestedRunId = searchParams.get("run") || "";
+  const jobAlreadyShown = useRef("");
   const queryClient = useQueryClient();
   const { selectedProjectId, selectedProject } = useSelectedProject();
   const { data: workspaceActivity } = useQuery({
@@ -1677,7 +1678,18 @@ export default function AutopilotPage() {
     throw new Error("Analysis is still running after 20 minutes. The job is saved; retry status shortly.");
   }, [applyJob, clearReconnecting]);
 
+  // A reload opens the job in the address, so point it at the analysis that
+  // just started. The page already shows that job and must not restore it.
+  const showJobInAddress = (jobId: string) => {
+    if (jobId === requestedJobId) return;
+    jobAlreadyShown.current = jobId;
+    setSearchParams({ job: jobId }, { replace: true });
+  };
+
   useEffect(() => {
+    const alreadyShown = requestedJobId !== "" && jobAlreadyShown.current === requestedJobId;
+    jobAlreadyShown.current = "";
+    if (alreadyShown) return undefined;
     let active = true;
     let retryTimer: number | undefined;
     const reconnecting = () => { if (active) setReconnectingStage("restore"); };
@@ -2187,6 +2199,7 @@ export default function AutopilotPage() {
       }
       setUploadProgress(null);
       applyJob(job);
+      showJobInAddress(job.job_id);
       void queryClient.invalidateQueries({ queryKey: ["autopilot-activity", selectedProjectId] });
       const completed = await pollAnalysis(job.job_id);
       await Promise.all([
@@ -2981,6 +2994,7 @@ export default function AutopilotPage() {
       // is being persisted/polled. The new result replaces it atomically.
       setDiscovery(null); setAutomation(null); setSuite(null);
       applyJob(job);
+      showJobInAddress(job.job_id);
       void queryClient.invalidateQueries({ queryKey: ["autopilot-activity", selectedProjectId] });
       const completed = await pollAnalysis(job.job_id);
       await Promise.all([
@@ -4052,7 +4066,7 @@ export default function AutopilotPage() {
             {discovery && <><Grid container spacing={1.5} sx={{ mt: 1 }}>{[["Controls", discovery.control_count], ["Replayable controls", discovery.safe_control_count], ["Blocked", discovery.blocked_control_count], ["Actions", discovery.actions_attempted]].map(([label, value]) => <Grid item xs={6} sm={4} md key={String(label)}><Button fullWidth onClick={() => scrollToSection(label === "Screens" ? "autopilot-runtime-screens" : "autopilot-runtime-controls")} disabled={label === "Screens" ? discovery.screens.length === 0 : discoveredRows.length === 0} title={`Open discovered ${String(label).toLowerCase()}`} sx={{ p: 1.25, minHeight: 62, bgcolor: "action.hover", borderRadius: 2, display: "flex", flexDirection: "column", alignItems: "flex-start", textTransform: "none", color: "text.primary", "&:hover .autopilot-metric-value": { textDecoration: "underline" } }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography className="autopilot-metric-value" variant="h6" fontWeight={800}>{value}</Typography></Button></Grid>)}</Grid><Alert severity={discovery.status === "completed" ? "success" : discovery.status === "blocked" ? "warning" : discovery.status === "failed" ? "error" : "info"} sx={{ mt: 2 }}>Discovery: <b>{discovery.status.toUpperCase()}</b> · {discovery.stop_reason}{discovery.error ? ` · ${discovery.error}` : ""}</Alert>{discovery.target_ready === false && <Alert severity="warning" sx={{ mt: 1.25 }}><b>Target not attached.</b> The provider did not expose the uploaded application, so no new coverage was generated. {discovery.target_identity_reason || discovery.error || "Check the app package/activity or the device session and retry."}</Alert>}{discovery.target_ready === true && discovery.interactive_surface_ready === false && <Alert severity="warning" action={<Button color="inherit" size="small" disabled={discoveryBusy} onClick={() => void runDiscovery()}>Retry discovery</Button>} sx={{ mt: 1.25 }}><b>Operator checkpoint.</b> {discovery.checkpoint_message || "The app is attached but has not reached an interactive page. Check the app startup/device state, then retry. No functional journeys were inferred."}</Alert>}{discovery.last_attempt_status && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: .75 }}>The previous evidence map is retained. Latest Runtime Discovery attempt: {discovery.last_attempt_status}{discovery.last_attempt_reason ? ` · ${discovery.last_attempt_reason}` : ""}</Typography>}{(discovery.runtime_prompts || []).length > 0 && <Alert severity="info" sx={{ mt: 1.25 }}>
               <b>Observed prompt branches.</b>{" "}
               {(discovery.runtime_prompts || []).map((prompt) =>
-                `${prompt.title || prompt.kind}: ${prompt.choices.map((choice) => `${choice.label} (${choice.outcome_status})`).join(", ") || "no deterministic choices captured"}`
+                `${prompt.title || prompt.kind}${prompt.message ? ` “${prompt.message}”` : ""}: ${prompt.choices.map((choice) => `${choice.label} (${choice.outcome_status})`).join(", ") || "no deterministic choices captured"}`
               ).join(" · ")} Separate allow/deny cases are added to the test plan; only outcomes actually traversed are marked observed.
             </Alert>}{(discovery.screens.length > 0 || (discovery.last_attempt_screens || []).length > 0) && <ResultDisclosure id="autopilot-runtime-screens" title="Screenshots" meta="View captured screens">
                 {discovery.screens.length > 0 && <Grid container spacing={1.5} sx={{ mt: .25 }}>{discovery.screens.map((screen) => <Grid item xs={12} sm={6} lg={4} key={screen.screen_id}><RuntimeScreenPreview screen={screen} /></Grid>)}</Grid>}

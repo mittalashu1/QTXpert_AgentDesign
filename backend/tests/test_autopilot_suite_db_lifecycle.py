@@ -14,7 +14,7 @@ from app.api.routes.autopilot import _run_suite_without_db_connection, _run_with
 from app.config import Settings
 from app.database.models.autopilot_job import AutopilotJob
 from app.database.models.autopilot_suite_iteration import AutopilotSuiteIteration
-from app.schemas.autopilot import AutopilotDiscoveryResult, AutopilotInputRequest, AutopilotSuiteRequest, AutopilotSuiteResult, DiscoveredScreen
+from app.schemas.autopilot import AutopilotDiscoveryResult, AutopilotInputRequest, AutopilotSuiteRequest, AutopilotSuiteResult, DiscoveredControl, DiscoveredScreen
 from app.services.autopilot_input_store import _fernet
 from app.services.autopilot_suite_history import (
     get_suite_iteration,
@@ -481,6 +481,122 @@ async def test_queued_crawl_reports_a_lost_phone_instead_of_asking_for_sign_in(m
         await run
     assert not isinstance(stopped.value, autopilot.AutopilotSignInRequired)
     assert discover.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transactions, allowed, expected", [
+    (True, True, True), (True, False, False), (False, True, False),
+])
+async def test_transaction_run_lets_the_crawl_accept_app_confirmations(monkeypatch, transactions, allowed, expected):
+    user = SimpleNamespace(id=uuid4())
+    db = SimpleNamespace(get=AsyncMock(return_value=user))
+    found = AutopilotDiscoveryResult(
+        job_id="job", status="completed", provider="local_runner", target_kind="android", device_name="usb",
+        started_at="", finished_at="", duration_seconds=1, target_ready=True, interactive_surface_ready=True,
+        screens=[DiscoveredScreen(screen_id="screen-001", fingerprint="fixture", title="Fixture")],
+    )
+    discover = AsyncMock(return_value=found)
+    monkeypatch.setattr(autopilot, "_service", lambda _: SimpleNamespace(
+        load_job=AsyncMock(return_value={"phase": "ready"}),
+        load_analysis=AsyncMock(return_value=SimpleNamespace(package_name="com.qtx.demo")),
+    ))
+    monkeypatch.setattr(autopilot, "_safe_job_record", AsyncMock(return_value=None))
+    monkeypatch.setattr(autopilot, "_discover_autopilot_target", discover)
+    settings = Settings(
+        AUTOPILOT_FULL_UAT_SANDBOX_VERIFIED=True,
+        AUTOPILOT_FULL_UAT_TARGET_ALLOWLIST="android:com.qtx.demo" if allowed else "android:com.other.demo",
+    )
+    request = AutopilotSuiteRequest(
+        run_all_eligible=True, discover_first=True, provider="local_runner",
+        include_transaction_submissions=transactions, confirm_isolated_uat=transactions,
+    )
+
+    await autopilot._discover_for_queued_suite("job", user.id, "run-id", request, settings, db)
+
+    assert discover.await_args.args[1].full_uat_exploration is expected
+    assert discover.await_args.args[1].confirm_isolated_uat is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_reason, public_screen, continues", [
+    ("The observed sign-in form stayed unchanged after bounded submission.", True, True),
+    ("The observed sign-in form stayed unchanged after bounded submission.", False, False),
+    ("Authentication checkpoint detected. Provide the observed sign-in input needed to continue: Password.", True, False),
+    ("The app rejected the saved UAT sign-in details.", True, False),
+])
+async def test_failed_sign_in_still_runs_the_cases_that_need_no_account(monkeypatch, stop_reason, public_screen, continues):
+    user = SimpleNamespace(id=uuid4())
+    db = SimpleNamespace(get=AsyncMock(return_value=user))
+    form = DiscoveredScreen(screen_id="screen-002", fingerprint="form", title="Login", controls=[DiscoveredControl(
+        control_id="password", semantic_label="Password", class_name="android.widget.EditText",
+        input_capable=True, input_kind="credential",
+    )])
+    screens = [form, DiscoveredScreen(screen_id="screen-001", fingerprint="public", title="Welcome")]
+    failed = AutopilotDiscoveryResult(
+        job_id="job", status="partial", provider="local_runner", target_kind="android", device_name="usb",
+        started_at="", finished_at="", duration_seconds=1, target_ready=True, interactive_surface_ready=True,
+        authenticated_surface_observed=False, stop_reason=stop_reason, can_continue=True, exploration_cursor="next",
+        screens=screens if public_screen else screens[:1],
+        input_requests=[AutopilotInputRequest(
+            key="password", label="Password", category="credential", reason="Sign-in observed", input_hint="password",
+        )],
+    )
+    discover = AsyncMock(return_value=failed)
+    monkeypatch.setattr(autopilot, "_service", lambda _: SimpleNamespace(load_job=AsyncMock(return_value={"phase": "ready"})))
+    monkeypatch.setattr(autopilot, "_safe_job_record", AsyncMock(return_value=None))
+    monkeypatch.setattr(autopilot, "_discover_autopilot_target", discover)
+    request = AutopilotSuiteRequest(run_all_eligible=True, discover_first=True, provider="local_runner")
+
+    run = autopilot._discover_for_queued_suite("job", user.id, "run-id", request, Settings(), db)
+    if continues:
+        execution, _ = await run
+        assert execution.skip_sign_in is True
+        assert request.skip_sign_in is False
+    else:
+        with pytest.raises(autopilot.AutopilotSignInRequired):
+            await run
+    # The same sign-in is never sent twice.
+    assert discover.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cases_ran", [True, False])
+async def test_run_without_sign_in_still_asks_for_the_sign_in(monkeypatch, cases_ran):
+    run_id = str(uuid4())
+    record = SimpleNamespace(
+        suite_run={"run_id": run_id, "status": "queued", "updated_at": datetime.now(timezone.utc).isoformat()},
+        stop_requested=False, suite_execution=None,
+    )
+    db = SimpleNamespace(
+        scalar=AsyncMock(return_value=record), commit=AsyncMock(), get=AsyncMock(return_value=SimpleNamespace(id=uuid4())),
+    )
+
+    @asynccontextmanager
+    async def session():
+        yield db
+
+    request = AutopilotSuiteRequest(discover_first=True)
+    public = AutopilotSuiteResult(
+        job_id="job", provider="local_runner", status="passed", started_at="", finished_at="",
+        duration_seconds=1, device_name="usb", executed_count=3, passed_count=3,
+    )
+    monkeypatch.setattr(autopilot, "AsyncSessionLocal", session)
+    monkeypatch.setattr(autopilot, "_safe_job_record", AsyncMock(return_value=record))
+    monkeypatch.setattr(autopilot, "_discover_for_queued_suite", AsyncMock(
+        return_value=(request.model_copy(update={"skip_sign_in": True}), None),
+    ))
+    monkeypatch.setattr(autopilot, "_execute_autopilot_suite", AsyncMock(
+        **({"return_value": public} if cases_ran else {"side_effect": HTTPException(409, "No case is ready.")}),
+    ))
+    monkeypatch.setattr(autopilot, "save_suite_iteration", AsyncMock())
+
+    await autopilot._run_queued_suite("job", uuid4(), run_id, request, None)
+
+    assert record.suite_run["status"] == "waiting_for_input"
+    assert "Sign-in could not be verified" in record.suite_run["error"]
+    if cases_ran:
+        assert record.suite_execution["passed_count"] == 3
+        assert record.suite_execution["sign_in_required"] is True
 
 
 class _SessionStub:

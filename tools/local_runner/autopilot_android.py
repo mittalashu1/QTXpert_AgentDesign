@@ -76,6 +76,31 @@ class RunnerNotReady(RuntimeError):
     """A session could not start. The message is shown to the person in QTXpert."""
 
 
+def installed_version_code(adb: str, device: str, package: str) -> int | None:
+    """The build number on the phone, or None when the app is missing or cannot be read."""
+    if not PACKAGE.fullmatch(package or "") or not ID.fullmatch(device or ""):
+        return None
+    command = [adb, "-s", device, "shell", "dumpsys", "package", package]
+    try:
+        output = subprocess.run(
+            command, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=15,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # A preinstalled app is also listed under hidden packages. The first entry is the active one.
+    found = re.search(rf"Package \[{re.escape(package)}\].*?\bversionCode=(\d+)", output, re.S)
+    return int(found[1]) if found else None
+
+
+def refuse_older_build(installed: int | None, selected) -> None:
+    if installed is not None and str(selected or "").isdecimal() and installed > int(selected):
+        raise RunnerNotReady(
+            f"The phone has a newer build ({installed}) than the one selected ({selected}). Installing the older "
+            "build would remove the newer one and its app data. Select the newer build in QTXpert, or uninstall "
+            "the app from the phone first, then run again."
+        )
+
+
 def _prepare_session(client, url, headers, session, ready_devices, prepare_apk, version_code=None) -> None:
     for delay in (2, 4, None):
         if session.device in ready_devices():
@@ -85,13 +110,7 @@ def _prepare_session(client, url, headers, session, ready_devices, prepare_apk, 
                 "The phone is not reachable from the laptop. Reconnect it, unlock it and allow USB debugging, then run again."
             )
         time.sleep(delay)
-    installed = session.installed_version_code()
-    if installed is not None and str(version_code or "").isdecimal() and installed > int(version_code):
-        raise RunnerNotReady(
-            f"The phone has a newer build ({installed}) than the one selected ({version_code}). Installing the older "
-            "build would remove the newer one and its app data. Select the newer build in QTXpert, or uninstall "
-            "the app from the phone first, then run again."
-        )
+    refuse_older_build(session.installed_version_code(), version_code)
     try:
         prepare_apk(client, url, headers, session.apk, session.digest)
     except (httpx.HTTPError, OSError, RuntimeError) as exc:
@@ -130,17 +149,7 @@ class AndroidSession:
             raise ValueError("The APK package or selected device is invalid.")
 
     def installed_version_code(self) -> int | None:
-        """The build number on the phone, or None when the app is missing or cannot be read."""
-        command = [self.adb, "-s", self.device, "shell", "dumpsys", "package", self.package]
-        try:
-            output = subprocess.run(
-                command, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=15,
-            ).stdout
-        except (OSError, subprocess.SubprocessError):
-            return None
-        # A preinstalled app is also listed under hidden packages. The first entry is the active one.
-        found = re.search(rf"Package \[{re.escape(self.package)}\].*?\bversionCode=(\d+)", output, re.S)
-        return int(found[1]) if found else None
+        return installed_version_code(self.adb, self.device, self.package)
 
     def _has_selected_apk(self) -> bool:
         """Only skip installation when the standalone installed APK matches the repository bytes."""
