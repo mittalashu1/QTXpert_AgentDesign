@@ -59,6 +59,11 @@ def field_probe_value(control: DiscoveredControl, *, invalid: bool = False, uppe
             return None
     if upper:
         return None
+    if invalid and control.class_name in {"input", "textarea"} and kind in {"", "text", "test_data", "tel", "search"} and (
+        "pattern" not in constraints and max_text_length(control) is None and "minlength" not in constraints
+    ):
+        # A browser checks such a field only when its form is sent.
+        return None
     if kind == "email" or re.search(r"\be ?mail\b", name):
         return "not-an-email" if invalid else "qa@example.test"
     if kind == "url" or re.search(r"\b(?:url|website)\b", name):

@@ -50,7 +50,8 @@ def _report_evidence_assets(
     """
 
     assets: list[AutopilotReportEvidenceAsset] = []
-    seen: set[str] = set()
+    # Cases that looked at the same page share one stored copy.
+    seen: set[tuple[str, str]] = set()
 
     def add(
         raw: object,
@@ -69,9 +70,9 @@ def _report_evidence_assets(
         except (TypeError, ValueError, AttributeError):
             return
         key = str(asset_id)
-        if key in seen:
+        if (key, str(test_id or "")) in seen or not test_id and any(key == other for other, _ in seen):
             return
-        seen.add(key)
+        seen.add((key, str(test_id or "")))
         normalized_kind = str(kind or "other")
         if normalized_kind not in {"screenshot", "page_source", "video", "other"}:
             normalized_kind = "other"

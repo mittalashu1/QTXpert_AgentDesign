@@ -1,3 +1,4 @@
+import hashlib
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -8,6 +9,7 @@ from fastapi import BackgroundTasks
 
 from app.api.routes import autopilot
 from app.schemas.autopilot import AutopilotSuiteResult, AutopilotSuiteRunStatus, AutopilotSuiteTestResult
+from app.services.autopilot_report import _report_evidence_assets
 
 
 def test_workspace_activity_reads_the_same_saved_run():
@@ -68,7 +70,7 @@ async def test_recover_analysis_start_uses_the_exact_owner_project_and_request(m
 
 @pytest.mark.asyncio
 async def test_failure_screenshot_is_saved_after_the_optional_evidence_limit(tmp_path, monkeypatch):
-    saved = [{"asset_id": str(uuid4()), "kind": "screenshot"} for _ in range(120)]
+    saved = [{"asset_id": str(uuid4()), "kind": "screenshot"} for _ in range(autopilot._MAX_SUITE_EVIDENCE)]
     directory = tmp_path / "case-failure"
     directory.mkdir()
     screenshot = directory / "failure.png"
@@ -101,5 +103,40 @@ async def test_failure_screenshot_is_saved_after_the_optional_evidence_limit(tmp
     )
     assert paths == [str(screenshot)]
     assert result.tests[1].evidence["evidence_assets"] == [
-        {"asset_id": str(capture_id), "filename": "failure.png", "kind": "screenshot"},
+        {"asset_id": str(capture_id), "filename": "failure.png", "kind": "screenshot",
+         "sha256": hashlib.sha256(b"test capture").hexdigest()},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cases_that_looked_at_the_same_page_share_one_stored_screenshot(tmp_path, monkeypatch):
+    tests = []
+    for name, picture in (("first", b"page"), ("second", b"page"), ("third", b"other page")):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "screenshot.png").write_bytes(picture)
+        tests.append(AutopilotSuiteTestResult(
+            test_id=name, title=name, status="passed", evidence={"evidence_dir": str(tmp_path / name)},
+        ))
+    stored = []
+
+    async def save_asset(*args, **kwargs):
+        stored.append(uuid4())
+        return stored[-1]
+
+    monkeypatch.setattr(autopilot, "_persist_evidence_asset", save_asset)
+    now = datetime.now(timezone.utc).isoformat()
+    result = await autopilot._persist_suite_evidence(
+        None, SimpleNamespace(id=uuid4()), SimpleNamespace(repository_asset_id=None), SimpleNamespace(),
+        AutopilotSuiteResult(
+            job_id="job", run_id="run", status="passed", provider="playwright", started_at=now, finished_at=now,
+            duration_seconds=1, device_name="Chromium", tests=tests,
+        ),
+    )
+
+    assert len(stored) == 2
+    assert [item.evidence["evidence_assets"][0]["asset_id"] for item in result.tests] == [
+        str(stored[0]), str(stored[0]), str(stored[1]),
+    ]
+    assert [(asset.test_id, asset.asset_id) for asset in _report_evidence_assets(result, [])] == [
+        ("first", stored[0]), ("second", stored[0]), ("third", stored[1]),
     ]
