@@ -4,7 +4,21 @@
 set -eu
 
 if [ "${RUN_MIGRATIONS:-true}" = "true" ]; then
-  alembic upgrade head || echo "WARNING: database migrations were deferred; continuing in degraded mode" >&2
+  # A sleeping database needs a moment. After that, stop: serving new code on an
+  # old schema breaks requests, while Render keeps the previous release online.
+  attempt=1
+  until alembic upgrade head; do
+    if [ "$attempt" -ge "${MIGRATION_ATTEMPTS:-5}" ]; then
+      if [ "${APP_ENV:-local}" = "production" ]; then
+        echo "ERROR: database migrations failed; the new release will not start" >&2
+        exit 1
+      fi
+      echo "WARNING: database migrations were deferred; continuing in degraded mode" >&2
+      break
+    fi
+    attempt=$((attempt + 1))
+    sleep "${MIGRATION_RETRY_SECONDS:-5}"
+  done
 fi
 
 if [ "${AWS_APM_ENABLED:-false}" = "true" ]; then

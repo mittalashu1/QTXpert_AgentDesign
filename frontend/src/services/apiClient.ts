@@ -1,3 +1,4 @@
+import { storedProjectId } from "@/services/selectedProject";
 import axios, { AxiosError, InternalAxiosRequestConfig } from "axios";
 
 export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "/api/v1";
@@ -7,7 +8,7 @@ export const apiClient = axios.create({ baseURL: BASE_URL });
 
 apiClient.interceptors.request.use((config: InternalAxiosRequestConfig) => {
   const token = localStorage.getItem("qtxpert-access-token");
-  const projectId = localStorage.getItem("qtxpert-selected-project");
+  const projectId = storedProjectId();
   if (config.headers) {
     if (token) config.headers.Authorization = `Bearer ${token}`;
     if (projectId) config.headers["X-QTXpert-Project-ID"] = projectId;

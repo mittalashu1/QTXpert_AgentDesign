@@ -1,13 +1,16 @@
 """Authentication and administrator-managed user lifecycle endpoints."""
+import hashlib
 import hmac
+from datetime import datetime, timedelta, timezone
 from typing import Annotated
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps.auth_deps import get_current_user, require_roles
+from app.api.middleware import client_ip
 from app.auth.jwt import create_token, decode_token
 from app.auth.security import hash_password, verify_password
 from app.config import Settings, get_settings
@@ -15,21 +18,18 @@ from app.database.models.config_and_audit import AuditLog
 from app.database.models.user import User, UserRole
 from app.database.session import get_db_session
 from app.schemas.auth import (
-    AdminBootstrap, PasswordChange, PasswordReset, TokenPair,
+    AdminBootstrap, AuditEntryOut, PasswordChange, PasswordReset, TokenPair,
     TokenRefreshRequest, UserCreate, UserLogin, UserOut, UserUpdate,
 )
 
 router = APIRouter(prefix="/auth", tags=["auth"])
-
-
-def _client_ip(request: Request) -> str | None:
-    return request.client.host if request.client else None
+_NO_ACCOUNT_HASH = hash_password(uuid4().hex)
 
 
 def _audit(db: AsyncSession, actor: User | None, action: str, target: User, request: Request, detail: dict | None = None) -> None:
     db.add(AuditLog(
         user_id=actor.id if actor else None, action=action, resource_type="user",
-        resource_id=str(target.id), detail=detail, ip_address=_client_ip(request),
+        resource_id=str(target.id), detail=detail, ip_address=client_ip(request),
     ))
 
 
@@ -85,14 +85,54 @@ async def register_disabled():
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Public registration is disabled. Contact an administrator.")
 
 
+def _login_entry(action: str, account: str, user: User | None, address: str | None) -> AuditLog:
+    return AuditLog(
+        user_id=user.id if user else None, action=action, resource_type="login", resource_id=account, ip_address=address,
+    )
+
+
+async def _refuse_after_repeated_failures(db: AsyncSession, settings: Settings, account: str, address: str | None) -> None:
+    """Slow down password guessing, from one address and against one account."""
+    since = datetime.now(timezone.utc) - timedelta(minutes=settings.LOGIN_FAILURE_WINDOW_MINUTES)
+    attempts = (await db.execute(
+        select(AuditLog.action, AuditLog.ip_address)
+        .where(AuditLog.resource_type == "login", AuditLog.resource_id == account, AuditLog.created_at >= since)
+        .order_by(AuditLog.created_at.desc()).limit(settings.LOGIN_FAILURES_PER_ACCOUNT)
+    )).all()
+    from_address = 0
+    for index, (action, source) in enumerate(attempts, start=1):
+        # Someone who has just signed in from here starts again from zero.
+        if action == "login_succeeded" and source == address:
+            return
+        if action != "login_failed":
+            continue
+        from_address += source == address
+        if from_address >= settings.LOGIN_FAILURES_PER_ADDRESS or index >= settings.LOGIN_FAILURES_PER_ACCOUNT:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Too many failed sign-ins. Try again in {settings.LOGIN_FAILURE_WINDOW_MINUTES} minutes.",
+                headers={"Retry-After": str(settings.LOGIN_FAILURE_WINDOW_MINUTES * 60)},
+            )
+
+
 @router.post("/login", response_model=TokenPair)
-async def login(payload: UserLogin, db: Annotated[AsyncSession, Depends(get_db_session)], settings: Annotated[Settings, Depends(get_settings)]):
+async def login(payload: UserLogin, request: Request, db: Annotated[AsyncSession, Depends(get_db_session)], settings: Annotated[Settings, Depends(get_settings)]):
     normalized_email = str(payload.email).strip().lower()
+    # Never the typed text itself: people sometimes type a password there.
+    account = hashlib.sha256(normalized_email.encode()).hexdigest()[:32]
+    address = client_ip(request, settings)
+    await _refuse_after_repeated_failures(db, settings, account, address)
     user = (await db.execute(select(User).where(func.lower(User.email) == normalized_email))).scalar_one_or_none()
-    if user is None or not user.hashed_password or not verify_password(payload.password, user.hashed_password):
+    # An unknown account takes as long to refuse as a wrong password.
+    stored = user.hashed_password if user and user.hashed_password else _NO_ACCOUNT_HASH
+    if not verify_password(payload.password, stored) or stored is _NO_ACCOUNT_HASH:
+        db.add(_login_entry("login_failed", account, user, address))
+        await db.commit()
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect email or password")
     if not user.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User is inactive")
+    db.add(_login_entry("login_succeeded", account, user, address))
+    await db.commit()
     return TokenPair(access_token=create_token(settings, str(user.id), "access", user.token_version), refresh_token=create_token(settings, str(user.id), "refresh", user.token_version))
 
 
@@ -127,6 +167,23 @@ async def change_own_password(payload: PasswordChange, request: Request, user: A
     user.hashed_password, user.token_version = hash_password(payload.new_password), user.token_version + 1
     _audit(db, user, "password_changed", user, request)
     await db.commit()
+
+
+@router.get("/audit-log", response_model=list[AuditEntryOut])
+async def read_audit_log(
+    admin: Annotated[User, Depends(require_roles(UserRole.ADMIN))], db: Annotated[AsyncSession, Depends(get_db_session)],
+    action: str | None = None, user_id: UUID | None = None, before: datetime | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+):
+    """The newest entries first. Pass the last `created_at` as `before` for older ones."""
+    query = select(AuditLog).order_by(AuditLog.created_at.desc()).limit(limit)
+    if action:
+        query = query.where(AuditLog.action == action)
+    if user_id:
+        query = query.where(AuditLog.user_id == user_id)
+    if before:
+        query = query.where(AuditLog.created_at < before)
+    return (await db.execute(query)).scalars().all()
 
 
 @router.get("/users", response_model=list[UserOut])

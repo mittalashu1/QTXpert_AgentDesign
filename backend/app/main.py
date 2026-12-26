@@ -7,7 +7,7 @@ from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.middleware import RateLimitMiddleware
+from app.api.middleware import AuditTrailMiddleware, RateLimitMiddleware, SecurityHeadersMiddleware
 from app.api.routes import (
     auth,
     autopilot,
@@ -44,14 +44,20 @@ logger = logging.getLogger("qtxpert")
 
 
 def create_app() -> FastAPI:
+    show_reference = settings_obj.APP_ENV != "production"
     app = FastAPI(
         title=settings_obj.APP_NAME,
         version="0.4.0-document-intelligence",
-        docs_url="/api/docs",
-        redoc_url="/api/redoc",
-        openapi_url="/api/openapi.json",
+        # The interactive reference lists every route, so it stays off in production.
+        docs_url="/api/docs" if show_reference else None,
+        redoc_url="/api/redoc" if show_reference else None,
+        openapi_url="/api/openapi.json" if show_reference else None,
     )
 
+    # The last one added runs first. CORS wraps the limiter, so that a browser
+    # can read a "Rate limit exceeded" answer instead of seeing a network error.
+    app.add_middleware(AuditTrailMiddleware, settings=settings_obj)
+    app.add_middleware(RateLimitMiddleware, settings=settings_obj)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings_obj.cors_origins_list,
@@ -59,7 +65,7 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    app.add_middleware(RateLimitMiddleware, settings=settings_obj)
+    app.add_middleware(SecurityHeadersMiddleware, settings=settings_obj)
     if os.environ.get("AWS_APM_ENABLED") == "true":
         # Installed with the AWS telemetry package and only needed when it is on.
         from opentelemetry.instrumentation.asgi import OpenTelemetryMiddleware
@@ -165,7 +171,7 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException):
-        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers)
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception):

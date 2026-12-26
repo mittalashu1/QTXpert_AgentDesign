@@ -1,24 +1,18 @@
 import { useEffect, useState } from "react";
 import { useProjects } from "@/hooks/useProjects";
+import { forgetProjectId, storedProjectId, storeProjectId } from "@/services/selectedProject";
 
-const STORAGE_KEY = "qtxpert-selected-project";
 const PROJECT_EVENT = "qtxpert-project-changed";
 
-function storedProjectId() {
-  return typeof window === "undefined" ? "" : window.localStorage.getItem(STORAGE_KEY) || "";
-}
-
 export function useSelectedProject() {
-  const { data: projects, isSuccess: projectsLoaded } = useProjects();
+  const { data: projects, isSuccess: projectsLoaded, isError: projectsFailed } = useProjects();
   const [selectedProjectId, setSelectedProjectId] = useState<string>(() => storedProjectId());
 
   useEffect(() => {
     const sync = () => setSelectedProjectId(storedProjectId());
     window.addEventListener(PROJECT_EVENT, sync);
-    window.addEventListener("storage", sync);
     return () => {
       window.removeEventListener(PROJECT_EVENT, sync);
-      window.removeEventListener("storage", sync);
     };
   }, []);
 
@@ -31,7 +25,7 @@ export function useSelectedProject() {
     if (!projectsLoaded || !projects) return;
     if (!projects.length) {
       if (!selectedProjectId) return;
-      window.localStorage.removeItem(STORAGE_KEY);
+      forgetProjectId();
       setSelectedProjectId("");
       window.dispatchEvent(new Event(PROJECT_EVENT));
       return;
@@ -39,13 +33,13 @@ export function useSelectedProject() {
     const currentStillExists = projects.some((project) => project.id === selectedProjectId);
     if (currentStillExists) return;
     const fallback = projects[0].id;
-    window.localStorage.setItem(STORAGE_KEY, fallback);
+    storeProjectId(fallback);
     setSelectedProjectId(fallback);
   }, [projects, projectsLoaded, selectedProjectId]);
 
   const selectProject = (projectId: string) => {
     if (!projectId || projectId === storedProjectId()) return;
-    window.localStorage.setItem(STORAGE_KEY, projectId);
+    storeProjectId(projectId);
     // Local Test Design drafts are intentionally not shared across projects.
     window.localStorage.removeItem("qtxpert-saved-chats");
     window.dispatchEvent(new Event(PROJECT_EVENT));
@@ -56,5 +50,5 @@ export function useSelectedProject() {
 
   const selectedProject = projects?.find((project) => project.id === selectedProjectId) ?? null;
 
-  return { projects: projects ?? [], selectedProjectId, selectedProject, selectProject };
+  return { projects: projects ?? [], projectsLoaded, projectsFailed, selectedProjectId, selectedProject, selectProject };
 }

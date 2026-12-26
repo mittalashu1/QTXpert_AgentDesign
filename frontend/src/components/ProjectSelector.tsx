@@ -25,7 +25,7 @@ export const PROJECT_CREATE_EVENT = "qtxpert:open-project-create";
 
 export default function ProjectSelector({ topLevel = false }: { topLevel?: boolean }) {
   const { user } = useAuth();
-  const { projects, selectedProjectId, selectedProject, selectProject } = useSelectedProject();
+  const { projects, projectsLoaded, projectsFailed, selectedProjectId, selectedProject, selectProject } = useSelectedProject();
   const createProject = useCreateProject();
   const updateProject = useUpdateProject();
   const theme = useTheme();
@@ -99,6 +99,14 @@ export default function ProjectSelector({ topLevel = false }: { topLevel?: boole
       onConfirm={handleUpdate}
     />
   ) : null;
+
+  if (projects.length === 0 && !projectsLoaded) {
+    return (
+      <Typography color="text.secondary" role="status">
+        {projectsFailed ? "Projects could not be loaded. Reload the page to try again." : "Loading projects…"}
+      </Typography>
+    );
+  }
 
   if (projects.length === 0) {
     return (

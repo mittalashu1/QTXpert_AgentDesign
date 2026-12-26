@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
@@ -27,7 +27,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps.auth_deps import get_current_user
+from app.api.middleware import client_ip
 from app.config import get_settings
+from app.database.models.config_and_audit import AuditLog
 from app.database.models.autopilot_job import AutopilotJob
 from app.database.models.execution import ExecutionResult, ExecutionRun, ExecutionStatus, ResultStatus, in_plan_order
 from app.database.models.local_runner import LocalAutopilotSession, LocalDeviceRunner, LocalRunnerJob
@@ -194,6 +196,7 @@ async def create_enrollment(
 @router.post("/pair", status_code=status.HTTP_201_CREATED)
 async def pair_runner(
     payload: RunnerPairRequest,
+    request: Request,
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
     normalized_platforms = sorted({item.strip().lower() for item in payload.platforms})
@@ -224,6 +227,10 @@ async def pair_runner(
     runner.enrollment_expires_at = None
     runner.runner_token_hash = _digest(runner_token)
     runner.last_seen_at = now
+    db.add(AuditLog(
+        user_id=runner.owner_id, action="pair_runner", resource_type="local-runners", resource_id=str(runner.id),
+        detail={"name": runner.name}, ip_address=client_ip(request),
+    ))
     await db.commit()
     return {
         "runner_id": str(runner.id),

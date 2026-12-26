@@ -89,6 +89,16 @@ async def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Session is no longer valid"
         )
+    # Viewers read results. They keep control of their own password and session.
+    if (
+        user.role == UserRole.VIEWER and request.method not in {"GET", "HEAD", "OPTIONS"}
+        and not request.url.path.startswith(f"{settings.API_V1_PREFIX}/auth/")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your role can view results but not change or run anything. Ask an administrator for access.",
+        )
+    request.state.audit_user_id = user.id
     return user
 
 

@@ -370,7 +370,13 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ #
     # Rate limiting
     # ------------------------------------------------------------------ #
-    RATE_LIMIT_PER_MINUTE: int = 60
+    # Per signed-in user, or per address before sign-in.
+    RATE_LIMIT_PER_MINUTE: int = 120
+    # Render sets this on every service.
+    RENDER: bool = False
+    LOGIN_FAILURE_WINDOW_MINUTES: int = Field(default=15, ge=1, le=1440)
+    LOGIN_FAILURES_PER_ADDRESS: int = Field(default=5, ge=3, le=100)
+    LOGIN_FAILURES_PER_ACCOUNT: int = Field(default=20, ge=5, le=1000)
     LOCAL_RUNNER_RATE_LIMIT_PER_MINUTE: int = Field(default=600, ge=60, le=3000)
 
     @model_validator(mode="after")

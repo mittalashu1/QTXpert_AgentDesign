@@ -107,7 +107,11 @@ still shown when a model has no configured rate.
 | `UPLOAD_STORAGE_BACKEND` | postgres_chunks | Shared Upload Repository backend (`postgres_chunks` for compatibility or `object_store` for R2/S3-compatible storage) |
 | `UPLOAD_STORAGE_PATH` | ./storage/uploads | Local working path used by the repository fallback; repository metadata and bytes remain project-scoped and reusable |
 | `EXECUTION_STALE_AFTER_SECONDS` | 300 | How long a hosted Test Execution run may go without a worker heartbeat before it is closed as interrupted |
-| `RATE_LIMIT_PER_MINUTE` | 60 | Per-client-IP request budget |
+| `RATE_LIMIT_PER_MINUTE` | 120 | Request budget per signed-in user, or per address before sign-in |
+| `LOGIN_FAILURES_PER_ADDRESS` | 5 | Failed sign-ins to one account from one address before a pause |
+| `LOGIN_FAILURES_PER_ACCOUNT` | 20 | Failed sign-ins to one account from all addresses before a pause |
+| `LOGIN_FAILURE_WINDOW_MINUTES` | 15 | Length of that pause |
+| `MIGRATION_ATTEMPTS` | 5 | Migration tries at startup; in production the release then does not start |
 
 ## Frontend (`frontend/.env`)
 | Variable | Description |

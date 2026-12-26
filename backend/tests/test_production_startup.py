@@ -46,3 +46,21 @@ def test_start_script_serves_api_routes(telemetry, tmp_path):
     assert (live.status_code, projects.status_code) == (200, 401), log.read_text()
     # Requests are still traced when telemetry is on.
     assert ("http.status_code" in log.read_text()) is (telemetry == "true")
+
+
+@pytest.mark.parametrize("environment, starts", [("production", False), ("local", True)])
+def test_production_does_not_start_after_a_failed_migration(environment, starts, tmp_path):
+    calls = tmp_path / "calls"
+    for name, script in {
+        "alembic": f"echo migrate >> {calls}; exit 1",
+        "uvicorn": f"echo serve >> {calls}",
+    }.items():
+        command = tmp_path / name
+        command.write_text(f"#!/bin/sh\n{script}\n")
+        command.chmod(0o755)
+    done = subprocess.run(["sh", "entrypoint.sh"], cwd=BACKEND, timeout=20, env={
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "APP_ENV": environment,
+        "MIGRATION_ATTEMPTS": "3", "MIGRATION_RETRY_SECONDS": "0",
+    })
+    assert calls.read_text().split() == ["migrate"] * 3 + ["serve"] * starts
+    assert (done.returncode == 0) is starts
