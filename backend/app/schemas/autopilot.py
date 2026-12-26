@@ -429,6 +429,7 @@ class AutopilotTest(BaseModel):
     # remains outside the product screen graph.
     runtime_prompt_id: Optional[str] = None
     runtime_prompt_choice: Optional[str] = None
+    web_journey_id: Optional[str] = None
     data_probes: List[AutopilotDataProbe] = Field(default_factory=list)
     provenance: List[AutopilotTestProvenance] = Field(default_factory=list)
     requirement_refs: List[str] = Field(default_factory=list)
@@ -900,6 +901,8 @@ class QTXIRStep(BaseModel):
         "assert_validation_feedback",
         "assert_value",
         "assert_attribute",
+        "check",
+        "assert_confirmation",
     ]
     description: str
     target: Optional[str] = None
@@ -956,6 +959,7 @@ class QTXTestIR(BaseModel):
     # Prompt-branch identity lets the safe suite prioritize observed OS-dialog outcomes.
     runtime_prompt_id: Optional[str] = None
     runtime_prompt_choice: Optional[str] = None
+    web_journey_id: Optional[str] = None
     data_probes: List[AutopilotDataProbe] = Field(default_factory=list)
 
 
@@ -1176,6 +1180,27 @@ class RuntimePromptObservation(BaseModel):
     source_choice_key: Optional[str] = None
 
 
+class WebJourneyStep(BaseModel):
+    action: Literal["tap", "fill", "select", "check"]
+    target: str
+    locator: str
+    # Sample data only. Credentials never take part in a recorded journey.
+    value: Optional[str] = None
+
+
+class WebJourney(BaseModel):
+    """A transaction that discovery followed on a confirmed test website."""
+
+    journey_id: str
+    title: str
+    start_screen_id: str
+    start_url: str
+    steps: List[WebJourneyStep] = Field(default_factory=list)
+    # What the website showed when the transaction was complete.
+    confirmation: Optional[str] = None
+    stopped_reason: Optional[str] = None
+
+
 class AutopilotDiscoveryResult(BaseModel):
     job_id: str
     request_id: Optional[str] = None
@@ -1224,6 +1249,7 @@ class AutopilotDiscoveryResult(BaseModel):
     last_attempt_screens: List[DiscoveredScreen] = Field(default_factory=list)
     screens: List[DiscoveredScreen] = Field(default_factory=list)
     transitions: List[DiscoveredTransition] = Field(default_factory=list)
+    web_journeys: List[WebJourney] = Field(default_factory=list)
     # System prompts are first-class branch points, but remain outside the
     # product screen graph so their controls are not misrepresented as app UI.
     runtime_prompts: List[RuntimePromptObservation] = Field(default_factory=list)
@@ -1285,6 +1311,20 @@ class AutopilotSuiteRunStatus(BaseModel):
     remaining_cases: int = 0
     cases_checked: int = Field(default=0, ge=0)
     error: Optional[str] = None
+
+
+class TestSystemStatus(BaseModel):
+    target_kind: AutopilotTargetKind
+    # The exact package or website host that a confirmation covers.
+    identity: Optional[str] = None
+    confirmed: bool = False
+    set_by_server: bool = False
+    confirmed_at: Optional[str] = None
+
+
+class TestSystemConfirmation(BaseModel):
+    identity: str = Field(min_length=1, max_length=253)
+    confirmed: bool
 
 
 class AutopilotActivityStatus(BaseModel):

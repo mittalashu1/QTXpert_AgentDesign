@@ -16,6 +16,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTT
 from fastapi.responses import Response
 from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
@@ -25,6 +26,7 @@ from app.database.models.autopilot_execution import AutopilotExecution
 from app.database.models.autopilot_input import AutopilotInputRecord
 from app.database.models.autopilot_job import AutopilotJob, AutopilotSetupDraft
 from app.database.models.autopilot_plan import AutopilotPlan
+from app.database.models.confirmed_test_target import ConfirmedTestTarget
 from app.database.models.autopilot_application_map import AutopilotApplicationMap
 from app.database.models.autopilot_context_source import AutopilotContextSource
 from app.database.models.document_intelligence import DocumentAnalysisRun
@@ -80,6 +82,8 @@ from app.schemas.autopilot import (
     AutopilotSuiteHistory,
     AutopilotSuiteResult,
     AutopilotActivityStatus,
+    TestSystemConfirmation,
+    TestSystemStatus,
     AutopilotSuiteRunStatus,
     AutopilotSuiteTestResult,
 )
@@ -155,6 +159,7 @@ from app.services.autopilot_input_store import (
     resolve_value,
     resolve_value_by_label,
 )
+from app.services.confirmed_targets import find_confirmation, settings_for_target, target_identity
 from app.services.defect_logging import safe_target_reference, secret_safe_text
 from app.services.document_processor import UnsupportedDocumentTypeError, extract_text
 from app.services.document_intelligence import DocumentIntelligenceService
@@ -1084,6 +1089,15 @@ async def _safe_job_record(db: AsyncSession, job_id: str, owner_id: UUID) -> Opt
             pass
         logger.warning("Autopilot durable job read skipped: %s", exc)
         return None
+
+
+async def _settings_for_job(
+    db: AsyncSession, settings: Settings, record: Optional[AutopilotJob],
+) -> Settings:
+    """Apply the owner's confirmation that this app or website is a test system."""
+    if record is None:
+        return settings
+    return await settings_for_target(db, settings, getattr(record, "project_id", None), *target_identity(record))
 
 
 async def _link_repository_asset(
@@ -6023,6 +6037,7 @@ async def resume_autopilot_checkpoint(
     job = await _require_owned_job(service, job_id, user, owner_id=owner_id)
     record = await _safe_job_record(db, job_id, owner_id)
     if payload.auto_run_full_uat:
+        settings = await _settings_for_job(db, settings, record)
         if not payload.confirm_isolated_uat:
             raise HTTPException(status_code=409, detail="Select Full UAT and confirm the isolated target for this run before continuing.")
         try:
@@ -6181,6 +6196,8 @@ async def run_autopilot_discovery(
         payload = AutopilotDiscoveryRequest.model_validate(payload.model_dump())
     elif record is not None:
         await db.commit()
+    if payload.full_uat_exploration:
+        settings = await _settings_for_job(db, settings, record)
     async with watch_stop_request(job_id, enabled=record is not None):
         return await _discover_autopilot_target(
             job_id, payload, user, settings, db,
@@ -6251,18 +6268,17 @@ async def _discover_autopilot_target(
     if payload.full_uat_exploration:
         if not payload.confirm_isolated_uat:
             raise HTTPException(status_code=409, detail="Confirm the isolated UAT target before exploring affirmative confirmation branches.")
-        if target_kind not in {"android", "ios"}:
-            raise HTTPException(status_code=409, detail="Full UAT exploration is restricted to Android/iOS app targets.")
-        try:
-            full_uat_analysis = await service.load_analysis(job_id)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=409, detail="Full UAT exploration requires the analyzed app identity.") from exc
-        if not settings.full_uat_target_is_allowed(
-            target_kind, full_uat_analysis.package_name, full_uat_analysis.package_name,
-        ):
+        if target_kind == "web":
+            exploration_identity = target_identity(record)[1]
+        else:
+            try:
+                exploration_identity = (await service.load_analysis(job_id)).package_name
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=409, detail="Full UAT exploration requires the analyzed app identity.") from exc
+        if not settings.full_uat_target_is_allowed(target_kind, exploration_identity, exploration_identity):
             raise HTTPException(
                 status_code=409,
-                detail="Full UAT exploration is not enabled for this exact allowlisted app package.",
+                detail="Confirm that this app or website is a test system before exploring its transactions.",
             )
     # Clicking Run discovery is an explicit approval of the generated plan.
     # Keep the transition visible while preserving the legacy stage strings.
@@ -6862,6 +6878,7 @@ async def execute_autopilot_suite(
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
+    settings = await _settings_for_job(db, settings, await _safe_job_record(db, job_id, user.id))
     return await _execute_autopilot_suite(job_id, payload, user, settings, db)
 
 
@@ -6992,6 +7009,9 @@ async def _execute_autopilot_suite(
             discovery,
             setup,
             input_values=input_values,
+            full_uat=AutopilotSuiteService(settings, service)._verified_uat_enabled(
+                payload.model_copy(update={"target_kind": "web"}), discovery, target_identity(record)[1],
+            ),
         )
         selected = AutopilotSuiteService._select_tests(bundle.tests, payload)
         selected.sort(key=lambda item: not (item.readiness == "executable" and item.steps))
@@ -7271,6 +7291,13 @@ async def _discover_for_queued_suite(
     if (
         (legacy_exploration or request.include_transaction_submissions and request.confirm_isolated_uat)
         and request.execution_mode == "functional" and request.run_all_eligible and not request.prompt_only
+        and request.target_kind == "web" and settings.AUTOPILOT_FULL_UAT_SANDBOX_VERIFIED
+    ):
+        website = target_identity(await _safe_job_record(db, job_id, owner_id))[1]
+        explore_isolated_uat = settings.full_uat_target_is_allowed("web", website, website)
+    elif (
+        (legacy_exploration or request.include_transaction_submissions and request.confirm_isolated_uat)
+        and request.execution_mode == "functional" and request.run_all_eligible and not request.prompt_only
         and request.target_kind in {"android", "ios"} and settings.AUTOPILOT_FULL_UAT_SANDBOX_VERIFIED
     ):
         try:
@@ -7460,6 +7487,7 @@ async def _run_queued_suite(
             }).model_dump(mode="json")
             await save_suite_iteration(db, job_id, run_id, "running")
             await db.commit()
+            settings = await _settings_for_job(db, settings, record)
             if request.discover_first:
                 without_sign_in = request.skip_sign_in
                 request, discovery_for_replay = await _discover_for_queued_suite(
@@ -7598,6 +7626,61 @@ async def get_autopilot_suite_run(
             "cases_checked": max(run.completed_cases, _SUITE_CASES_CHECKED.get(run.run_id, 0)),
         })
     return run
+
+
+async def _confirmable_target(
+    db: AsyncSession, job_id: str, user: User,
+) -> tuple[AutopilotJob, str, Optional[str]]:
+    record = await _job_record(db, job_id, user.id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Autopilot job not found")
+    if record.project_id is None:
+        raise HTTPException(status_code=409, detail="Save this analysis in a project first.")
+    return record, *target_identity(record)
+
+
+@router.get("/{job_id}/test-system", response_model=TestSystemStatus)
+async def get_test_system_status(
+    job_id: str,
+    user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+):
+    """Whether full transactions may run on this app or website."""
+    record, kind, identity = await _confirmable_target(db, job_id, user)
+    saved = await find_confirmation(db, record.project_id, kind, identity)
+    by_server = settings.full_uat_target_is_allowed(kind, identity, identity)
+    return TestSystemStatus(
+        target_kind=kind, identity=identity, confirmed=by_server or saved is not None, set_by_server=by_server,
+        confirmed_at=saved.created_at.isoformat() if saved else None,
+    )
+
+
+@router.put("/{job_id}/test-system", response_model=TestSystemStatus)
+async def confirm_test_system(
+    job_id: str,
+    payload: TestSystemConfirmation,
+    user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+):
+    """Record or withdraw the owner's word that this exact target holds no real customers or money."""
+    record, kind, identity = await _confirmable_target(db, job_id, user)
+    if identity is None or payload.identity.strip().casefold() != identity:
+        raise HTTPException(status_code=409, detail="The app or website changed. Refresh the page and check its name again.")
+    saved = await find_confirmation(db, record.project_id, kind, identity)
+    if payload.confirmed and saved is None:
+        db.add(ConfirmedTestTarget(
+            project_id=record.project_id, target_key=f"{kind}:{identity}", confirmed_by_id=user.id,
+        ))
+    elif not payload.confirmed and saved is not None:
+        await db.delete(saved)
+    try:
+        await db.commit()
+    except IntegrityError:
+        # A second tab saved the same confirmation.
+        await db.rollback()
+    return await get_test_system_status(job_id, user, settings, db)
 
 
 @router.post("/{job_id}/stop", response_model=AutopilotActivityStatus)

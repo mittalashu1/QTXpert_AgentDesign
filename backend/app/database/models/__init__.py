@@ -26,6 +26,7 @@ from app.database.models.autopilot_job import AutopilotJob  # noqa: F401
 from app.database.models.autopilot_execution import AutopilotExecution  # noqa: F401
 from app.database.models.autopilot_suite_iteration import AutopilotSuiteIteration  # noqa: F401
 from app.database.models.autopilot_input import AutopilotInputRecord  # noqa: F401
+from app.database.models.confirmed_test_target import ConfirmedTestTarget  # noqa: F401
 from app.database.models.autopilot_plan import AutopilotPlan  # noqa: F401
 from app.database.models.autopilot_application_map import AutopilotApplicationMap  # noqa: F401
 from app.database.models.autopilot_context_source import AutopilotContextSource  # noqa: F401
@@ -44,7 +45,7 @@ __all__ = [
     "GenerationRun", "RunStatus", "TestCase", "TestCaseType", "Priority", "Severity", "RiskLevel",
     "ApiConfiguration", "AuditLog", "ExecutionRun", "ExecutionResult", "ExecutionStatus", "ResultStatus",
     "ExecutionPlan", "ExecutionPlanCase",
-    "Defect", "DefectStatus", "LLMUsageEvent", "CostCenterSnapshot", "UploadedAsset", "UploadedAssetChunk", "AutopilotJob", "AutopilotExecution", "AutopilotInputRecord", "AutopilotPlan", "AutopilotApplicationMap", "AutopilotContextSource",
+    "Defect", "DefectStatus", "LLMUsageEvent", "CostCenterSnapshot", "UploadedAsset", "UploadedAssetChunk", "AutopilotJob", "AutopilotExecution", "AutopilotInputRecord", "ConfirmedTestTarget", "AutopilotPlan", "AutopilotApplicationMap", "AutopilotContextSource",
     "AutopilotSuiteIteration", "DocumentAnalysisRun", "DocumentFinding",
     "IntegrationConnection", "IntegrationUserPreference", "LocalDeviceRunner", "LocalRunnerJob",
 ]

@@ -225,7 +225,7 @@ class Settings(BaseSettings):
     AUTOPILOT_FULL_UAT_TARGET_ALLOWLIST: str = ""
 
     def full_uat_target_is_allowed(self, target_kind: str, observed_identity: Optional[str], expected_identity: Optional[str]) -> bool:
-        if not self.AUTOPILOT_FULL_UAT_SANDBOX_VERIFIED or target_kind not in {"android", "ios"}:
+        if not self.AUTOPILOT_FULL_UAT_SANDBOX_VERIFIED or target_kind not in {"android", "ios", "web"}:
             return False
         observed = str(observed_identity or "").strip().casefold()
         expected = str(expected_identity or "").strip().casefold()

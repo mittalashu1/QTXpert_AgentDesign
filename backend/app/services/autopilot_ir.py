@@ -13,6 +13,7 @@ import hashlib
 from datetime import datetime, timezone
 from app.services.autopilot_instructions import field_identity, scope_allows_case
 from app.services.autopilot_progress import apply_business_answer
+from app.services.autopilot_web_transactions import stable_confirmation
 from textwrap import dedent
 from typing import Iterable, Mapping, Optional
 
@@ -28,6 +29,7 @@ from app.schemas.autopilot import (
     DiscoveredScreen,
     QTXIRStep,
     QTXTestIR,
+    WebJourney,
 )
 from app.services.autopilot_field_probes import field_probe_value, max_text_length
 
@@ -627,6 +629,16 @@ class AutopilotIRCompiler:
                 )
             else:
                 readiness_reason = "The test is marked destructive and requires explicit customer approval."
+        elif test.web_journey_id:
+            journey = next(
+                (item for item in (discovery.web_journeys if discovery else []) if item.journey_id == test.web_journey_id),
+                None,
+            )
+            resolved_steps = self._web_journey_steps(journey) if journey and journey.confirmation else None
+            readiness = "executable" if resolved_steps else "discovery_required"
+            promoted = bool(resolved_steps)
+            if not resolved_steps:
+                readiness_reason = (journey and journey.stopped_reason) or "Run discovery again to follow this transaction."
         elif missing_setup:
             readiness = "discovery_required"
             readiness_reason = "Provide setup: " + "; ".join(missing_setup) + "."
@@ -831,7 +843,7 @@ class AutopilotIRCompiler:
         # A runtime prompt branch has no safe generic fallback. Until the exact
         # choice and replay path have been observed with deterministic locators,
         # retain the case for discovery without emitting a runnable intent step.
-        if test.runtime_prompt_id and resolved_steps is None:
+        if (test.runtime_prompt_id or test.web_journey_id) and resolved_steps is None:
             ir_steps = []
         else:
             ir_steps = resolved_steps if resolved_steps is not None else self._ir_steps(test, analysis)
@@ -841,7 +853,7 @@ class AutopilotIRCompiler:
             and re.search(r"\b(?:confirm|submit|post|pay now|send now|deposit now)\b", step.target or "", re.I)
             for step in ir_steps
         )
-        needs_ledger = full_uat and readiness == "executable" and bool(money_journey) and explicitly_submits
+        needs_ledger = not test.web_journey_id and full_uat and readiness == "executable" and bool(money_journey) and explicitly_submits
         if needs_ledger:
             readiness = "discovery_required"
             readiness_reason = "Use an authored UAT transaction case with a captured reference and independent ledger evidence."
@@ -1072,6 +1084,23 @@ class AutopilotIRCompiler:
                 for step in test.steps
             ]
         return [QTXIRStep(action="intent", description=step, safe_for_autopilot=not test.destructive) for step in test.steps]
+
+    @staticmethod
+    def _web_journey_steps(journey: WebJourney) -> list[QTXIRStep]:
+        steps = [QTXIRStep(action="launch_app", description="Open the start page", screen_id=journey.start_screen_id)]
+        steps.extend(
+            QTXIRStep(
+                action=step.action, description=f"{step.action.title()} {step.target}", target=step.target,
+                screen_id=journey.start_screen_id, value=step.value, locator_strategy="css",
+                locator_value=step.locator, locator_confidence=0.95,
+            )
+            for step in journey.steps
+        )
+        steps.append(QTXIRStep(
+            action="assert_confirmation", description="Verify the website confirms the transaction",
+            screen_id=journey.start_screen_id, assertion=stable_confirmation(journey.confirmation or ""),
+        ))
+        return steps
 
     def _resolve_semantic_steps(
         self,
