@@ -11,6 +11,7 @@ from uuid import UUID
 
 import pytest
 
+from app.api.routes import autopilot as autopilot_module
 from app.config import Settings
 from app.schemas.autopilot import (
     AutopilotAnalysis,
@@ -3735,3 +3736,43 @@ def test_runtime_expansion_requires_confirmation_copy_and_both_choices(tmp_path)
             test.id.startswith("QT-RUNTIME-CHECKPOINT-")
             for test in expanded.tests
         )
+
+
+def _phone_crawl(screens, **changes):
+    return AutopilotDiscoveryResult(**{
+        "job_id": "phone-job", "status": "completed", "provider": "local_runner", "device_name": "phone-1",
+        "started_at": "2026-12-21T19:00:00+00:00", "finished_at": "2026-12-21T19:10:00+00:00",
+        "duration_seconds": 60, "target_ready": True, "interactive_surface_ready": True,
+        "screen_count": len(screens),
+        "screens": [DiscoveredScreen(screen_id=name, fingerprint=name) for name in screens],
+        **changes,
+    })
+
+
+@pytest.mark.parametrize("ending", [
+    {"local_session_interrupted": True, "error": "The Android command timed out."},
+    {"error": "The cloud device disconnected."},
+    {"stop_reason": autopilot_module._DISCOVERY_STOPPED},
+])
+def test_an_interrupted_crawl_keeps_the_larger_saved_map(ending):
+    saved = _phone_crawl(["welcome", "home", "accounts"], authenticated_surface_observed=True)
+    interrupted = _phone_crawl(["welcome"], status="partial", **ending)
+
+    merged = _merge_discovery_snapshot(saved, interrupted)
+
+    assert [screen.screen_id for screen in merged.screens] == ["welcome", "home", "accounts"]
+    assert merged.last_attempt_status == "partial"
+    assert [screen.screen_id for screen in merged.last_attempt_screens] == ["welcome"]
+    assert _discovery_is_ready_for_cases(merged)
+
+
+@pytest.mark.parametrize("changes", [
+    {"status": "completed"},
+    {"status": "partial", "local_session_interrupted": True, "device_name": "phone-2"},
+    {"status": "partial", "local_session_interrupted": True, "skip_sign_in": True},
+])
+def test_a_finished_or_different_crawl_replaces_the_saved_map(changes):
+    saved = _phone_crawl(["welcome", "home", "accounts"])
+    latest = _phone_crawl(["welcome"], **changes)
+
+    assert _merge_discovery_snapshot(saved, latest) is latest

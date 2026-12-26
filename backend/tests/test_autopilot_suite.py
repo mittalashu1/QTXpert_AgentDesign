@@ -3863,3 +3863,26 @@ def test_device_farm_prompt_reset_preserves_sanitized_provider_reason():
             Session(),
         )
     assert "private provider response" not in str(captured.value)
+
+
+def test_keeping_app_data_leaves_out_only_the_cases_that_clear_it():
+    def prompt(target):
+        return _test_ir([QTXIRStep(
+            action="prompt_choice", description="Choose Allow", target=target, value="allow",
+            locator_strategy="id", locator_value="allow", locator_confidence=0.97,
+        )]).model_copy(update={"test_id": target})
+
+    ordinary = _test_ir([QTXIRStep(
+        action="tap", description="Open Help", target="Help",
+        locator_strategy="id", locator_value="help", locator_confidence=0.97,
+    )]).model_copy(update={"test_id": "help"})
+    cases = [prompt("runtime_permission"), prompt("app_confirmation"), ordinary]
+
+    def ready(**settings):
+        request = AutopilotSuiteRequest(provider="local_runner", device_name="phone", **settings)
+        return {case.test_id: case.readiness for case in AutopilotSuiteService._select_tests(cases, request)}
+
+    assert set(ready().values()) == {"executable"}
+    kept = ready(no_reset=True)
+    assert kept.pop("runtime_permission") != "executable"
+    assert set(kept.values()) == {"executable"}
