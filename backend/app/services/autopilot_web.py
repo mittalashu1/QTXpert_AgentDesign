@@ -36,6 +36,7 @@ from app.schemas.autopilot import (
 )
 from app.services.autopilot_field_probes import visible_copy_issue
 from app.services.autopilot import AutopilotPrototypeService
+from app.services.memory_limit import memory_used_share
 from app.services.autopilot_stop import record_discovered_screens, stop_requested
 from app.services.appium_compat import ProviderLifecycleUnavailable
 from app.services.autopilot_instructions import is_transit, matches_module, route_path, scope_allows_navigation
@@ -68,38 +69,98 @@ _AUTOMATION_REFUSED = (
     "testing from QTXpert, or use a test address that allows it, then run discovery again. "
     "No cases were run and no defects were logged."
 )
+# One page at a time needs no extra processes. This about halves the browser's memory.
+_BROWSER_ARGUMENTS = [
+    "--renderer-process-limit=1",
+    "--in-process-gpu",
+    "--no-zygote",
+    "--num-raster-threads=1",
+    "--js-flags=--max-old-space-size=192",
+    "--disable-site-isolation-trials",
+    "--disable-back-forward-cache",
+    "--disable-features=IsolateOrigins,site-per-process,SpareRendererForSitePerProcess,BackForwardCache,"
+    "Translate,MediaRouter,OptimizationHints",
+]
+# The system ends the whole server at its limit, for every user. End the crawl first.
+_MEMORY_LIMIT_SHARE = 0.92
+_CRAWL_LOW_MEMORY = (
+    "Discovery paused because the server was low on memory. The pages found so far were saved."
+)
+_CRAWL_TIME_LIMIT = "The website stopped responding, so discovery ended at its time limit."
 _PAGE_INSPECTION_SECONDS = 90
 _TRANSACTION_SECONDS = 300
+_CASE_SECONDS = 240
 _BROWSER_CALL_SECONDS = 20
 # How long the crawl may take to end by itself before it is ended.
 _STOP_GRACE_SECONDS = 5
 _DEADLINE_GRACE_SECONDS = 15
 
 
-async def _finish_by(work: Coroutine[Any, Any, None], deadline: float) -> bool:
+async def _finish_by(work: Coroutine[Any, Any, None], deadline: float) -> Optional[str]:
     """Run ``work``, but end it when a browser call ignores Stop or the deadline.
 
     Several browser calls have no timeout of their own and wait forever on a
-    page whose script never yields. Returns whether the work had to be ended.
+    page whose script never yields. Returns why the work had to be ended.
     """
     task = asyncio.ensure_future(work)
     stop_seen: Optional[float] = None
     try:
         while True:
-            done, _ = await asyncio.wait({task}, timeout=1)
+            done, _ = await asyncio.wait({task}, timeout=0.25)
             if done:
                 await task
-                return False
+                return None
+            if (memory_used_share() or 0) >= _MEMORY_LIMIT_SHARE:
+                logger.warning("Autopilot ended a crawl because the server was low on memory")
+                return _CRAWL_LOW_MEMORY
             now = time.perf_counter()
             if stop_seen is None and stop_requested():
                 stop_seen = now
             stop_ignored = stop_seen is not None and now - stop_seen >= _STOP_GRACE_SECONDS
             if stop_ignored or now >= deadline + _DEADLINE_GRACE_SECONDS:
-                return True
+                return _CRAWL_TIME_LIMIT
     finally:
         if not task.done():
             task.cancel()
             await asyncio.wait({task}, timeout=_STOP_GRACE_SECONDS)
+
+
+class _CaseGuard:
+    """End a case that would exhaust the server's memory, hang, or outlast Stop.
+
+    Closing the browser context makes the pending browser call fail at once.
+    """
+
+    def __init__(self) -> None:
+        self.context: Any = None
+        self.reason: Optional[str] = None
+        self._task = asyncio.ensure_future(self._watch())
+
+    async def _watch(self) -> None:
+        started = time.perf_counter()
+        stop_seen: Optional[float] = None
+        while True:
+            now = time.perf_counter()
+            if stop_seen is None and stop_requested():
+                stop_seen = now
+            if (memory_used_share() or 0) >= _MEMORY_LIMIT_SHARE:
+                logger.warning("Autopilot ended a case because the server was low on memory")
+                self.reason = "The server was low on memory, so this case was not checked. Run it again on its own."
+            elif stop_seen is not None and now - stop_seen >= _STOP_GRACE_SECONDS:
+                self.reason = "The run was stopped before this case was checked."
+            elif now - started >= _CASE_SECONDS:
+                self.reason = "The page stopped responding, so this case was not checked."
+            if self.reason is not None:
+                break
+            await asyncio.sleep(0.25)
+        while self.context is None:
+            await asyncio.sleep(0.05)
+        await _close_quietly(self.context.close())
+
+    async def finish(self) -> None:
+        if self.reason is None or self.context is None:
+            self._task.cancel()
+        await asyncio.wait({self._task})
 
 
 async def _close_quietly(closing: Awaitable[Any]) -> None:
@@ -887,11 +948,15 @@ class AutopilotWebService:
                                     f"Could not safely probe {control.semantic_label}: {type(exc).__name__}: {str(exc)[:120]}"
                                 )
                     except Exception as exc:
-                        if type(exc).__name__ == "TimeoutError":
+                        crashed = "crashed" in str(exc).lower()
+                        if crashed or type(exc).__name__ == "TimeoutError":
                             # Raised by Playwright and by asyncio. A page whose
                             # script never yields blocks every later call, so
                             # continue in a new tab with the same session.
-                            warnings.append(f"{current_url} stopped responding, so discovery moved on to the next page.")
+                            warnings.append(
+                                f"{current_url} {'used too much memory' if crashed else 'stopped responding'}, "
+                                "so discovery moved on to the next page."
+                            )
                             await _close_quietly(page.close())
                             page = await open_page()
                             continue
@@ -906,9 +971,10 @@ class AutopilotWebService:
                 ).explore(screens, journeys, timeout_ms=self.settings.AUTOPILOT_WEB_TIMEOUT_SECONDS * 1000)
 
             try:
-                if await _finish_by(crawl(), crawl_deadline) and not stop_requested():
-                    stop_override = "The website stopped responding, so discovery ended at its time limit."
-                reached_budget = len(screens) >= screen_limit or actions >= request.max_actions or time.perf_counter() >= crawl_deadline
+                ended = await _finish_by(crawl(), crawl_deadline)
+                if ended and not stop_requested():
+                    stop_override = ended
+                reached_budget = ended == _CRAWL_LOW_MEMORY or len(screens) >= screen_limit or actions >= request.max_actions or time.perf_counter() >= crawl_deadline
                 stop_reason = refusal or stop_override or (
                     "Observe-only discovery captured the initial page"
                     if request.observe_only
@@ -925,10 +991,15 @@ class AutopilotWebService:
                 if modules and not any(screen.in_requested_scope for screen in screens):
                     warnings.append("The requested module was not observed on a reachable screen.")
                 # Wait for the last pass, so that the whole site is known first.
-                more_pages = reached_budget and len(screens) > previous_screen_count
+                more_pages = ended is not None or reached_budget and len(screens) > previous_screen_count
                 if complete_transactions and screens and not journeys and not refusal and not more_pages and not stop_requested():
-                    if await _finish_by(follow_transactions(), time.perf_counter() + _TRANSACTION_SECONDS):
-                        warnings.append("Some transactions were not followed to the end within the time limit.")
+                    unfinished = await _finish_by(follow_transactions(), time.perf_counter() + _TRANSACTION_SECONDS)
+                    if unfinished:
+                        warnings.append(
+                            "Some transactions were not followed to the end because the server was low on memory."
+                            if unfinished == _CRAWL_LOW_MEMORY
+                            else "Some transactions were not followed to the end within the time limit."
+                        )
             finally:
                 await _close_quietly(context.close())
         finished_at = datetime.now(timezone.utc)
@@ -1162,6 +1233,7 @@ class AutopilotWebService:
                 )
                 reused_context = share_sign_in and signed_in_context is not None
                 replaying_sign_in = False
+                guard = _CaseGuard()
                 try:
                     context_options: dict[str, Any] = {"ignore_https_errors": False}
                     if video_requested:
@@ -1187,6 +1259,7 @@ class AutopilotWebService:
                             video_status = "unsupported"
                             context = await browser.new_context(ignore_https_errors=False)
                         await context.route("**/*", self._safe_route)
+                    guard.context = context
                     page = signed_in_page if reused_context else await context.new_page()
                     page.on("dialog", dialog_handler)
                     navigation_timeout = self.settings.AUTOPILOT_WEB_TIMEOUT_SECONDS * 1000
@@ -1464,6 +1537,11 @@ class AutopilotWebService:
                 except Exception as exc:
                     status_value, error = "failed", f"{type(exc).__name__}: {str(exc)[:1200]}"
                 finally:
+                    await guard.finish()
+                    if guard.reason:
+                        status_value, error = "blocked", guard.reason
+                        if context is signed_in_context:
+                            signed_in_context = signed_in_page = None
                     if status_value == "failed" and not evidence.get("screenshot_path"):
                         if sensitive_case:
                             evidence["screenshot_status"] = "suppressed_sensitive_input"
@@ -1690,6 +1768,11 @@ class AutopilotWebService:
                     # rejected at interaction time.
                     escaped_text = text.replace("\\", "\\\\").replace('"', '\\"')[:120]
                     locator_value = f'{tag}:has-text("{escaped_text}")'
+                    if len(text) <= 120 and await page.locator(locator_value).count() > 1:
+                        # "Item 1" is also part of "Item 10".
+                        exact = f'{tag}:text-is("{escaped_text}")'
+                        if await page.locator(exact).count() == 1:
+                            locator_value = exact
                     locator_confidence = 0.82
                 else:
                     locator_value = f"{tag}"
@@ -1796,6 +1879,10 @@ class AutopilotWebService:
         URLs. The same URL policy used by the HTTP analyzer is therefore also
         applied at the browser network boundary.
         """
+        if getattr(route.request, "resource_type", None) == "media":
+            # Videos need a lot of memory and no check uses them.
+            await route.abort("blockedbyclient")
+            return
         request_url = str(route.request.url)
         if request_url.startswith(("http://", "https://")):
             try:
@@ -1824,7 +1911,7 @@ class AutopilotWebService:
             from playwright.async_api import async_playwright
 
             self.manager = await async_playwright().start()
-            self.browser = await self.manager.chromium.launch(headless=True)
+            self.browser = await self.manager.chromium.launch(headless=True, args=_BROWSER_ARGUMENTS)
             return self.manager, self.browser
 
         async def __aexit__(self, exc_type, exc, tb):

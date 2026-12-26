@@ -6,6 +6,7 @@ classes. Everything else (agents, services, API routes) depends only on
 `app.llm.base.LLMProvider`.
 """
 from functools import lru_cache
+from importlib import import_module
 from typing import Callable, Dict
 
 from app.config import Settings, get_settings
@@ -24,18 +25,21 @@ def register_provider(name: str, factory: Callable[[Settings], LLMProvider]) -> 
     _REGISTRY[name] = factory
 
 
-def _register_builtin_providers() -> None:
-    from app.llm.providers.azure_openai_provider import AzureOpenAIProvider
-    from app.llm.providers.openai_provider import OpenAIProvider
-    from app.llm.providers.anthropic_provider import AnthropicProvider
-    from app.llm.providers.gemini_provider import GeminiProvider
-    from app.llm.providers.bedrock_provider import BedrockProvider
+def _builtin_provider(name: str, class_name: str) -> Callable[[Settings], LLMProvider]:
+    """Load a provider's SDK on first use. Together the SDKs take about 60 MB of memory."""
+    def create(settings: Settings) -> LLMProvider:
+        module = import_module(f"app.llm.providers.{name}_provider")
+        return getattr(module, class_name)(settings)
 
-    register_provider("azure_openai", AzureOpenAIProvider)
-    register_provider("openai", OpenAIProvider)
-    register_provider("anthropic", AnthropicProvider)
-    register_provider("gemini", GeminiProvider)
-    register_provider("bedrock", BedrockProvider)
+    return create
+
+
+def _register_builtin_providers() -> None:
+    register_provider("azure_openai", _builtin_provider("azure_openai", "AzureOpenAIProvider"))
+    register_provider("openai", _builtin_provider("openai", "OpenAIProvider"))
+    register_provider("anthropic", _builtin_provider("anthropic", "AnthropicProvider"))
+    register_provider("gemini", _builtin_provider("gemini", "GeminiProvider"))
+    register_provider("bedrock", _builtin_provider("bedrock", "BedrockProvider"))
 
 
 _register_builtin_providers()
