@@ -7,8 +7,6 @@ Step 1 (collect inputs) happens before the graph is invoked, in
 `TestGenerationService`. Step 12 (export) is a separate, on-demand
 operation handled by the exports package.
 """
-from langgraph.graph import END, StateGraph
-
 from app.agents.test_design_agent.nodes import (
     make_detailed_test_cases_node,
     make_extract_structure_node,
@@ -24,6 +22,9 @@ from app.llm.base import LLMProvider
 
 def build_test_design_graph(provider: LLMProvider, on_test_case_batch=None, max_scenarios: int = 40):
     """Compiles the LangGraph workflow bound to the given LLM provider."""
+    # LangGraph takes about 35 MB of memory, so load it with the first generation.
+    from langgraph.graph import END, StateGraph
+
     graph = StateGraph(TestDesignState)
 
     # Node IDs below are deliberately distinct from TestDesignState's field

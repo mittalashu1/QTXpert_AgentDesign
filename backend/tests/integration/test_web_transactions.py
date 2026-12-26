@@ -128,6 +128,31 @@ async def test_a_confirmed_shop_is_ordered_from_and_the_order_is_replayed(chromi
     assert 'did not confirm the transaction with "Thank you for your purchase!"' in failed.tests[0].error
 
 
+async def test_a_case_that_hangs_or_exhausts_memory_is_blocked_and_the_next_one_runs(chromium, shop, tmp_path, monkeypatch):
+    web = service(Settings(APP_ENV="local"), tmp_path)
+    discovery = await web.discover("shop", AutopilotDiscoveryRequest(provider="playwright", target_kind="web", target_url=shop))
+    plan = AutopilotAnalysis(job_id="shop", filename="shop", sha256="x", target_kind="web")
+    plan = AutopilotPrototypeService.expand_discovered_coverage(plan, discovery)
+    cases = AutopilotIRCompiler().compile_bundle(plan, discovery).tests
+    contact, cart = (next(
+        item for item in cases if item.suite == "Page-level" and item.page_url == f"{shop}/{page}"
+    ) for page in ("contact", "cart"))
+    request = AutopilotSuiteRequest(provider="playwright", target_kind="web", target_url=shop, run_all_eligible=True)
+    healthy = PAGES["/contact"]
+    monkeypatch.setitem(PAGES, "/contact", healthy + "<script>setTimeout(() => { while (true); }, 0)</script>")
+    monkeypatch.setattr(autopilot_web, "_CASE_SECONDS", 3)
+
+    hung, after = (await web.safe_suite("shop", request, [contact, cart], discovery=discovery)).tests
+
+    assert (hung.status, hung.error) == ("blocked", "The page stopped responding, so this case was not checked.")
+    assert after.status == "passed"
+
+    monkeypatch.setitem(PAGES, "/contact", healthy)
+    monkeypatch.setattr(autopilot_web, "memory_used_share", lambda: 0.95)
+    starved = (await web.safe_suite("shop", request, [contact], discovery=discovery)).tests[0]
+    assert starved.status == "blocked" and "low on memory" in starved.error
+
+
 async def test_nothing_is_ordered_without_a_confirmation(chromium, shop, tmp_path):
     discovery = await service(Settings(APP_ENV="local"), tmp_path).discover("shop", discovery_request(shop))
 
