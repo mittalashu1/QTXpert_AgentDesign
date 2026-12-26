@@ -3,9 +3,11 @@
 import asyncio
 import logging
 import re
+import time
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from threading import Event
 from typing import Sequence
 
@@ -17,6 +19,8 @@ from app.database.session import AsyncSessionLocal
 from app.schemas.autopilot import DiscoveredScreen
 
 logger = logging.getLogger(__name__)
+# A working discovery refreshes its record, so a quiet one was lost in a restart.
+DISCOVERY_HEARTBEAT_SECONDS = 45
 _stop_event: ContextVar[Event | None] = ContextVar("autopilot_stop_event", default=None)
 
 
@@ -97,10 +101,27 @@ async def watch_stop_request(job_id: str, *, enabled: bool = True):
         except (SQLAlchemyError, OSError):
             logger.warning("Autopilot could not check the saved stop request job_id=%s", job_id)
 
+    async def keep_discovery_alive() -> None:
+        try:
+            async with AsyncSessionLocal() as db:
+                await db.execute(
+                    update(AutopilotJob).where(
+                        AutopilotJob.job_id == job_id, AutopilotJob.phase == "exploring",
+                    ).values(updated_at=datetime.now(timezone.utc))
+                )
+                await db.commit()
+        except (SQLAlchemyError, OSError):
+            logger.warning("Autopilot could not refresh the running discovery job_id=%s", job_id)
+
     async def poll() -> None:
-        while not event.is_set():
+        refreshed = time.monotonic()
+        while True:
             await asyncio.sleep(3)
-            await read_stop_request()
+            if not event.is_set():
+                await read_stop_request()
+            if time.monotonic() - refreshed >= DISCOVERY_HEARTBEAT_SECONDS:
+                refreshed = time.monotonic()
+                await keep_discovery_alive()
 
     await read_stop_request()
     token = _stop_event.set(event)

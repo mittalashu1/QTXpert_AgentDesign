@@ -192,6 +192,12 @@ _RUN_STALE_AFTER = timedelta(minutes=30)
 # restart and can be started again without waiting for the general limit.
 _SUITE_HEARTBEAT_SECONDS = 45
 _SUITE_STALE_AFTER = timedelta(minutes=5)
+# Discovery refreshes its record every 45 seconds, also while it is stopping.
+_DISCOVERY_STALE_AFTER = timedelta(minutes=3)
+_DISCOVERY_LOST = (
+    "Discovery ended early because the QTXpert server restarted. Pages saved by earlier passes were kept. "
+    "Start discovery again to continue."
+)
 _ACTIVE_SUITE_STATUSES = frozenset({"queued", "running"})
 
 
@@ -233,9 +239,9 @@ def _workspace_activity(record: AutopilotJob, now: datetime) -> AutopilotActivit
     updated_at = record.updated_at
     if updated_at.tzinfo is None:
         updated_at = updated_at.replace(tzinfo=timezone.utc)
-    # Analysis and standalone discovery both have worker timeouts of at most
-    # 30 minutes. Old drafts can survive a restart in the database.
-    if now - updated_at <= _RUN_STALE_AFTER:
+    # Analysis has a worker timeout of at most 30 minutes. Old drafts can
+    # survive a restart in the database.
+    if now - updated_at <= (_DISCOVERY_STALE_AFTER if record.phase == "exploring" else _RUN_STALE_AFTER):
         if getattr(record, "stop_requested", False) and (
             record.phase == "exploring" or record.status in {"uploaded", "analyzing"}
         ):
@@ -283,8 +289,12 @@ def _device_worker_was_lost(job: dict[str, Any], record: Optional[AutopilotJob])
         last_beat = datetime.fromisoformat(saved_run["updated_at"])
         if entered <= last_beat + timedelta(seconds=2 * _SUITE_HEARTBEAT_SECONDS):
             return True
-    # Standalone discovery has no heartbeat but always ends within this limit.
-    return datetime.now(timezone.utc) - entered > _RUN_STALE_AFTER
+    last_beat = getattr(record, "updated_at", None)
+    if job.get("phase") != "exploring" or last_beat is None:
+        return datetime.now(timezone.utc) - entered > _RUN_STALE_AFTER
+    if last_beat.tzinfo is None:
+        last_beat = last_beat.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - max(entered, last_beat) > _DISCOVERY_STALE_AFTER
 
 
 def _resolved_autopilot_phase(job: dict[str, Any], record: Optional[AutopilotJob]) -> str:
@@ -371,7 +381,10 @@ def _apply_durable_suite_phase(result: AutopilotJobStatus, job: dict[str, Any], 
     analysis = result.analysis
     if analysis is not None:
         analysis = analysis.model_copy(update={"phase": recovered_phase})
-    return result.model_copy(update={"phase": recovered_phase, "analysis": analysis})
+    changes: dict[str, Any] = {"phase": recovered_phase, "analysis": analysis}
+    if recovered_phase == "failed" and str(job.get("phase")) == "exploring":
+        changes |= {"checkpoint_message": _DISCOVERY_LOST, "error": _DISCOVERY_LOST}
+    return result.model_copy(update=changes)
 
 
 async def _materialize_repository_asset_and_analyze(
@@ -1987,6 +2000,8 @@ def _runtime_discovery_checkpoint_message(
 ) -> str:
     if target_blocked:
         reason = discovery.target_identity_reason or discovery.error or "Retry the configured device session."
+        if discovery.target_kind == "web":
+            return reason
         return f"The latest Runtime Discovery attempt did not attach to the uploaded application. {reason}"
     if surface_blocked:
         diagnostic = " ".join(

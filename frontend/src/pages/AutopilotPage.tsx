@@ -1238,6 +1238,8 @@ export default function AutopilotPage() {
   const [runInstructions, setRunInstructions] = useState(DEFAULT_RUN_INSTRUCTIONS);
   const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
   const instructionsJobId = useRef<string | null>(null);
+  // The text the person typed. Loading a report with other instructions clears it.
+  const typedInstructions = useRef<string | null>(null);
   const activeProjectId = useRef(selectedProjectId);
   const [saveInitialInputsForReuse, setSaveInitialInputsForReuse] = useState(true);
   const [reuseExistingTestData, setReuseExistingTestData] = useState(true);
@@ -1511,6 +1513,7 @@ export default function AutopilotPage() {
     clearRunState({ clearSurface: true });
     activeProjectId.current = selectedProjectId;
     instructionsJobId.current = null;
+    typedInstructions.current = null;
     setRunInstructions(DEFAULT_RUN_INSTRUCTIONS);
     setFile(null);
     setTargetUrl("");
@@ -1572,6 +1575,7 @@ export default function AutopilotPage() {
       instructionsJobId.current = job.job_id;
       // The job exposes only planning text; the submitted values stay in Test Data.
       const instructions = instructionsForEditor(job.saved_run_instructions);
+      if (typedInstructions.current?.trim() !== instructions.trim()) typedInstructions.current = null;
       setRunInstructions(instructions);
       setCoverageReview(coverageFromInstructions(instructions));
       setTestDataSelection(job.test_data_selection || EMPTY_TEST_DATA_SELECTION);
@@ -1956,6 +1960,7 @@ export default function AutopilotPage() {
         }
         resumedDiscovery.current = null;
         clearReconnecting("discovery");
+        if (job.data.phase === "failed" && job.data.error) setDiscoveryError(job.data.error);
         if (recovery.requestId && observed.data?.request_id !== recovery.requestId) return;
         setContextNotice((notice) => notice === DISCOVERY_NOT_CONFIRMED ? "" : notice);
         applyJob(job.data);
@@ -2056,7 +2061,15 @@ export default function AutopilotPage() {
   const resetResult = () => { clearRunState(); setSetupOpen(false); };
   const resetRunInstructions = () => {
     instructionsJobId.current = null;
+    typedInstructions.current = null;
     setRunInstructions(DEFAULT_RUN_INSTRUCTIONS);
+  };
+  // A new target drops instructions that came from a saved report, but keeps
+  // the ones the person typed here.
+  const releaseSavedInstructions = () => {
+    if (!instructionsJobId.current) return;
+    if (typedInstructions.current) instructionsJobId.current = null;
+    else resetRunInstructions();
   };
   const onFile = (event: ChangeEvent<HTMLInputElement>) => {
     const selected = event.target.files?.[0] ?? null;
@@ -2067,7 +2080,7 @@ export default function AutopilotPage() {
       setError(`Choose a .${buildExtension} build for ${targetKind === "ios" ? "iOS" : "Android"}.`);
       return;
     }
-    if (instructionsJobId.current) resetRunInstructions();
+    releaseSavedInstructions();
     setFile(selected);
     setSelectedUploadId("");
     setTargetUrl("");
@@ -3327,7 +3340,7 @@ export default function AutopilotPage() {
                setTargetKind(next);
                runSetupDraft.flush();
                setFile(null); setSelectedUploadId(""); resetResult();
-               if (instructionsJobId.current) resetRunInstructions();
+               releaseSavedInstructions();
                // Switching target starts a new surface. Always replace the
                // old target identity in the brief instead of carrying a
                // previously loaded APK/URL context into this run.
@@ -3347,7 +3360,7 @@ export default function AutopilotPage() {
             setContext(contextForTarget(selectedProfile, "web", null, nextUrl));
             setContextSource("default");
           }
-          if (instructionsJobId.current) resetRunInstructions();
+          releaseSavedInstructions();
           resetResult();
         }} /></Grid>}
         {targetKind !== "web" && <Grid item xs={12} sm={6} md={5}><Stack spacing={.65}>
@@ -3439,6 +3452,7 @@ export default function AutopilotPage() {
             label="Run instructions (optional)" autoComplete="off" disabled={deviceWorkBusy}
             placeholder={DEFAULT_RUN_INSTRUCTIONS}
             value={runInstructions} onBlur={runSetupDraft.flush} onChange={(event) => {
+              typedInstructions.current = event.target.value;
               setRunInstructions(event.target.value);
               saveRunSetup({ run_instructions: event.target.value }, true);
             }}

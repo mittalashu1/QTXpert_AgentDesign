@@ -34,6 +34,8 @@ _JOURNEY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Home", ("home", "dashboard", "overview", "welcome")),
 )
 
+_HTML_TAGS = {"h1", "a", "button", "input", "select", "textarea", "div", "span", "li"}
+
 _GENERIC_SCREEN_TOKENS = {
     "screen", "page", "view", "activity", "mainactivity", "launchscreen", "splash",
     "root", "container", "unknown", "untitled", "android", "ios",
@@ -65,6 +67,24 @@ def _meaningful(value: str | None) -> bool:
     )
 
 
+def _web_page_evidence(screen: DiscoveredScreen) -> list[str]:
+    """Describe the page itself, not where its menu can lead.
+
+    Most websites repeat links such as "Log in" on every page. Such a link
+    does not make the page a sign-in page; a credential field does.
+    """
+    headings = [control.semantic_label for control in screen.controls if control.class_name == "h1"]
+    fields = [
+        control.semantic_label for control in screen.controls
+        if control.input_capable and control.input_kind == "credential"
+    ]
+    return [screen.title or "", *headings, *fields]
+
+
+def _is_web_page(screen: DiscoveredScreen) -> bool:
+    return bool(screen.url and any(control.class_name in _HTML_TAGS for control in screen.controls))
+
+
 def observed_journey_label(screen: DiscoveredScreen, index: int = 1) -> str:
     """Return a concise journey name supported by observed UI metadata."""
 
@@ -75,13 +95,23 @@ def observed_journey_label(screen: DiscoveredScreen, index: int = 1) -> str:
     if len(active_tabs) == 1:
         return active_tabs[0]
 
-    evidence: list[str] = [screen.title or "", screen.activity_name or ""]
-    evidence.extend(control.semantic_label for control in screen.controls[:24])
+    if _is_web_page(screen):
+        evidence = _web_page_evidence(screen)
+        heading = next((
+            _clean(control.semantic_label) for control in screen.controls
+            if control.class_name == "h1" and _meaningful(control.semantic_label)
+        ), None)
+    else:
+        heading = None
+        evidence = [screen.title or "", screen.activity_name or ""]
+        evidence.extend(control.semantic_label for control in screen.controls[:24])
     combined = _normalized(" ".join(evidence))
     for label, terms in _JOURNEY_RULES:
         if any(re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", combined) for term in terms):
             return label
 
+    if heading:
+        return heading[:80]
     title = _clean(screen.title)
     if _meaningful(title):
         # Strip common product suffixes while retaining the page's own name.
