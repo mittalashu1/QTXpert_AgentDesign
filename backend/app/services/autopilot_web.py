@@ -8,13 +8,15 @@ Authenticated journeys remain setup-gated until those values are approved.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import logging
 import re
 import time
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Awaitable, Coroutine, Iterable, Mapping, Optional
 from urllib.parse import urldefrag, urljoin, urlparse
 from uuid import uuid4
 
@@ -38,6 +40,7 @@ from app.services.appium_compat import ProviderLifecycleUnavailable
 from app.services.autopilot_instructions import is_transit, matches_module, route_path, scope_allows_navigation
 from app.services.autopilot_labels import observed_journey_label, observed_page_label
 
+logger = logging.getLogger(__name__)
 
 _BLOCKED_TERMS = (
     "logout", "log out", "delete", "remove", "payment", "payments", "pay", "transfer", "transfers", "send money",
@@ -56,6 +59,61 @@ _SAFE_INTERACTIVE_TERMS = (
 _PROMPT_CHOICE_PATTERN = re.compile(
     r"(?<![a-z0-9])(?:yes|no|allow|deny|accept|decline|cancel|not now|no thanks)(?![a-z0-9])"
 )
+
+
+_AUTOMATION_REFUSED = (
+    "The website refused QTXpert's automated browser (HTTP {status}). Ask the website's owner to allow automated "
+    "testing from QTXpert, or use a test address that allows it, then run discovery again. "
+    "No cases were run and no defects were logged."
+)
+_PAGE_INSPECTION_SECONDS = 90
+_BROWSER_CALL_SECONDS = 20
+# How long the crawl may take to end by itself before it is ended.
+_STOP_GRACE_SECONDS = 5
+_DEADLINE_GRACE_SECONDS = 15
+
+
+async def _finish_by(work: Coroutine[Any, Any, None], deadline: float) -> bool:
+    """Run ``work``, but end it when a browser call ignores Stop or the deadline.
+
+    Several browser calls have no timeout of their own and wait forever on a
+    page whose script never yields. Returns whether the work had to be ended.
+    """
+    task = asyncio.ensure_future(work)
+    stop_seen: Optional[float] = None
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=1)
+            if done:
+                await task
+                return False
+            now = time.perf_counter()
+            if stop_seen is None and stop_requested():
+                stop_seen = now
+            stop_ignored = stop_seen is not None and now - stop_seen >= _STOP_GRACE_SECONDS
+            if stop_ignored or now >= deadline + _DEADLINE_GRACE_SECONDS:
+                return True
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=_STOP_GRACE_SECONDS)
+
+
+async def _close_quietly(closing: Awaitable[Any]) -> None:
+    """Close a browser object without waiting forever for one that hangs."""
+    try:
+        await asyncio.wait_for(closing, timeout=10)
+    except Exception as exc:
+        logger.warning("Autopilot browser did not close cleanly: %s", type(exc).__name__)
+
+
+def _automation_refusal(response: Any) -> Optional[str]:
+    """Explain a response that turns automated visitors away, not an app fault."""
+    if response is None:
+        return None
+    if response.status in {403, 429} or (getattr(response, "headers", None) or {}).get("cf-mitigated"):
+        return _AUTOMATION_REFUSED.format(status=response.status)
+    return None
 
 
 def _same_origin(left: str, right: str) -> bool:
@@ -120,6 +178,21 @@ def _redact_html(html: str) -> str:
 _NAMED_ROLE = re.compile(r'^\s*-\s+\S+\s+"(?:[^"\\]|\\.)+"(?=\s|:|$)')
 
 
+# Rendering a very long page as one picture needs several hundred megabytes and
+# can end the server. Above this height, the visible part is captured instead.
+_FULL_PAGE_MAX_HEIGHT = 4000
+
+
+async def _is_long_page(page: Any) -> bool:
+    try:
+        height = await asyncio.wait_for(
+            page.evaluate("() => document.documentElement.scrollHeight"), timeout=_BROWSER_CALL_SECONDS,
+        )
+        return height > _FULL_PAGE_MAX_HEIGHT
+    except Exception:
+        return False
+
+
 async def _capture_screenshot(page: Any, path: Path) -> tuple[str | None, str | None]:
     """Capture best-effort visual evidence without failing the web check.
 
@@ -130,7 +203,7 @@ async def _capture_screenshot(page: Any, path: Path) -> tuple[str | None, str | 
     evidence instead of turning a successful page load into a false failure.
     """
     try:
-        await page.screenshot(path=str(path), full_page=True, timeout=8000)
+        await page.screenshot(path=str(path), full_page=not await _is_long_page(page), timeout=8000)
         return str(path), None
     except Exception as first_error:
         try:
@@ -450,25 +523,34 @@ class AutopilotWebService:
         actions = 0
         authenticated = False
         stop_override: Optional[str] = None
+        refusal: Optional[str] = None
+        page_served = False
         modules = request.scope_modules
         input_values = dict(input_values or {})
 
         async with self._playwright_context() as (manager, browser):
             context = await browser.new_context(ignore_https_errors=False)
             await context.route("**/*", self._safe_route)
-            page = await context.new_page()
             dialogs: list[str] = []
-            page.on("dialog", partial(self._record_dialog, dialogs, self._protected_values(input_values)))
             document_status: dict[str, int] = {}
 
             def observe_document_response(response):
                 if response.request.is_navigation_request():
                     document_status[response.url] = response.status
 
-            page.on("response", observe_document_response)
+            async def open_page():
+                opened = await context.new_page()
+                opened.on("dialog", partial(self._record_dialog, dialogs, self._protected_values(input_values)))
+                opened.on("response", observe_document_response)
+                return opened
 
-            async def append_screen(*, status_code: Optional[int] = None, persist_evidence: bool = True,
-                                    within_module: bool = False):
+            page = await open_page()
+
+            async def append_screen(**options):
+                return await asyncio.wait_for(inspect_page(**options), timeout=_PAGE_INSPECTION_SECONDS)
+
+            async def inspect_page(*, status_code: Optional[int] = None, persist_evidence: bool = True,
+                                   within_module: bool = False):
                 html = await page.content()
                 title = (await page.title())[:300]
                 in_scope = bool(modules and (
@@ -670,7 +752,9 @@ class AutopilotWebService:
 
             window = self.settings.AUTOPILOT_DISCOVERY_TIMEOUT_SECONDS
             crawl_deadline = started + window - min(30, window / 4)
-            try:
+
+            async def crawl() -> None:
+                nonlocal actions, page, page_served, refusal, stop_override
                 while queue and len(screens) < screen_limit and time.perf_counter() < crawl_deadline and not stop_requested():
                     current_url = queue.pop(0)
                     current_url = urldefrag(urljoin(target_url, current_url))[0]
@@ -687,6 +771,13 @@ class AutopilotWebService:
                             warnings.append("Navigation left the selected website before a page could be inspected.")
                             continue
                         status_code = response.status if response is not None else None
+                        refused = None if page_served else _automation_refusal(response)
+                        if refused and not await asyncio.wait_for(
+                            page.locator("input").count(), timeout=_BROWSER_CALL_SECONDS,
+                        ):
+                            refusal = refused
+                            return
+                        page_served = page_served or status_code is None or status_code < 400
                         current, _ = await append_screen(status_code=status_code)
                         if (status_code is None or status_code < 400) and urldefrag(page.url)[0] == current_url:
                             observed_pages[current_url] = current
@@ -714,7 +805,10 @@ class AutopilotWebService:
                         # until the request's safe action/page budget is met,
                         # then return to the original URL after each probe.
                         for control in current.controls:
-                            if actions >= request.max_actions or len(screens) >= screen_limit or time.perf_counter() >= crawl_deadline:
+                            if (
+                                actions >= request.max_actions or len(screens) >= screen_limit
+                                or time.perf_counter() >= crawl_deadline or stop_requested()
+                            ):
                                 break
                             if not self._safe_probe_control(control):
                                 continue
@@ -728,7 +822,9 @@ class AutopilotWebService:
                             probed_controls.add(probe_key)
                             locator = page.locator(control.locators[0].value)
                             try:
-                                if await locator.count() != 1 or not await locator.is_visible():
+                                if await asyncio.wait_for(locator.count(), timeout=_BROWSER_CALL_SECONDS) != 1 or not (
+                                    await asyncio.wait_for(locator.is_visible(), timeout=_BROWSER_CALL_SECONDS)
+                                ):
                                     continue
                                 if modules and not scope_allows_navigation(
                                     modules, control.semantic_label, inside=current.in_requested_scope,
@@ -775,14 +871,28 @@ class AutopilotWebService:
                                     wait_until="domcontentloaded",
                                     timeout=self.settings.AUTOPILOT_WEB_TIMEOUT_SECONDS * 1000,
                                 )
+                            except asyncio.TimeoutError:
+                                raise
                             except Exception as exc:
                                 warnings.append(
                                     f"Could not safely probe {control.semantic_label}: {type(exc).__name__}: {str(exc)[:120]}"
                                 )
                     except Exception as exc:
+                        if type(exc).__name__ == "TimeoutError":
+                            # Raised by Playwright and by asyncio. A page whose
+                            # script never yields blocks every later call, so
+                            # continue in a new tab with the same session.
+                            warnings.append(f"{current_url} stopped responding, so discovery moved on to the next page.")
+                            await _close_quietly(page.close())
+                            page = await open_page()
+                            continue
                         warnings.append(f"Could not inspect {current_url}: {type(exc).__name__}: {str(exc)[:180]}")
+
+            try:
+                if await _finish_by(crawl(), crawl_deadline) and not stop_requested():
+                    stop_override = "The website stopped responding, so discovery ended at its time limit."
                 reached_budget = len(screens) >= screen_limit or actions >= request.max_actions or time.perf_counter() >= crawl_deadline
-                stop_reason = stop_override or (
+                stop_reason = refusal or stop_override or (
                     "Observe-only discovery captured the initial page"
                     if request.observe_only
                     else f"Reached max_screens={request.max_screens}"
@@ -798,11 +908,14 @@ class AutopilotWebService:
                 if modules and not any(screen.in_requested_scope for screen in screens):
                     warnings.append("The requested module was not observed on a reachable screen.")
             finally:
-                await context.close()
+                await _close_quietly(context.close())
         finished_at = datetime.now(timezone.utc)
+        if refusal:
+            # A refusal page is not a page of the app. Keep it out of the map.
+            screens, transitions, reached_budget = [], [], False
         made_progress = len(screens) > previous_screen_count or len(transitions) > previous_transition_count
         can_continue = reached_budget and made_progress and not request.observe_only
-        status_value = "completed" if screens and not warnings and not can_continue else "partial" if screens else "failed"
+        status_value = "blocked" if refusal else "completed" if screens and not warnings and not can_continue else "partial" if screens else "failed"
         cursor = (
             hashlib.sha256(
                 f"{job_id}|{request.continuation_token or ''}|{len(screens)}|{actions}".encode()
@@ -830,18 +943,20 @@ class AutopilotWebService:
             target_ready=bool(screens),
             interactive_surface_ready=bool(screens),
             authenticated_surface_observed=authenticated,
-            checkpoint_message=(
+            checkpoint_message=refusal or (
                 "The browser provider did not expose an interactive page. Check the selected website and browser session, then retry discovery."
                 if not screens
                 else None
             ),
             target_identity=urlparse(target_url).netloc if screens else None,
-            target_identity_reason=None if screens else "The browser provider did not expose a readable page for the selected website.",
+            target_identity_reason=refusal or (
+                None if screens else "The browser provider did not expose a readable page for the selected website."
+            ),
             screens=screens,
             transitions=transitions,
             input_requests=self._runtime_input_requests(screens),
             warnings=warnings,
-            error=None if screens else "No website page could be inspected.",
+            error=refusal or (None if screens else "No website page could be inspected."),
             exploration_cursor=cursor,
             can_continue=can_continue,
             visited_screen_count=len(screens),
@@ -1080,6 +1195,10 @@ class AutopilotWebService:
                         raise ProviderLifecycleUnavailable("The application redirected away from the selected website.")
                     if dialogs:
                         raise AssertionError(dialogs[0])
+                    if status_code == 429 or status_code == 403 and (destination or target_url) == target_url:
+                        raise ProviderLifecycleUnavailable(
+                            f"The website refused QTXpert's automated browser (HTTP {status_code}), so this case was not checked."
+                        )
                     if status_code is not None and status_code >= 400:
                         raise AssertionError(f"Website returned HTTP {status_code}")
                     actions.append({"action": "navigate", "screen_id": first_screen.screen_id if first_screen else None})
@@ -1406,6 +1525,14 @@ class AutopilotWebService:
                             tag: el.tagName.toLowerCase(),
                             aria: labelledBy || el.getAttribute("aria-label") || "",
                             label,
+                            attributes: Object.fromEntries(
+                                ["id", "name", "title", "placeholder", "type", "autocomplete", "href", "role"]
+                                    .map(key => [key, el.getAttribute(key) || ""])
+                            ),
+                            buttonValue: el.tagName === "INPUT" && ["button", "submit", "reset"].includes(el.type)
+                                ? el.getAttribute("value") || "" : "",
+                            text: ["INPUT", "SELECT", "TEXTAREA"].includes(el.tagName) || el.isContentEditable
+                                ? "" : (el.innerText || "").slice(0, 200),
                             linkUrl: el.tagName === "A" && el.hasAttribute("href") ? el.href : "",
                             editable: el.isContentEditable || false,
                             readOnly: el.readOnly === true,
@@ -1417,16 +1544,18 @@ class AutopilotWebService:
                                 && el.scrollWidth > el.clientWidth,
                             globalNavigation: Boolean(el.closest('header, nav, [role=navigation], [role=tablist], [role=tab]')),
                         };
-                    }"""
+                    }""",
+                    timeout=5000,
                 )
                 tag = observed["tag"]
-                element_id = await element.get_attribute("id") or ""
-                name = await element.get_attribute("name") or ""
+                attributes = observed["attributes"]
+                element_id = attributes["id"]
+                name = attributes["name"]
                 aria = observed["aria"]
-                title = await element.get_attribute("title") or ""
-                placeholder = await element.get_attribute("placeholder") or ""
-                input_type = (await element.get_attribute("type") or "").strip().lower()
-                autocomplete = (await element.get_attribute("autocomplete") or "").split()
+                title = attributes["title"]
+                placeholder = attributes["placeholder"]
+                input_type = attributes["type"].strip().lower()
+                autocomplete = attributes["autocomplete"].split()
                 one_time_code = "one-time-code" in autocomplete
                 input_button = tag == "input" and input_type in {"button", "submit", "reset"}
                 text_editable = tag == "input" and input_type in {
@@ -1436,11 +1565,7 @@ class AutopilotWebService:
                 input_capable = not observed["readOnly"] and (
                     text_editable or tag in {"select", "textarea"} or observed["editable"]
                 )
-                text = ""
-                if input_button:
-                    text = (await element.get_attribute("value") or "")[:200]
-                elif tag not in {"input", "select", "textarea"} and not observed["editable"]:
-                    text = (await element.inner_text())[:200]
+                text = observed["buttonValue"][:200] if input_button else observed["text"]
                 label = (aria or observed["label"] or placeholder or text or title or name or element_id or tag).strip()[:160]
                 # Password controls are often exposed without a visible label
                 # (for example ``id=pass``). Promote the semantic label so the
@@ -1452,9 +1577,9 @@ class AutopilotWebService:
                     label = "Password"
                 elif input_type == "email" and label.strip().lower() in {"input", "email"}:
                     label = "User ID / email"
-                href = await element.get_attribute("href") or ""
+                href = attributes["href"]
                 link_url = observed["linkUrl"]
-                role = await element.get_attribute("role")
+                role = attributes["role"]
                 clickable = tag in {"a", "button"} or input_button or role in {"button", "tab"}
                 ui_issues = []
                 copy_issue = visible_copy_issue(text)
@@ -1517,7 +1642,7 @@ class AutopilotWebService:
                         content_description=aria,
                         resource_id=element_id,
                         clickable=clickable,
-                        enabled=(await element.is_enabled()),
+                        enabled=(await element.is_enabled(timeout=5000)),
                         input_capable=input_capable,
                         input_type="one-time-code" if one_time_code else input_type or None,
                         input_constraints={
@@ -1633,8 +1758,8 @@ class AutopilotWebService:
 
         async def __aexit__(self, exc_type, exc, tb):
             if self.browser is not None:
-                await self.browser.close()
+                await _close_quietly(self.browser.close())
             if self.manager is not None:
-                await self.manager.stop()
+                await _close_quietly(self.manager.stop())
 
 
