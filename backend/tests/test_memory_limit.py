@@ -28,10 +28,11 @@ def test_only_memory_that_cannot_be_reclaimed_counts(tmp_path, files, expected):
 
 @pytest.mark.asyncio
 async def test_a_crawl_ends_before_the_server_runs_out_of_memory(monkeypatch):
-    monkeypatch.setattr(autopilot_web, "memory_used_share", lambda: 0.95)
-    ended = asyncio.Event()
+    started, ended = asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(autopilot_web, "memory_used_share", lambda: 0.95 if started.is_set() else 0.1)
 
     async def crawl():
+        started.set()
         try:
             await asyncio.sleep(60)
         finally:
@@ -41,6 +42,19 @@ async def test_a_crawl_ends_before_the_server_runs_out_of_memory(monkeypatch):
 
     assert reason == autopilot_web._CRAWL_LOW_MEMORY
     assert ended.is_set()
+
+
+@pytest.mark.asyncio
+async def test_a_crawl_does_not_start_on_a_server_without_memory(monkeypatch):
+    monkeypatch.setattr(autopilot_web, "memory_used_share", lambda: 0.95)
+    started = asyncio.Event()
+
+    async def crawl():
+        started.set()
+
+    # A crawl this quick is over before the first look at the memory while it runs.
+    assert await autopilot_web._finish_by(crawl(), deadline=float("inf")) == autopilot_web._CRAWL_LOW_MEMORY
+    assert not started.is_set()
 
 
 def test_the_server_starts_without_the_model_libraries():
