@@ -28,6 +28,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps.auth_deps import get_current_user
 from app.config import get_settings
+from app.database.models.autopilot_job import AutopilotJob
 from app.database.models.execution import ExecutionResult, ExecutionRun, ExecutionStatus, ResultStatus, in_plan_order
 from app.database.models.local_runner import LocalAutopilotSession, LocalDeviceRunner, LocalRunnerJob
 from app.database.models.project import Project
@@ -73,6 +74,7 @@ class RunnerCompleteRequest(BaseModel):
     results: list[RunnerCaseResult] = Field(min_length=1, max_length=2000)
     current_package: str | None = Field(default=None, max_length=300)
     current_activity: str | None = Field(default=None, max_length=500)
+    app_version_code: int | None = Field(default=None, ge=0)
     device_name: str | None = Field(default=None, max_length=120)
     platform_version: str | None = Field(default=None, max_length=40)
     screenshot_base64: str | None = Field(default=None, max_length=7_100_000)
@@ -454,6 +456,12 @@ async def claim_job(
     asset = await UploadRepositoryService.get_owned(db, run.app_asset_id, runner.owner_id) if run.app_asset_id else None
     if asset is None or asset.project_id != run.project_id:
         raise HTTPException(status_code=409, detail="The selected application package is unavailable in this project repository")
+    identity = await db.scalar(
+        select(AutopilotJob.analysis).where(
+            AutopilotJob.repository_asset_id == asset.id, AutopilotJob.owner_id == runner.owner_id,
+            AutopilotJob.status == "analyzed",
+        ).order_by(AutopilotJob.updated_at.desc()).limit(1)
+    ) or {}
     cases = []
     for result in pending_results:
         case = result.execution_plan_case or result.test_case
@@ -483,6 +491,9 @@ async def claim_job(
         "app_filename": asset.filename,
         "app_sha256": asset.sha256,
         "app_size_bytes": asset.size_bytes,
+        # Lets the runner refuse to replace a newer build on the phone.
+        "app_package": identity.get("package_name"),
+        "app_version_code": identity.get("version_code"),
         "artifact_path": f"{get_settings().API_V1_PREFIX}/local-runners/{runner.id}/jobs/{run.id}/artifact",
         "cases": cases,
     }
@@ -777,6 +788,7 @@ async def complete_job(
             "platform_version": run.platform_version,
             "current_package": payload.current_package,
             "current_activity": payload.current_activity,
+            "app_version_code": payload.app_version_code,
             **evidence_ids,
         }
         record_ui_outcome(result, update.business_reference)

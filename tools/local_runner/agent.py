@@ -433,6 +433,10 @@ def execute_android_job(app_path: Path, job: dict[str, Any], appium_url: str, st
     from appium.options.android import UiAutomator2Options
     from selenium.common.exceptions import NoSuchElementException
     from selenium.webdriver.support.ui import WebDriverWait
+    if __package__:
+        from .autopilot_android import installed_version_code, refuse_older_build
+    else:
+        from autopilot_android import installed_version_code, refuse_older_build
 
     if job.get("target_kind") != "android":
         raise RuntimeError("This Windows runner only accepts Android jobs. Pair a Mac runner for iOS.")
@@ -478,6 +482,10 @@ def execute_android_job(app_path: Path, job: dict[str, Any], appium_url: str, st
     }
     if job.get("platform_version"):
         capabilities["appium:platformVersion"] = str(job["platform_version"])
+    adb = _adb_executable()
+    refuse_older_build(
+        installed_version_code(adb, configured_device, str(job.get("app_package") or "")), job.get("app_version_code"),
+    )
     options = UiAutomator2Options().load_capabilities(capabilities)
     driver = webdriver.Remote(appium_url, options=options)
     results: list[dict[str, Any]] = []
@@ -598,6 +606,8 @@ def execute_android_job(app_path: Path, job: dict[str, Any], appium_url: str, st
             "results": results,
             "current_package": app_package,
             "current_activity": app_activity,
+            # The build that was really tested, whichever one was selected.
+            "app_version_code": installed_version_code(adb, configured_device, str(target_package or app_package or "")),
             "device_name": configured_device,
             "platform_version": driver.capabilities.get("platformVersion") or driver.capabilities.get("appium:platformVersion"),
             "screenshot_base64": base64.b64encode(screenshot).decode("ascii") if screenshot else None,

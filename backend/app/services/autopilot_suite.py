@@ -2852,7 +2852,11 @@ class AutopilotSuiteService:
         """Apply a confirmation already observed on this exact UAT transition."""
         from app.services.autopilot_discovery import AutopilotDiscoveryService
 
-        if not discovery.full_uat_exploration or not transition.prompt_path:
+        if not transition.prompt_path:
+            return None
+        origin = next((screen for screen in discovery.screens if screen.screen_id == transition.from_screen_id), None)
+        signs_in = origin is not None and bool(AutopilotDiscoveryService._credential_controls(origin))
+        if not discovery.full_uat_exploration and not signs_in:
             return None
         live = AutopilotDiscoveryService._runtime_prompt_observation(
             driver, source, Path("."), target_kind, persist_evidence=False,

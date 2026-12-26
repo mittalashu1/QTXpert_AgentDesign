@@ -2880,6 +2880,20 @@ def _require_verified_sign_in(
         raise AutopilotSignInRequired(discovery)
 
 
+def _public_cases_can_run(discovery: AutopilotDiscoveryResult) -> bool:
+    """Tell a sign-in that was sent and failed from one that still needs values."""
+    if _discovery_observed_credential_rejection(discovery) or not _discovery_is_ready_for_cases(discovery):
+        return False
+    reason = str(discovery.stop_reason or "").casefold()
+    if "authentication checkpoint" in reason or "otp checkpoint" in reason:
+        return False
+    # More than the sign-in form itself has to be reachable.
+    return any(
+        not any(control.input_capable and control.input_kind == "credential" for control in screen.controls)
+        for screen in discovery.screens
+    )
+
+
 def _saved_authentication_was_rejected(
     discovery: Optional[AutopilotDiscoveryResult],
     setup: Optional[AutopilotSetupProfile],
@@ -7237,8 +7251,11 @@ async def _discover_for_queued_suite(
     # their existing full-UAT exploration setting.
     legacy_exploration = request.include_transaction_submissions is None
     explore_isolated_uat = legacy_exploration and request.execution_mode == "full_uat" and request.confirm_isolated_uat
+    # Asking for transactions on a verified UAT app also lets the crawl accept
+    # the app's own confirmations; declining them would hide what follows.
     if (
-        legacy_exploration and request.execution_mode == "functional" and request.run_all_eligible and not request.prompt_only
+        (legacy_exploration or request.include_transaction_submissions and request.confirm_isolated_uat)
+        and request.execution_mode == "functional" and request.run_all_eligible and not request.prompt_only
         and request.target_kind in {"android", "ios"} and settings.AUTOPILOT_FULL_UAT_SANDBOX_VERIFIED
     ):
         try:
@@ -7268,7 +7285,7 @@ async def _discover_for_queued_suite(
             saved and saved.can_continue and saved.exploration_cursor
             and saved.provider == discovery_request.provider and saved.device_name == discovery_request.device_name
             and saved.local_runner_id == discovery_request.local_runner_id and saved.skip_sign_in == request.skip_sign_in
-            and not saved.full_uat_exploration and not saved.observe_only
+            and saved.full_uat_exploration == explore_isolated_uat and not saved.observe_only
             and saved.transaction_journey_mapping_requested == discovery_request.include_transaction_journeys
             and (saved.discovery_modules if saved.discovery_modules is not None else stored_modules) == effective_modules
         ):
@@ -7288,7 +7305,16 @@ async def _discover_for_queued_suite(
         # Losing the phone says nothing about the sign-in. Reconnect first.
         phone_lost = result.local_session_interrupted and not _discovery_observed_credential_rejection(result)
         if not phone_lost:
-            _require_verified_sign_in(result, request)
+            try:
+                _require_verified_sign_in(result, request)
+            except AutopilotSignInRequired:
+                if not _public_cases_can_run(result):
+                    raise
+                # One failed sign-in is enough. Test what needs no account, then
+                # ask the person about the sign-in with those results in hand.
+                logger.info("autopilot_pipeline_continues_without_sign_in job_id=%s", job_id)
+                request = request.model_copy(update={"skip_sign_in": True})
+                break
         advanced = previous is None or (
             result.screen_count > previous.screen_count
             or result.control_count > previous.control_count
@@ -7406,6 +7432,7 @@ async def _run_queued_suite(
     error = None
     run_status = "completed"
     discovery_for_replay = None
+    sign_in_failed = False
     try:
         async with AsyncSessionLocal() as db:
             record = await _safe_job_record(db, job_id, owner_id)
@@ -7419,9 +7446,11 @@ async def _run_queued_suite(
             await save_suite_iteration(db, job_id, run_id, "running")
             await db.commit()
             if request.discover_first:
+                without_sign_in = request.skip_sign_in
                 request, discovery_for_replay = await _discover_for_queued_suite(
                     job_id, owner_id, run_id, request, settings, db,
                 )
+                sign_in_failed = request.skip_sign_in and not without_sign_in
                 record = await _safe_job_record(db, job_id, owner_id)
                 current = _suite_run_state(record)
                 if record is None or current is None or current.run_id != run_id:
@@ -7437,7 +7466,14 @@ async def _run_queued_suite(
             result = await _execute_autopilot_suite(
                 job_id, request, user, settings, db, run_id=run_id, discovery_for_replay=discovery_for_replay,
             )
-            if result.sign_in_required:
+            if sign_in_failed:
+                result = result.model_copy(update={"sign_in_required": True})
+                run_status = "waiting_for_input"
+                error = (
+                    "Sign-in could not be verified, so only the cases that need no sign-in were run. "
+                    "Review the saved Test Data, then run again."
+                )
+            elif result.sign_in_required:
                 run_status = "waiting_for_input"
                 error = "Sign-in could not be verified. Review the saved Test Data, then run discovery again."
     except AutopilotStopped:
@@ -7446,8 +7482,10 @@ async def _run_queued_suite(
         run_status = "waiting_for_input"
         error = str(exc.detail)
     except HTTPException as exc:
-        run_status = "failed"
-        error = str(exc.detail)
+        run_status = "waiting_for_input" if sign_in_failed else "failed"
+        error = (
+            "Sign-in could not be verified. Review the saved Test Data to continue." if sign_in_failed else str(exc.detail)
+        )
     except Exception:
         run_status = "failed"
         error = "Execution was interrupted. Completed results are available in the report."

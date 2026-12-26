@@ -109,6 +109,16 @@ _AUTH_SUBMIT_TERMS = (
     "sign in", "sign-in", "log in", "login", "continue to account", "continue",
     "next", "unlock", "authenticate",
 )
+# Offers an app makes around sign-in. Declining them never cancels the sign-in,
+# and accepting them would change the phone or the account.
+_OPTIONAL_SIGN_IN_OFFER = re.compile(
+    r"\b(?:biometrics?|finger ?print|face ?id|touch ?id|passkey|notifications?|save (?:your )?password|"
+    r"remember (?:me|this device)|trust this device|rate (?:us|the app)|update (?:now|available))\b",
+    re.I,
+)
+_PUBLIC_ENTRY_CONTROL = re.compile(
+    r"\b(?:guest|demo|browse|explore|without (?:an account|signing in|logging in|sign[- ]?in|login))\b", re.I,
+)
 _INPUT_CLASSES = {
     "android.widget.EditText",
     "android.widget.AutoCompleteTextView",
@@ -216,6 +226,37 @@ class AutopilotDiscoveryService:
             ):
                 return dialog
         return None
+
+    @classmethod
+    def _prompt_message(cls, root: Optional[ET.Element], choices: list[RuntimePromptChoice]) -> Optional[str]:
+        """Return the visible question around the observed choices."""
+        labels = {cls._normalize(choice.label) for choice in choices}
+        if root is None or not labels:
+            return None
+        scope = None
+        for node in root.iter():
+            # Document order visits an outer container before the dialog in it.
+            found = {cls._normalize(cls._semantic_label(item.attrib)) for item in node.iter()}
+            if labels <= found and any(cls._prompt_copy(item) not in {"", *labels} for item in node.iter()):
+                scope = node
+        if scope is None:
+            return None
+        parts = list(dict.fromkeys(
+            text for item in scope.iter() if (text := cls._prompt_copy(item, raw=True)) and cls._normalize(text) not in labels
+        ))
+        message = re.sub(r"\S+@\S+", "[email]", " ".join(" ".join(parts).split()))
+        message = re.sub(r"\+?\d(?:[\s-]?\d){3,}", "[number]", message)
+        return message[:300] or None
+
+    @classmethod
+    def _prompt_copy(cls, node: ET.Element, *, raw: bool = False) -> str:
+        class_name = str(node.get("class") or node.get("type") or node.tag)
+        if class_name in _INPUT_CLASSES or class_name.startswith("XCUIElementTypeText"):
+            return ""
+        text = next((
+            value for key in ("text", "content-desc", "label", "name") if (value := (node.get(key) or "").strip())
+        ), "")
+        return text if raw else cls._normalize(text)
 
     @classmethod
     def _runtime_prompt_kind(
@@ -442,6 +483,7 @@ class AutopilotDiscoveryService:
                     )
                 )
 
+        message = cls._prompt_message(root, choices) if kind == "app_confirmation" else None
         prompt_id = cls._runtime_prompt_fingerprint(driver, page_source, target_kind) or hashlib.sha1(
             f"{kind}|{safe_current_activity(driver)}|{'|'.join(choice.key for choice in choices)}".encode(
                 "utf-8", errors="ignore"
@@ -471,6 +513,7 @@ class AutopilotDiscoveryService:
                 "runtime_permission": f"{'iOS' if target_kind == 'ios' else 'Android'} permission prompt",
                 "app_confirmation": "Application confirmation prompt",
             }.get(kind, "Android system prompt"),
+            message=message,
             screenshot_path=str(screenshot_path) if screenshot_path and screenshot_path.exists() else None,
             page_source_path=str(source_path) if source_path else None,
             choices=choices,
@@ -499,6 +542,28 @@ class AutopilotDiscoveryService:
         if any(re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", normalized_label) for token in allow):
             return "allow"
         return None
+
+    @classmethod
+    def _confirms_sign_in(
+        cls, prompt: RuntimePromptObservation, screen: Optional[DiscoveredScreen], control: Optional[DiscoveredControl],
+    ) -> bool:
+        """Recognize a question the app asks to finish an approved sign-in.
+
+        Declining it cancels the sign-in that the person asked for, for example
+        "You are signed in on another device. Proceed / Cancel".
+        """
+        if prompt.kind != "app_confirmation" or screen is None or control is None:
+            return False
+        label = cls._normalize(control.semantic_label)
+        if not cls._credential_controls(screen) or not (cls._is_auth_entry_control(label) or label in _AUTH_SUBMIT_TERMS):
+            return False
+        return not cls._is_optional_offer(prompt)
+
+    @classmethod
+    def _is_optional_offer(cls, prompt: RuntimePromptObservation) -> bool:
+        return bool(_OPTIONAL_SIGN_IN_OFFER.search(prompt.message or "")) or any(
+            cls._normalize(choice.label).strip(" .!?…") in {"not now", "no thanks"} for choice in prompt.choices
+        )
 
     @staticmethod
     def _ordered_system_prompt_choices(
@@ -1647,6 +1712,27 @@ class AutopilotDiscoveryService:
         return []
 
     @classmethod
+    def _leave_failed_sign_in(cls, screen: DiscoveredScreen, visited_edges: set[tuple[str, str]]) -> bool:
+        """Keep only the public way out of a sign-in form that already failed.
+
+        Everything else on the form is closed, so the crawl can neither send the
+        same sign-in again nor start a password reset or registration from it.
+        """
+        public = {
+            control.control_id for control in screen.controls
+            if _PUBLIC_ENTRY_CONTROL.search(control.semantic_label or "")
+            and not cls._is_auth_entry_control(control.semantic_label)
+            and (screen.screen_id, control.control_id) not in visited_edges
+            and cls._eligible_navigation_controls([control], set())
+        }
+        if not public:
+            return False
+        visited_edges.update(
+            (screen.screen_id, control.control_id) for control in screen.controls if control.control_id not in public
+        )
+        return True
+
+    @classmethod
     def _has_signed_in_account_evidence(cls, screen: DiscoveredScreen) -> bool:
         labels = [control.semantic_label for control in screen.controls if control.enabled]
         normalized = [cls._normalize(label) for label in labels]
@@ -2681,16 +2767,13 @@ class AutopilotDiscoveryService:
                     pending_prompt_links.clear()
                 if request.observe_only:
                     break
-                from_sign_in = bool(
-                    source_screen and trigger_control
-                    and self._credential_controls(source_screen)
-                    and self._is_auth_entry_control(trigger_control.semantic_label)
-                )
-                allow_app_confirmation = (
+                from_sign_in = self._confirms_sign_in(prompt, source_screen, trigger_control)
+                allow_app_confirmation = from_sign_in or (
                     request.full_uat_exploration
                     and request.confirm_isolated_uat
                     and self.settings.full_uat_target_is_allowed(request.target_kind, target_identity, package_hint)
-                    and (from_sign_in or source_screen is None or source_screen.screen_id not in transaction_screen_ids)
+                    and (source_screen is None or source_screen.screen_id not in transaction_screen_ids)
+                    and not self._is_optional_offer(prompt)
                 )
                 attempted = attempted_prompt_choices[prompt.prompt_id]
                 remaining = [choice for choice in prompt.choices if choice.key not in attempted]
@@ -3482,6 +3565,8 @@ class AutopilotDiscoveryService:
                             and not out_of_time
                             and not otp_keys and (username_stage or password_stage)
                             and not feedback_code
+                            # A question from the app proves that Login was sent.
+                            and not transition_prompt_path
                             and not self._runtime_prompt_kind(driver, post_native_source, request.target_kind)
                             and submit.enabled and not is_ios
                             and current_submit is not None
@@ -3644,6 +3729,20 @@ class AutopilotDiscoveryService:
                                 "No credential values or page text were recorded."
                             )
                             logging.getLogger(__name__).info("%s", warnings[-1])
+                            question = next((
+                                prompt for prompt in runtime_prompts for step in transition_prompt_path
+                                if prompt.prompt_id == step.prompt_id and prompt.kind == "app_confirmation"
+                            ), None)
+                            if question is not None:
+                                answers = ", ".join(
+                                    choice.label for choice in question.choices for step in transition_prompt_path
+                                    if step.prompt_id == question.prompt_id and step.choice_key == choice.key
+                                )
+                                return screen, True, (
+                                    f"After Login the app asked: \"{question.message or question.title}\". "
+                                    f"Autopilot answered {answers or 'it'}, and the app returned to its sign-in form. "
+                                    "Check this account in the app before retrying."
+                                )
                             return (
                                 screen,
                                 True,
@@ -3690,6 +3789,14 @@ class AutopilotDiscoveryService:
                         verified_otp_fields.discard(self.runtime_input_key(
                             screen.screen_id, control.control_id, control.input_kind or "credential",
                         ))
+                # Missing sign-in values are asked for first. A sign-in that was
+                # sent and failed must not hold back what needs no account.
+                sign_in_failed = "max_actions=" not in reason_text and not reason_text.startswith((
+                    "authentication checkpoint", "otp checkpoint",
+                ))
+                if sign_in_failed and self._leave_failed_sign_in(screen, visited_edges):
+                    warnings.append("Sign-in did not finish. Discovery continued with the part of the app that needs no sign-in.")
+                    return screen, False, reason, True
                 if (not stack and pending_landing is None) or "max_actions=" in reason_text:
                     return screen, blocked, reason, False
                 if reason_text.startswith("authentication checkpoint") and not any(
@@ -3716,7 +3823,7 @@ class AutopilotDiscoveryService:
                         warnings.append(
                             f"Authentication branch recovery could not return to an observed app screen: {type(exc).__name__}."
                         )
-                        return screen, True, reason, False
+                        break
                     if pending_landing is not None and self._looks_like_loading_screen(recovered):
                         if not duplicate and recovered.screen_id not in saved_screens:
                             screens.remove(recovered)
@@ -3764,6 +3871,34 @@ class AutopilotDiscoveryService:
                                 "and continued other safe journeys."
                             )
                         return recovered, False, reason, True
+                # Back can close the app from its sign-in form. Open it again and
+                # carry on from the public screen it starts on.
+                if (
+                    package_hint and not is_ios and pending_landing is None
+                    and not stop_requested() and time.monotonic() < crawl_deadline
+                ):
+                    try:
+                        reopened, _, _ = activate_verified_target_surface(
+                            driver, package_hint, expected_activity=activity_hint,
+                            force_launch=True, preserve_known_system_prompt=True,
+                        )
+                        if reopened:
+                            recovered, _ = capture(persist_evidence=False, require_target=True)
+                            settle_deadline = min(crawl_deadline, time.monotonic() + 12)
+                            while self._looks_like_loading_screen(recovered) and time.monotonic() < settle_deadline:
+                                time.sleep(0.8)
+                                recovered, _ = capture(persist_evidence=False, require_target=True)
+                            if recovered.screen_id in ancestor_ids:
+                                stack[:] = stack[:ancestor_ids.index(recovered.screen_id)]
+                                warnings.append(
+                                    "A sign-in branch needs input or review. Discovery reopened the app "
+                                    "and continued other safe journeys."
+                                )
+                                return recovered, False, reason, True
+                    except AndroidDeviceDisconnected:
+                        raise
+                    except Exception as exc:
+                        warnings.append(f"Could not reopen the uploaded app after sign-in: {type(exc).__name__}.")
                 warnings.append(
                     "The authentication branch was not retried because no previously observed parent screen could be restored."
                 )

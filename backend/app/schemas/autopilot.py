@@ -1158,6 +1158,8 @@ class RuntimePromptObservation(BaseModel):
     kind: Literal["location_settings", "runtime_permission", "app_confirmation", "other"]
     surface: Literal["android_system", "ios_system", "application"] = "android_system"
     title: Optional[str] = None
+    # The question the app asked, without typed values, emails or long numbers.
+    message: Optional[str] = None
     screenshot_path: Optional[str] = Field(default=None, exclude=True)
     page_source_path: Optional[str] = Field(default=None, exclude=True)
     screenshot_asset_id: Optional[UUID] = None

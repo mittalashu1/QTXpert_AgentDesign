@@ -271,6 +271,31 @@ class LocalRunnerProtocolTests(unittest.TestCase):
         self.assertEqual([item["status"] for item in report["results"]], ["blocked", "failed"])
         driver.quit.assert_called_once()
 
+    def test_execution_never_replaces_a_newer_build_and_records_the_tested_one(self):
+        driver = MagicMock()
+        driver.get_screenshot_as_png.return_value = b"png"
+        driver.page_source = "<screen/>"
+        driver.capabilities = {"appium:appPackage": "com.example.app"}
+        driver.current_package = "com.example.app"
+        driver.current_activity = ".MainActivity"
+        found = MagicMock(stdout="Packages:\n  Package [com.example.app] (1a2b3c):\n    versionCode=404 minSdk=24\n")
+        for selected, opens in (("380", False), ("404", True), (None, True)):
+            with self.subTest(selected=selected):
+                job = {
+                    "target_kind": "android", "app_package": "com.example.app", "app_version_code": selected,
+                    "cases": [{"result_id": "one", "steps": ["assert-visible id :: target"]}],
+                }
+                with patch("appium.webdriver.Remote", return_value=driver) as remote, patch(
+                    "agent.inspect_local_stack", return_value={"devices": ["emulator-5554"]},
+                ), patch("agent.time.sleep"), patch("autopilot_android.subprocess.run", return_value=found):
+                    if opens:
+                        report = execute_android_job(Path("app.apk"), job, "http://127.0.0.1:4723")
+                        self.assertEqual(report["app_version_code"], 404)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "newer build \\(404\\)"):
+                            execute_android_job(Path("app.apk"), job, "http://127.0.0.1:4723")
+                        remote.assert_not_called()
+
     def test_cancelled_lease_prevents_device_actions(self):
         driver = MagicMock()
         driver.get_screenshot_as_png.return_value = b"png"

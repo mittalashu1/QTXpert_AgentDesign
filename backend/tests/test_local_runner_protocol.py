@@ -147,13 +147,14 @@ async def test_claim_preserves_preflight_blocks_and_returns_only_pending_cases(m
     blocked = SimpleNamespace(id=uuid4(), status=ResultStatus.BLOCKED)
     run = SimpleNamespace(id=job.execution_run_id, results=[pending, blocked], execution_plan=None, app_asset_id=uuid4(), project_id=runner.project_id, target_kind="android", device_name="emulator-5554", platform_version=None, target_metadata={}, started_at=None)
     asset = SimpleNamespace(id=run.app_asset_id, project_id=run.project_id, filename="app.apk", sha256="a" * 64, size_bytes=123)
-    db = SimpleNamespace(scalar=AsyncMock(side_effect=[job, run]), get=AsyncMock(return_value=None), commit=AsyncMock())
+    db = SimpleNamespace(scalar=AsyncMock(side_effect=[job, run, {"package_name": "com.example.app", "version_code": "380"}]), get=AsyncMock(return_value=None), commit=AsyncMock())
     monkeypatch.setattr(local_runners, "_authenticate_runner", AsyncMock(return_value=(runner, "secret")))
     monkeypatch.setattr(local_runners.UploadRepositoryService, "get_owned", AsyncMock(return_value=asset))
     result = await local_runners.claim_job(runner.id, db, "Bearer secret")
     assert [item["result_id"] for item in result["cases"]] == [str(pending.id)]
     assert blocked.status == ResultStatus.BLOCKED
     assert result["app_sha256"] == asset.sha256
+    assert (result["app_package"], result["app_version_code"]) == ("com.example.app", "380")
     assert job.status == "leased" and job.attempt_count == 1
     assert job.lease_token_hash == _digest(result["lease_token"])
     assert run.status == ExecutionStatus.RUNNING
