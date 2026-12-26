@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps.auth_deps import get_current_user
 from app.config import Settings, get_settings
 from app.database.models.user import User
-from app.database.models.autopilot_job import AutopilotJob
+from app.database.models.autopilot_job import AutopilotJob, job_list_options, saved_analysis_sha
 from app.database.models.uploaded_asset import UploadedAsset
 from app.database.repositories.requirement_repository import ProjectRepository
 from app.database.session import AsyncSessionLocal, get_db_session
@@ -43,7 +43,7 @@ async def _repair_project_mobile_assets(
         jobs = list(
             (
                 await db.scalars(
-                    select(AutopilotJob).where(
+                    select(AutopilotJob).options(*job_list_options()).where(
                         AutopilotJob.owner_id == owner_id,
                         AutopilotJob.target_kind.in_(["android", "ios"]),
                         AutopilotJob.status != "superseded",
@@ -54,8 +54,7 @@ async def _repair_project_mobile_assets(
         )
         changed = False
         for job in jobs:
-            analysis = job.analysis if isinstance(job.analysis, dict) else {}
-            sha256 = str(analysis.get("sha256") or "").strip().lower()
+            sha256 = str(saved_analysis_sha(job) or "").strip().lower()
             if not sha256 and job.repository_asset_id is None:
                 continue
             asset = None

@@ -1,10 +1,6 @@
 """Excel (.xlsx) exporter using openpyxl."""
 import io
 
-from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill
-from openpyxl.utils import get_column_letter
-
 from app.database.models.generation_run import GenerationRun
 from app.exports.base import Exporter, ExportResult
 
@@ -20,6 +16,10 @@ class ExcelExporter(Exporter):
     format_name = "excel"
 
     def export(self, run: GenerationRun) -> ExportResult:
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, PatternFill
+        from openpyxl.utils import get_column_letter
+
         workbook = Workbook()
         sheet = workbook.active
         sheet.title = "Test Cases"

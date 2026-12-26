@@ -25,7 +25,7 @@ from app.api.deps.auth_deps import get_current_user
 from app.config import Settings, get_settings
 from app.database.models.autopilot_execution import AutopilotExecution
 from app.database.models.autopilot_input import AutopilotInputRecord
-from app.database.models.autopilot_job import AutopilotJob, AutopilotSetupDraft
+from app.database.models.autopilot_job import AutopilotJob, AutopilotSetupDraft, job_list_options, saved_analysis_sha
 from app.database.models.autopilot_plan import AutopilotPlan
 from app.database.models.confirmed_test_target import ConfirmedTestTarget
 from app.database.models.autopilot_application_map import AutopilotApplicationMap
@@ -194,6 +194,7 @@ _REPOSITORY_MATERIALIZATION_TASKS: set[str] = set()
 _ACTIVE_SUITE_RUNS: set[str] = set()
 _SUITE_CASES_CHECKED: dict[str, int] = {}
 _SUITE_CASES_TOTAL: dict[str, int] = {}
+_SUITE_CASES_WAITING: dict[str, int] = {}
 _RUN_STALE_AFTER = timedelta(minutes=30)
 # A suite worker refreshes its run while it works, so a quiet run was lost in a
 # restart and can be started again without waiting for the general limit.
@@ -783,11 +784,10 @@ def _record_surface_key(record: AutopilotJob) -> tuple[str, str, str, str]:
     )
     identity = str(getattr(record, "surface_identity", None) or "")
     if not identity:
-        analysis = getattr(record, "analysis", None) or {}
         identity = normalize_surface_identity(
             target_kind,
             target_url=getattr(record, "target_url", None),
-            artifact_sha256=analysis.get("sha256") if isinstance(analysis, dict) else None,
+            artifact_sha256=saved_analysis_sha(record),
             filename=getattr(record, "filename", None),
         )
     key = str(getattr(record, "surface_key", None) or build_surface_key(profile_id, target_kind, identity))
@@ -885,7 +885,7 @@ async def _surface_matches(
     """Find active versions in Postgres, falling back to local manifests."""
     records: list[AutopilotJob] = []
     try:
-        query = select(AutopilotJob).where(
+        query = select(AutopilotJob).options(*job_list_options()).where(
             AutopilotJob.owner_id == user.id,
             or_(AutopilotJob.surface_key == surface_key, AutopilotJob.surface_key == ""),
             AutopilotJob.status != "superseded",
@@ -1135,14 +1135,8 @@ async def _link_repository_asset(
 def _job_analysis_sha(job: object) -> str:
     """Read a content hash from either a durable row or a local manifest."""
 
-    analysis = getattr(job, "analysis", None)
-    if analysis is None and isinstance(job, dict):
-        analysis = job.get("analysis")
-    if isinstance(analysis, dict):
-        value = str(analysis.get("sha256") or "").strip().lower()
-        if re.fullmatch(r"[0-9a-f]{64}", value):
-            return value
-    return ""
+    value = str(saved_analysis_sha(job) or "").strip().lower()
+    return value if re.fullmatch(r"[0-9a-f]{64}", value) else ""
 
 
 async def _repair_legacy_repository_link(
@@ -4302,10 +4296,12 @@ async def get_autopilot_report_tabs(
     project_id = await _active_project(db, user, x_qtxpert_project_id, settings)
     records: list[AutopilotJob] = []
     try:
-        query = select(AutopilotJob).where(
+        query = select(AutopilotJob).options(*job_list_options()).where(
             AutopilotJob.owner_id == user.id,
             AutopilotJob.status != "superseded",
         )
+        if project_id is not None:
+            query = query.where(or_(AutopilotJob.project_id == project_id, AutopilotJob.project_id.is_(None)))
         candidates = list((await db.scalars(query.order_by(AutopilotJob.created_at.desc()).limit(500))).all())
         records = []
         changed = False
@@ -5617,10 +5613,12 @@ async def get_latest_autopilot_job(
     """Restore the latest Autopilot result for the active project."""
     service = _service(settings)
     project_id = await _active_project(db, user, x_qtxpert_project_id, settings)
-    query = select(AutopilotJob).where(
+    query = select(AutopilotJob).options(*job_list_options()).where(
         AutopilotJob.owner_id == user.id,
         AutopilotJob.status != "superseded",
     )
+    if project_id is not None:
+        query = query.where(or_(AutopilotJob.project_id == project_id, AutopilotJob.project_id.is_(None)))
     if surface_key:
         # Include legacy rows whose surface key was added by migration 0019;
         # their profile/target identity is reconstructed below.
@@ -5651,6 +5649,9 @@ async def get_latest_autopilot_job(
             (item for item in candidates if not surface_key or _record_surface_key(item)[3] == surface_key),
             None,
         )
+        if record is not None:
+            # The list left the documents out. Only this job needs them.
+            record = await _job_record(db, record.job_id, user.id)
     except Exception as exc:  # pragma: no cover - exercised by an unavailable provider
         try:
             await db.rollback()
@@ -7082,6 +7083,11 @@ async def _execute_autopilot_suite(
         selected.sort(key=lambda item: not (item.readiness == "executable" and item.steps))
         if not payload.run_all_eligible:
             selected = selected[: payload.max_tests]
+        if payload.skip_sign_in and not discovery.authenticated_surface_observed:
+            # A guest cannot do these, and asking for an account in each of them says nothing new.
+            selected = [item for item in selected if item.readiness == "executable" or not (
+                item.requires_auth or item.bucket in {"uat", "sit", "integration"}
+            )]
         candidates = [item for item in selected if item.readiness == "executable" and item.steps]
         deferred = [item for item in selected if item not in candidates]
         if not candidates:
@@ -7112,6 +7118,7 @@ async def _execute_autopilot_suite(
             progress: dict[str, Any] = {}
             if run_id:
                 _SUITE_CASES_TOTAL[run_id] = len(candidates)
+                _SUITE_CASES_WAITING[run_id] = len(deferred) if payload.include_deferred else 0
                 progress = {
                     "on_case_progress": partial(_SUITE_CASES_CHECKED.__setitem__, run_id),
                     "on_results": lambda results: _save_suite_run_progress(job_id, owner_id, run_id, results, settings),
@@ -7618,6 +7625,7 @@ async def _run_queued_suite(
         _ACTIVE_SUITE_RUNS.discard(run_id)
         _SUITE_CASES_CHECKED.pop(run_id, None)
         _SUITE_CASES_TOTAL.pop(run_id, None)
+        _SUITE_CASES_WAITING.pop(run_id, None)
 
     async with AsyncSessionLocal() as db:
         record = await db.scalar(
@@ -7709,6 +7717,7 @@ async def get_autopilot_suite_run(
         return run.model_copy(update={
             "cases_checked": max(run.completed_cases, _SUITE_CASES_CHECKED.get(run.run_id, 0)),
             "total_cases": _SUITE_CASES_TOTAL.get(run.run_id, 0),
+            "waiting_cases": _SUITE_CASES_WAITING.get(run.run_id, 0),
         })
     return run
 

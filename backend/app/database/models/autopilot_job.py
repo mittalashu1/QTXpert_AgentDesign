@@ -5,7 +5,7 @@ from typing import Optional
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, false
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, column_property, defer, mapped_column, undefer
 
 from app.database.models.mixins import TimestampMixin, UUIDPrimaryKeyMixin
 from app.database.session import Base
@@ -99,5 +99,32 @@ class AutopilotJob(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
     )
+
+
+# The hash of the analysed file, readable without loading the whole analysis.
+AutopilotJob.analysis_sha256 = column_property(AutopilotJob.__table__.c.analysis["sha256"].as_string(), deferred=True)
+
+
+def saved_analysis_sha(job: object) -> Optional[str]:
+    """The analysed file's hash from a full job, a listed job or a local manifest."""
+    if isinstance(job, AutopilotJob) and "analysis" not in vars(job):
+        return vars(job).get("analysis_sha256")
+    analysis = job.get("analysis") if isinstance(job, dict) else getattr(job, "analysis", None)
+    return analysis.get("sha256") if isinstance(analysis, dict) else None
+
+
+def job_list_options(*keep: str) -> list:
+    """Read jobs for a list without their documents.
+
+    One job can hold several megabytes of analysis, screens and results. A
+    list that loads them for every past run exhausts a small server.
+    """
+    documents = (
+        "analysis", "discovery", "suite_execution", "setup_profile", "plan", "application_map", "case_reviews",
+    )
+    return [
+        *(defer(getattr(AutopilotJob, name), raiseload=True) for name in documents if name not in keep),
+        undefer(AutopilotJob.analysis_sha256),
+    ]
 
 

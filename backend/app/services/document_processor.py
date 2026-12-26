@@ -15,12 +15,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Callable, Dict
 
-import docx
-import openpyxl
 import yaml
-from pptx import Presentation
-from pypdf import PdfReader
-import xlrd
 
 
 class UnsupportedDocumentTypeError(ValueError):
@@ -28,11 +23,16 @@ class UnsupportedDocumentTypeError(ValueError):
 
 
 def _extract_pdf(data: bytes) -> str:
+    # The document libraries take about 30 MB, so they are loaded when a file needs them.
+    from pypdf import PdfReader
+
     reader = PdfReader(io.BytesIO(data))
     return "\n".join(page.extract_text() or "" for page in reader.pages)
 
 
 def _extract_docx(data: bytes) -> str:
+    import docx
+
     document = docx.Document(io.BytesIO(data))
     paragraphs = [p.text for p in document.paragraphs]
     for table in document.tables:
@@ -77,6 +77,8 @@ def _extract_csv(data: bytes) -> str:
 
 
 def _extract_xlsx(data: bytes) -> str:
+    import openpyxl
+
     workbook = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     lines: list[str] = []
     for sheet in workbook.worksheets:
@@ -89,6 +91,8 @@ def _extract_xlsx(data: bytes) -> str:
 
 
 def _extract_xls(data: bytes) -> str:
+    import xlrd
+
     workbook = xlrd.open_workbook(file_contents=data)
     lines: list[str] = []
     for sheet in workbook.sheets():
@@ -101,6 +105,8 @@ def _extract_xls(data: bytes) -> str:
 
 
 def _extract_pptx(data: bytes) -> str:
+    from pptx import Presentation
+
     presentation = Presentation(io.BytesIO(data))
     lines: list[str] = []
     for index, slide in enumerate(presentation.slides, start=1):

@@ -95,7 +95,7 @@ async def recover_interrupted_autopilot_jobs(settings: Settings) -> int:
     try:
         async with AsyncSessionLocal() as db:
             rows = await db.scalars(
-                select(AutopilotJob)
+                select(AutopilotJob.job_id)
                 .where(
                     AutopilotJob.status.in_(["uploaded", "analyzing"]),
                     AutopilotJob.updated_at >= cutoff,
@@ -103,7 +103,7 @@ async def recover_interrupted_autopilot_jobs(settings: Settings) -> int:
                 .order_by(AutopilotJob.updated_at.desc())
                 .limit(10)
             )
-            job_ids = [row.job_id for row in rows.all()]
+            job_ids = list(rows.all())
     except Exception as exc:
         # A database quota outage must not make a healthy HTTP process look
         # like an application crash. The health endpoint reports the same
