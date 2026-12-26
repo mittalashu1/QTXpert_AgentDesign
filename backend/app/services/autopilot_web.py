@@ -289,6 +289,30 @@ async def _page_headings(page: Any) -> tuple[list[str], list[str]]:
     return dialog, main
 
 
+async def _blocking_dialog(page: Any) -> Any:
+    """The open dialog that keeps clicks from the rest of the page, or null.
+
+    A cookie banner can call itself a modal dialog and still leave the page
+    usable, so try whether any control outside the dialog can be reached.
+    """
+    return await page.evaluate_handle(
+        """() => {
+            const seen = el => el.checkVisibility() && el.getBoundingClientRect().height > 0;
+            const open = Array.from(document.querySelectorAll("dialog, [role=dialog], [aria-modal=true], .modal"))
+                .filter(seen).at(-1);
+            if (!open) return null;
+            const reached = Array.from(document.querySelectorAll("a, button, input, select, textarea, [role=button]"))
+                .filter(el => !open.contains(el) && seen(el)).map(el => {
+                    const box = el.getBoundingClientRect();
+                    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+                    return hit && (el.contains(hit) || hit.contains(el) && !hit.contains(open));
+                }).filter(result => result !== null);
+            if (reached.length) return reached.some(Boolean) ? null : open;
+            return open.matches(":modal, [aria-modal=true]") ? open : null;
+        }"""
+    )
+
+
 async def _close_quietly(closing: Awaitable[Any]) -> None:
     """Close a browser object without waiting forever for one that hangs."""
     try:
@@ -1397,6 +1421,7 @@ class AutopilotWebService:
         *,
         discovery: AutopilotDiscoveryResult | None = None,
         on_case_progress: Callable[[int], None] | None = None,
+        on_rest: Callable[[bool], None] | None = None,
         on_results: Callable[[AutopilotSuiteResult], Awaitable[AutopilotSuiteResult | None]] | None = None,
     ) -> AutopilotSuiteResult:
         """Execute non-mutating web checks and retain per-case evidence."""
@@ -2004,7 +2029,11 @@ class AutopilotWebService:
                         rests += 1
                         if rests < _MAX_RESTS:
                             await _close_quietly(browser.close())
+                            if on_rest is not None:
+                                on_rest(True)
                             await self._wait_for_room()
+                            if on_rest is not None:
+                                on_rest(False)
                     try:
                         await fresh_browser()
                     except Exception:
@@ -2066,6 +2095,7 @@ class AutopilotWebService:
         seen: set[str] = set()
         named_links: dict[str, str] = {}
         nameless_links: dict[str, str] = {}
+        blocking_dialog = await _blocking_dialog(page)
         # Preserve the complete observed control inventory.  Execution remains
         # safe because only allow-listed, non-destructive controls are replayed;
         # truncating the inventory here would hide real journeys from the plan.
@@ -2074,7 +2104,7 @@ class AutopilotWebService:
                 if not await element.is_visible():
                     continue
                 observed = await element.evaluate(
-                    r"""el => {
+                    r"""(el, dialog) => {
                         const references = (el.getAttribute("aria-labelledby") || "").trim().split(/\s+/);
                         const labelledBy = references.filter(Boolean).map(
                             id => el.ownerDocument.getElementById(id)?.textContent || ""
@@ -2108,8 +2138,10 @@ class AutopilotWebService:
                             clipsText: style.textOverflow === "ellipsis" && el.clientWidth > 0
                                 && el.scrollWidth > el.clientWidth,
                             globalNavigation: Boolean(el.closest('header, nav, [role=navigation], [role=tablist], [role=tab]')),
+                            behindDialog: Boolean(dialog) && !dialog.contains(el),
                         };
                     }""",
+                    blocking_dialog,
                     timeout=5000,
                 )
                 tag = observed["tag"]
@@ -2222,6 +2254,9 @@ class AutopilotWebService:
                             nameless_links[control_id] = absolute_url
                         else:
                             named_links.setdefault(absolute_url, control_id)
+                if observed["behindDialog"] and clickable and risk == "safe":
+                    # The same control is tested on the page without the dialog.
+                    risk, reason = "review", "An open dialog covers this control."
                 controls.append(
                     DiscoveredControl(
                         control_id=control_id,

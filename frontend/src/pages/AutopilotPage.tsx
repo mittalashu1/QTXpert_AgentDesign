@@ -272,7 +272,7 @@ type SuiteRunStatus = {
   stop_requested?: boolean;
   request_id?: string | null;
   activity?: "discovery" | "execution";
-  updated_at: string; completed_cases: number; remaining_cases: number; cases_checked?: number; total_cases?: number; waiting_cases?: number; error?: string | null;
+  updated_at: string; completed_cases: number; remaining_cases: number; cases_checked?: number; total_cases?: number; waiting_cases?: number; resting?: boolean; seconds_left?: number | null; error?: string | null;
 };
 type SuiteResult = {
   job_id: string; status: "passed" | "failed" | "partial" | "blocked";
@@ -3586,7 +3586,7 @@ export default function AutopilotPage() {
               ? `${uploadProgress.percent}% uploaded`
               : uploadProgress || (busy && analysisStage === "reconnecting") ? targetName
               : suiteActive && suiteProgress?.activity === "execution" && (suiteProgress.cases_checked || suiteProgress.total_cases)
-              ? `${suiteProgress.cases_checked ?? 0} ${suiteProgress.total_cases ? `of ${suiteProgress.total_cases} ` : ""}cases checked${suiteProgress.waiting_cases ? ` · ${suiteProgress.waiting_cases} more need setup` : ""} · Results are saved during the run`
+              ? `${suiteProgress.cases_checked ?? 0} ${suiteProgress.total_cases ? `of ${suiteProgress.total_cases} ` : ""}cases checked${suiteProgress.waiting_cases ? ` · ${suiteProgress.waiting_cases} more need setup` : ""}${suiteProgress.seconds_left ? ` · About ${Math.max(1, Math.round(suiteProgress.seconds_left / 60))} min left` : ""} · ${suiteProgress.resting ? "Waiting for the server to free memory, then the run continues by itself" : "Results are saved during the run"}`
               : liveDiscovery ? `${liveDiscovery.screen_count} ${liveDiscovery.screen_count === 1 ? "screen" : "screens"} observed`
               : suiteActive ? targetName
               : activeActivity?.state === "discovering" || discoveryBusy ? targetName

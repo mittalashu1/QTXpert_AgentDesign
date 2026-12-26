@@ -3776,3 +3776,15 @@ def test_a_finished_or_different_crawl_replaces_the_saved_map(changes):
     latest = _phone_crawl(["welcome"], **changes)
 
     assert _merge_discovery_snapshot(saved, latest) is latest
+
+
+def test_the_time_left_is_estimated_once_enough_cases_are_checked(monkeypatch):
+    monkeypatch.setitem(autopilot_module._SUITE_STARTED, "run", autopilot_module.time.monotonic() - 60)
+    monkeypatch.setitem(autopilot_module._SUITE_CASES_TOTAL, "run", 30)
+
+    left = {}
+    for checked in (1, 10, 30):
+        monkeypatch.setitem(autopilot_module._SUITE_CASES_CHECKED, "run", checked)
+        left[checked] = autopilot_module._suite_seconds_left("run")
+
+    assert left == {1: None, 10: 120, 30: None}

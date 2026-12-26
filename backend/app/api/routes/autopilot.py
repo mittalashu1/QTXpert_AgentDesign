@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import shutil
+import time
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
@@ -195,6 +196,10 @@ _ACTIVE_SUITE_RUNS: set[str] = set()
 _SUITE_CASES_CHECKED: dict[str, int] = {}
 _SUITE_CASES_TOTAL: dict[str, int] = {}
 _SUITE_CASES_WAITING: dict[str, int] = {}
+_SUITE_STARTED: dict[str, float] = {}
+_SUITE_RESTING: dict[str, bool] = {}
+# An estimate from fewer cases than this would jump around.
+_ESTIMATE_AFTER_CASES = 5
 # Running discovery again always looks at the website again.
 _WEB_MAP_REUSE = timedelta(minutes=60)
 _RUN_STALE_AFTER = timedelta(minutes=30)
@@ -7147,8 +7152,10 @@ async def _execute_autopilot_suite(
             if run_id:
                 _SUITE_CASES_TOTAL[run_id] = len(candidates)
                 _SUITE_CASES_WAITING[run_id] = len(deferred) if payload.include_deferred else 0
+                _SUITE_STARTED[run_id] = time.monotonic()
                 progress = {
                     "on_case_progress": partial(_SUITE_CASES_CHECKED.__setitem__, run_id),
+                    "on_rest": partial(_SUITE_RESTING.__setitem__, run_id),
                     "on_results": lambda results: _save_suite_run_progress(job_id, owner_id, run_id, results, settings),
                 }
             result = await _run_suite_without_db_connection(
@@ -7654,6 +7661,8 @@ async def _run_queued_suite(
         _SUITE_CASES_CHECKED.pop(run_id, None)
         _SUITE_CASES_TOTAL.pop(run_id, None)
         _SUITE_CASES_WAITING.pop(run_id, None)
+        _SUITE_STARTED.pop(run_id, None)
+        _SUITE_RESTING.pop(run_id, None)
 
     async with AsyncSessionLocal() as db:
         record = await db.scalar(
@@ -7731,6 +7740,14 @@ async def start_autopilot_suite(
     return run
 
 
+def _suite_seconds_left(run_id: str) -> Optional[int]:
+    """Estimate the time left from the average time of the cases checked so far."""
+    checked, total = _SUITE_CASES_CHECKED.get(run_id, 0), _SUITE_CASES_TOTAL.get(run_id, 0)
+    if run_id not in _SUITE_STARTED or checked < _ESTIMATE_AFTER_CASES or total <= checked:
+        return None
+    return round((time.monotonic() - _SUITE_STARTED[run_id]) / checked * (total - checked))
+
+
 @router.get("/{job_id}/suite/run", response_model=AutopilotSuiteRunStatus | None)
 async def get_autopilot_suite_run(
     job_id: str,
@@ -7753,6 +7770,8 @@ async def get_autopilot_suite_run(
             "cases_checked": max(run.completed_cases, _SUITE_CASES_CHECKED.get(run.run_id, 0)),
             "total_cases": _SUITE_CASES_TOTAL.get(run.run_id, 0),
             "waiting_cases": _SUITE_CASES_WAITING.get(run.run_id, 0),
+            "resting": _SUITE_RESTING.get(run.run_id, False),
+            "seconds_left": _suite_seconds_left(run.run_id),
         })
     return run
 
