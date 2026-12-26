@@ -272,7 +272,7 @@ type SuiteRunStatus = {
   stop_requested?: boolean;
   request_id?: string | null;
   activity?: "discovery" | "execution";
-  updated_at: string; completed_cases: number; remaining_cases: number; cases_checked?: number; error?: string | null;
+  updated_at: string; completed_cases: number; remaining_cases: number; cases_checked?: number; total_cases?: number; error?: string | null;
 };
 type SuiteResult = {
   job_id: string; status: "passed" | "failed" | "partial" | "blocked";
@@ -3547,7 +3547,7 @@ export default function AutopilotPage() {
               : busy && analysisStage === "reconnecting" ? "Checking for the saved analysis"
               : suiteActive && suiteProgress?.status === "queued" ? "Run queued"
               : suiteActive && suiteProgress?.activity === "execution"
-                ? suiteProgress.cases_checked ? "Testing the app" : "Preparing cases and connecting to the target"
+                ? suiteProgress.cases_checked || suiteProgress.total_cases ? "Testing the app" : "Preparing cases and connecting to the target"
               : suiteActive && suiteProgress?.activity === "discovery" ? "Discovering screens and journeys"
               : discoveryBusy || restoredDiscoveryActive || resumeBusy || activeActivity?.state === "discovering" ? "Discovering screens and journeys"
               : suiteBusy ? "Starting execution" : analysisMilestone}
@@ -3557,8 +3557,8 @@ export default function AutopilotPage() {
               : uploadProgress?.phase === "uploading" && uploadProgress.percent != null
               ? `${uploadProgress.percent}% uploaded`
               : uploadProgress || (busy && analysisStage === "reconnecting") ? targetName
-              : suiteActive && suiteProgress?.activity === "execution" && suiteProgress.cases_checked
-              ? `${suiteProgress.cases_checked} cases checked · Evidence saves as each batch finishes`
+              : suiteActive && suiteProgress?.activity === "execution" && (suiteProgress.cases_checked || suiteProgress.total_cases)
+              ? `${suiteProgress.cases_checked ?? 0} ${suiteProgress.total_cases ? `of ${suiteProgress.total_cases} ` : ""}cases checked · Results are saved during the run`
               : liveDiscovery ? `${liveDiscovery.screen_count} ${liveDiscovery.screen_count === 1 ? "screen" : "screens"} observed`
               : suiteActive ? targetName
               : activeActivity?.state === "discovering" || discoveryBusy ? targetName

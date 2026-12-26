@@ -6,6 +6,7 @@ import logging
 import re
 import shutil
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Awaitable, Callable, Optional, TypeVar
 from uuid import UUID, uuid4
@@ -192,6 +193,7 @@ def _log_checkpoint_submission_rejection(
 _REPOSITORY_MATERIALIZATION_TASKS: set[str] = set()
 _ACTIVE_SUITE_RUNS: set[str] = set()
 _SUITE_CASES_CHECKED: dict[str, int] = {}
+_SUITE_CASES_TOTAL: dict[str, int] = {}
 _RUN_STALE_AFTER = timedelta(minutes=30)
 # A suite worker refreshes its run while it works, so a quiet run was lost in a
 # restart and can be started again without waiting for the general limit.
@@ -230,7 +232,7 @@ def _workspace_activity(record: AutopilotJob, now: datetime) -> AutopilotActivit
     discovery = getattr(record, "activity_detail", None)
     if run and run.status in _ACTIVE_SUITE_STATUSES:
         checked = max(run.completed_cases, _SUITE_CASES_CHECKED.get(run.run_id, 0))
-        selected = run.completed_cases + run.remaining_cases
+        selected = _SUITE_CASES_TOTAL.get(run.run_id) or run.completed_cases + run.remaining_cases
         return AutopilotActivityStatus(
             job_id=record.job_id,
             run_id=run.run_id,
@@ -1973,16 +1975,26 @@ def _web_pass_was_cut_short(discovery: AutopilotDiscoveryResult) -> bool:
     return discovery.target_kind == "web" and discovery.stop_reason in {_CRAWL_LOW_MEMORY, _CRAWL_TIME_LIMIT}
 
 
-def _guest_map_is_ready(discovery: Optional[AutopilotDiscoveryResult], payload: AutopilotDiscoveryRequest) -> bool:
-    """Whether a crawl that just asked for sign-in already mapped all guest pages."""
+def _web_map_is_ready(
+    discovery: Optional[AutopilotDiscoveryResult], payload: AutopilotDiscoveryRequest, *, for_cases: bool = False,
+) -> bool:
+    """Whether a crawl that just ended already mapped every page that this one would visit.
+
+    That is a crawl that asked for sign-in when the person continues as a guest,
+    and before a test run also the same crawl of pages that need no sign-in.
+    """
+    asked_for_sign_in = bool(discovery) and any(item.category == "credential" for item in discovery.input_requests)
     if (
-        discovery is None or not payload.skip_sign_in or discovery.skip_sign_in or payload.continuation_token
+        discovery is None or payload.continuation_token
+        or not (
+            payload.skip_sign_in and not discovery.skip_sign_in and asked_for_sign_in
+            or for_cases and (payload.skip_sign_in or not asked_for_sign_in)
+        )
         or discovery.target_kind != "web" or discovery.can_continue or discovery.observe_only
         or discovery.authenticated_surface_observed or not _discovery_is_ready_for_cases(discovery)
         or discovery.full_uat_exploration != payload.full_uat_exploration
         or (discovery.discovery_modules or []) != (payload.scope_modules or [])
         or _web_pass_was_cut_short(discovery)
-        or not any(item.category == "credential" for item in discovery.input_requests)
     ):
         return False
     finished = datetime.fromisoformat(str(discovery.finished_at).replace("Z", "+00:00"))
@@ -6357,8 +6369,8 @@ async def _discover_autopilot_target(
         existing_discovery,
         **({"include_authentication": False} if payload.skip_sign_in else {}),
     )
-    if _guest_map_is_ready(existing_discovery, payload):
-        reason = "The pages that need no sign-in were mapped by the previous pass."
+    if _web_map_is_ready(existing_discovery, payload, for_cases=bool(run_id)):
+        reason = "The previous pass had just mapped these pages."
         result = existing_discovery.model_copy(deep=True, update={
             "status": "completed", "stop_reason": reason, "checkpoint_message": None,
             "started_at": datetime.now(timezone.utc).isoformat(), "finished_at": datetime.now(timezone.utc).isoformat(),
@@ -7097,6 +7109,13 @@ async def _execute_autopilot_suite(
                 "provider": "playwright",
                 "target_url": job.get("target_url") if setup.progressive_intake else payload.target_url or job.get("target_url"),
             })
+            progress: dict[str, Any] = {}
+            if run_id:
+                _SUITE_CASES_TOTAL[run_id] = len(candidates)
+                progress = {
+                    "on_case_progress": partial(_SUITE_CASES_CHECKED.__setitem__, run_id),
+                    "on_results": lambda results: _save_suite_run_progress(job_id, owner_id, run_id, results, settings),
+                }
             result = await _run_suite_without_db_connection(
                 db,
                 AutopilotWebService(settings, service).safe_suite,
@@ -7106,6 +7125,7 @@ async def _execute_autopilot_suite(
                 input_values=input_values,
                 sensitive_input_keys=sensitive_input_keys,
                 discovery=discovery,
+                **progress,
             )
             deferred_results = AutopilotSuiteService._deferred_results(deferred) if payload.include_deferred else []
             result = result.model_copy(update={
@@ -7597,6 +7617,7 @@ async def _run_queued_suite(
     finally:
         _ACTIVE_SUITE_RUNS.discard(run_id)
         _SUITE_CASES_CHECKED.pop(run_id, None)
+        _SUITE_CASES_TOTAL.pop(run_id, None)
 
     async with AsyncSessionLocal() as db:
         record = await db.scalar(
@@ -7687,6 +7708,7 @@ async def get_autopilot_suite_run(
     if run and run.status == "running":
         return run.model_copy(update={
             "cases_checked": max(run.completed_cases, _SUITE_CASES_CHECKED.get(run.run_id, 0)),
+            "total_cases": _SUITE_CASES_TOTAL.get(run.run_id, 0),
         })
     return run
 

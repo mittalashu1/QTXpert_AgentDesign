@@ -14,10 +14,11 @@ import logging
 import re
 import time
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from typing import Any, Awaitable, Coroutine, Iterable, Mapping, Optional
+from typing import Any, Awaitable, Callable, Coroutine, Iterable, Mapping, Optional
 from urllib.parse import urldefrag, urljoin, urlparse
 from uuid import uuid4
 
@@ -104,6 +105,9 @@ _TRANSACTION_SECONDS = 300
 _CASE_SECONDS = 240
 _CASE_LOW_MEMORY = "The server was low on memory, so this case was not checked. Run it again on its own."
 _BROWSER_CALL_SECONDS = 20
+_SETTLE_SECONDS = 6
+_SAVE_RESULTS_SECONDS = 20
+_HOST_CHECK_SECONDS = 60
 # How long the crawl may take to end by itself before it is ended.
 _STOP_GRACE_SECONDS = 5
 _DEADLINE_GRACE_SECONDS = 15
@@ -174,6 +178,64 @@ class _CaseGuard:
         if self.reason is None or self.context is None:
             self._task.cancel()
         await asyncio.wait({self._task})
+
+
+class _PageRequests:
+    """The data requests of a page that are still open.
+
+    Playwright's own network-idle state is reached once per page load, so it
+    says nothing about a list that a click asks for.
+    """
+
+    def __init__(self, page: Any) -> None:
+        self._open: dict[Any, float] = {}
+        page.on("request", self._started)
+        page.on("requestfinished", lambda request: self._open.pop(request, None))
+        page.on("requestfailed", lambda request: self._open.pop(request, None))
+
+    def _started(self, request: Any) -> None:
+        if request.resource_type in {"fetch", "xhr", "script"}:
+            self._open[request] = time.perf_counter()
+
+    async def settle(self, timeout: float = _SETTLE_SECONDS) -> None:
+        """Wait until the page has its data. A request that stays open for long is not waited for."""
+        deadline = time.perf_counter() + timeout
+        quiet = 0
+        while quiet < 3 and time.perf_counter() < deadline and not stop_requested():
+            await asyncio.sleep(0.1)
+            oldest = time.perf_counter() - timeout
+            quiet = 0 if any(started > oldest for started in self._open.values()) else quiet + 1
+
+
+@dataclass
+class _LookedAtPage:
+    """A page that cases which only look at it can share."""
+
+    key: tuple[str, str]
+    context: Any
+    page: Any
+    response: Any
+
+
+_LOOKING_STEPS = frozenset({
+    "launch_app", "inspect_ui", "capture_evidence", "wait_for_state", "assert_visible", "assert_text", "assert_url",
+})
+
+
+def _only_looks(test: QTXTestIR) -> bool:
+    return (
+        test.bucket != "security" and not test.requires_auth
+        and all(step.action in _LOOKING_STEPS for step in test.steps)
+    )
+
+
+def _looks_together(tests: Iterable[QTXTestIR]) -> list[QTXTestIR]:
+    """Put the cases that only look at one screen after each other."""
+    groups: dict[Any, list[QTXTestIR]] = {}
+    for position, test in enumerate(tests):
+        screen = next((step.screen_id for step in test.steps if step.screen_id), None)
+        groups.setdefault((screen, test.page_url) if _only_looks(test) else position, []).append(test)
+    return [test for group in groups.values() for test in group]
 
 
 def _page_key(address: str) -> str:
@@ -348,6 +410,7 @@ class AutopilotWebService:
     def __init__(self, settings: Settings, prototype: AutopilotPrototypeService):
         self.settings = settings
         self.prototype = prototype
+        self._checked_hosts: dict[tuple[str, str], tuple[float, asyncio.Future[bool]]] = {}
 
     @classmethod
     def _is_video_case(cls, test: QTXTestIR) -> bool:
@@ -679,13 +742,16 @@ class AutopilotWebService:
             current_page_url: Optional[str] = None
             browser_restarts = 0
             interrupted: set[str] = set()
+            requests: _PageRequests
 
             def observe_document_response(response):
                 if response.request.is_navigation_request():
                     document_status[response.url] = response.status
 
             async def open_page():
+                nonlocal requests
                 opened = await context.new_page()
+                requests = _PageRequests(opened)
                 opened.on("dialog", partial(self._record_dialog, dialogs, self._protected_values(input_values)))
                 opened.on("response", observe_document_response)
                 return opened
@@ -712,7 +778,8 @@ class AutopilotWebService:
                 return await asyncio.wait_for(inspect_page(**options), timeout=_PAGE_INSPECTION_SECONDS)
 
             async def inspect_page(*, status_code: Optional[int] = None, persist_evidence: bool = True,
-                                   within_module: bool = False):
+                                   within_module: bool = False, opened_by: Optional[str] = None):
+                await requests.settle()
                 html = await page.content()
                 title = (await page.title())[:300]
                 # A click on href="#" adds an empty fragment to the same page.
@@ -781,8 +848,10 @@ class AutopilotWebService:
                     others = [item.page_label or "" for item in screens if urldefrag(item.url or "")[0] != address]
                     if all(urldefrag(item.url)[0] != address for item in sharing):
                         name = distinct_page_title([*dialog, *headings], address, [title, *others]) or title
-                    elif dialog:
-                        name = distinct_page_title(dialog, "", [title]) or title
+                    else:
+                        # A dialog has its own heading. Another view, such as a
+                        # category, is known by the control that opened it.
+                        name = distinct_page_title(dialog or filter(None, [opened_by]), "", [title]) or title
                 # The site's name, repeated as a heading, must not replace the page's own.
                 described = DiscoveredScreen(
                     screen_id=screen_id, fingerprint=fingerprint, url=page.url, title=name or None,
@@ -1020,7 +1089,7 @@ class AutopilotWebService:
                                 except Exception:
                                     pass
                                 dialogs[:] = [item for item in dialogs if not _answers_the_user(item)]
-                                probe_screen, duplicate = await append_screen(within_module=bool(
+                                probe_screen, duplicate = await append_screen(opened_by=control.semantic_label, within_module=bool(
                                     modules and not is_transit(control.semantic_label) and (
                                         current.in_requested_scope or matches_module(modules, control.semantic_label)
                                     ),
@@ -1043,6 +1112,9 @@ class AutopilotWebService:
                                     queue_links(before_sign_in)
                                     if probe_screen.screen_id != before_sign_in.screen_id:
                                         queue_links(probe_screen)
+                                elif not duplicate and _same_origin(target_url, page.url):
+                                    # A category or tab can list pages that no other view links to.
+                                    queue_links(probe_screen)
                                 if probe_screen.url and _same_origin(target_url, probe_screen.url):
                                     normalized_probe_url = same_page(urldefrag(probe_screen.url)[0])
                                     if normalized_probe_url not in visited and normalized_probe_url not in queue:
@@ -1317,6 +1389,8 @@ class AutopilotWebService:
         sensitive_input_keys: Optional[set[str]] = None,
         *,
         discovery: AutopilotDiscoveryResult | None = None,
+        on_case_progress: Callable[[int], None] | None = None,
+        on_results: Callable[[AutopilotSuiteResult], Awaitable[AutopilotSuiteResult | None]] | None = None,
     ) -> AutopilotSuiteResult:
         """Execute non-mutating web checks and retain per-case evidence."""
         job = await self.prototype.load_job(job_id)
@@ -1347,11 +1421,56 @@ class AutopilotWebService:
         signed_in_page = None
         sign_in_unavailable = False
         browser_restarts = 0
+        videos = 0
+        looked_at: _LookedAtPage | None = None
+        saved_count, saved_at = 0, time.perf_counter()
+
+        def summary() -> AutopilotSuiteResult:
+            passed = sum(item.status == "passed" for item in results)
+            failed = sum(item.status == "failed" for item in results)
+            return AutopilotSuiteResult(
+                job_id=job_id,
+                target_kind="web",
+                target_url=target_url,
+                provider="playwright",
+                status="passed" if results and passed == len(results)
+                else "partial" if passed or failed and passed + failed < len(results) else "failed" if failed else "blocked",
+                started_at=started_at.isoformat(),
+                finished_at=datetime.now(timezone.utc).isoformat(),
+                duration_seconds=round(time.perf_counter() - started, 2),
+                device_name="Chromium (headless)",
+                selected_count=len(tests),
+                remaining_count=len(tests) - len(results),
+                sign_in_required=sign_in_unavailable and not request.skip_sign_in,
+                executed_count=passed + failed,
+                passed_count=passed,
+                failed_count=failed,
+                skipped_count=len(results) - passed - failed,
+                deferred_count=0,
+                promoted_count=0,
+                bucket_counts=self._bucket_counts(tests),
+                tests=list(results),
+            )
+
+        async def stop_looking() -> None:
+            nonlocal looked_at
+            if looked_at is not None:
+                closing, looked_at = looked_at.context.close(), None
+                await _close_quietly(closing)
+
         evidence_root = self.prototype._job_dir(job_id) / "evidence" / "web-suite" / uuid4().hex
         async with self._playwright_context() as (manager, browser):
-            pending = deque(tests)
+            pending = deque(tests if sign_in_observed else _looks_together(tests))
             retried: set[str] = set()
             while pending:
+                if on_results is not None and len(results) > saved_count and (
+                    time.perf_counter() - saved_at >= _SAVE_RESULTS_SECONDS
+                ):
+                    saved = await on_results(summary())
+                    if saved is not None and len(saved.tests) == len(results):
+                        # The saved results point to stored evidence.
+                        results = list(saved.tests)
+                    saved_count, saved_at = len(results), time.perf_counter()
                 test = pending.popleft()
                 # A transaction cannot be tried twice, so it starts with more room.
                 sends = any(step.action == "assert_confirmation" for step in test.steps)
@@ -1359,7 +1478,7 @@ class AutopilotWebService:
                     (memory_used_share() or 0) >= (_TRANSACTION_START_SHARE if sends else _BROWSER_RESTART_SHARE)
                 ):
                     browser_restarts += 1
-                    signed_in_context = signed_in_page = None
+                    signed_in_context = signed_in_page = looked_at = None
                     browser = await self._restart_browser(manager, browser)
                 if stop_requested() or (sign_in_unavailable and not request.skip_sign_in):
                     break
@@ -1405,6 +1524,18 @@ class AutopilotWebService:
                     # non-sensitive continuation cases.
                     video_requested = False
                 video_status: str | None = None
+                if video_requested and videos >= self.settings.AUTOPILOT_VIDEO_MAX_ASSETS:
+                    # The report keeps no more recordings than this.
+                    video_requested = False
+                    evidence["video_status"] = "not_persisted_limit"
+                look_key = (
+                    (urldefrag(destination or target_url)[0], first_screen.screen_id if first_screen else "")
+                    if not sign_in_observed and _only_looks(test) else None
+                )
+                if looked_at is not None and (looked_at.key != look_key or looked_at.page.is_closed()):
+                    await stop_looking()
+                shared_page = looked_at
+                view_opened = False
                 context = None
                 page = None
                 dialogs: list[str] = []
@@ -1436,9 +1567,13 @@ class AutopilotWebService:
                         )
                     if reused_context:
                         context = signed_in_context
+                    elif shared_page is not None:
+                        context = shared_page.context
                     else:
                         try:
-                            context = await browser.new_context(**context_options)
+                            context = await asyncio.wait_for(
+                                browser.new_context(**context_options), timeout=_BROWSER_CALL_SECONDS,
+                            )
                         except Exception:
                             if not video_requested:
                                 raise
@@ -1446,14 +1581,23 @@ class AutopilotWebService:
                             context = await browser.new_context(ignore_https_errors=False)
                         await context.route("**/*", self._route_handler(images=test.test_id not in retried))
                     guard.context = context
-                    page = signed_in_page if reused_context else await context.new_page()
+                    page = (
+                        signed_in_page if reused_context else shared_page.page if shared_page is not None
+                        else await context.new_page()
+                    )
                     page.on("dialog", dialog_handler)
                     navigation_timeout = self.settings.AUTOPILOT_WEB_TIMEOUT_SECONDS * 1000
-                    response = await page.goto(
-                        destination or target_url,
-                        wait_until="domcontentloaded",
-                        timeout=navigation_timeout,
-                    )
+                    if shared_page is not None:
+                        response = shared_page.response
+                    else:
+                        requests = _PageRequests(page) if look_key else None
+                        response = await page.goto(
+                            destination or target_url,
+                            wait_until="domcontentloaded",
+                            timeout=navigation_timeout,
+                        )
+                        if requests is not None:
+                            await requests.settle()
                     if discovery and destination and sign_in_observed:
                         redirected = urldefrag(page.url)[0] != urldefrag(destination)[0]
                         denied = response is not None and response.status in {401, 403}
@@ -1492,7 +1636,8 @@ class AutopilotWebService:
                     if status_code is not None and status_code >= 400:
                         raise AssertionError(f"Website returned HTTP {status_code}")
                     actions.append({"action": "navigate", "screen_id": first_screen.screen_id if first_screen else None})
-                    for opened_id, opener in self._opening_path(openers, first_screen.screen_id if first_screen else ""):
+                    opening = self._opening_path(openers, first_screen.screen_id if first_screen else "")
+                    for opened_id, opener in opening if shared_page is None else []:
                         # The screen is a dialog or view that a control opens on this page.
                         element = page.locator(f"{opener.locators[0].value} >> visible=true").first
                         try:
@@ -1503,6 +1648,7 @@ class AutopilotWebService:
                             ) from None
                         dialogs[:] = [item for item in dialogs if not _answers_the_user(item)]
                         actions.append({"action": "open", "target": opener.semantic_label, "screen_id": opened_id})
+                    view_opened = not dialogs
                     if share_sign_in:
                         signed_in_context = context
                         signed_in_page = page
@@ -1591,7 +1737,7 @@ class AutopilotWebService:
                             # Many pages draw their content after they have loaded.
                             try:
                                 await page.locator(f"{step.locator_value} >> visible=true").first.wait_for(
-                                    state="visible", timeout=5000,
+                                    state="visible", timeout=8000,
                                 )
                             except Exception:
                                 pass
@@ -1770,24 +1916,25 @@ class AutopilotWebService:
                     if signed_in_context is not None and context is signed_in_context:
                         if page is not None:
                             page.remove_listener("dialog", dialog_handler)
+                    elif look_key and view_opened and not dialogs and guard.reason is None:
+                        page.remove_listener("dialog", dialog_handler)
+                        looked_at = _LookedAtPage(look_key, context, page, response)
                     elif context is not None:
-                        try:
-                            # Playwright finalizes the WebM only when its
-                            # context closes. Resolve the path afterwards.
-                            await context.close()
-                        except Exception:
-                            if video_requested and video_status is None:
-                                video_status = "close_failed"
+                        looked_at = None
+                        # Playwright finalizes the WebM only when its
+                        # context closes. Resolve the path afterwards.
+                        await _close_quietly(context.close())
                     if video_requested and video_status != "unsupported":
                         if sensitive_case:
                             video_status = "suppressed_sensitive_input"
                         elif page is not None and getattr(page, "video", None) is not None:
                             try:
-                                raw_path = await page.video.path()
+                                raw_path = await asyncio.wait_for(page.video.path(), timeout=_BROWSER_CALL_SECONDS)
                                 video_path = Path(str(raw_path))
                                 if video_path.is_file() and video_path.stat().st_size <= self.settings.AUTOPILOT_VIDEO_MAX_BYTES:
                                     evidence["video_path"] = str(video_path)
                                     video_status = "captured"
+                                    videos += 1
                                 else:
                                     try:
                                         video_path.unlink(missing_ok=True)
@@ -1807,7 +1954,7 @@ class AutopilotWebService:
                     retried.add(test.test_id)
                     pending.appendleft(test)
                     browser_restarts += 1
-                    signed_in_context = signed_in_page = None
+                    signed_in_context = signed_in_page = looked_at = None
                     browser = await self._restart_browser(manager, browser)
                     continue
                 results.append(
@@ -1826,33 +1973,10 @@ class AutopilotWebService:
                         page_url=test.page_url,
                     )
                 )
-        passed = sum(item.status == "passed" for item in results)
-        failed = sum(item.status == "failed" for item in results)
-        blocked = sum(item.status == "blocked" for item in results)
-        finished_at = datetime.now(timezone.utc)
-        return AutopilotSuiteResult(
-            job_id=job_id,
-            target_kind="web",
-            target_url=target_url,
-            provider="playwright",
-            status="passed" if results and passed == len(results)
-            else "partial" if passed or failed and blocked else "failed" if failed else "blocked",
-            started_at=started_at.isoformat(),
-            finished_at=finished_at.isoformat(),
-            duration_seconds=round(time.perf_counter() - started, 2),
-            device_name="Chromium (headless)",
-            selected_count=len(tests),
-            remaining_count=len(tests) - len(results),
-            sign_in_required=sign_in_unavailable and not request.skip_sign_in,
-            executed_count=passed + failed,
-            passed_count=passed,
-            failed_count=failed,
-            skipped_count=blocked,
-            deferred_count=0,
-            promoted_count=0,
-            bucket_counts=self._bucket_counts(tests),
-            tests=results,
-        )
+                if on_case_progress is not None:
+                    on_case_progress(len(results))
+            await stop_looking()
+        return summary()
 
     @staticmethod
     async def _confirmation_appeared(page: Any, expected: str, messages: list[str]) -> bool:
@@ -2157,16 +2281,29 @@ class AutopilotWebService:
             await route.abort("blockedbyclient")
             return
         request_url = str(route.request.url)
-        if request_url.startswith(("http://", "https://")):
-            try:
-                self.prototype.validate_web_url(
-                    request_url,
-                    allow_private=self.settings.APP_ENV == "local",
-                )
-            except ValueError:
-                await route.abort("blockedbyclient")
-                return
+        if request_url.startswith(("http://", "https://")) and not await self._host_is_allowed(request_url):
+            await route.abort("blockedbyclient")
+            return
         await route.continue_()
+
+    async def _host_is_allowed(self, url: str) -> bool:
+        """Apply the URL policy without holding up the server while a name resolves."""
+
+        def allowed() -> bool:
+            try:
+                self.prototype.validate_web_url(url, allow_private=self.settings.APP_ENV == "local")
+            except ValueError:
+                return False
+            return True
+
+        parts = urlparse(url)
+        host = (parts.scheme, parts.netloc)
+        now = time.monotonic()
+        checked = self._checked_hosts.get(host)
+        if checked is None or now - checked[0] >= _HOST_CHECK_SECONDS or checked[1].cancelled():
+            checked = (now, asyncio.ensure_future(asyncio.to_thread(allowed)))
+            self._checked_hosts[host] = checked
+        return await asyncio.shield(checked[1])
 
     @staticmethod
     def _bucket_counts(tests: Iterable[QTXTestIR]) -> dict[str, int]:

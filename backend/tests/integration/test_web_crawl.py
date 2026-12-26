@@ -15,7 +15,9 @@ from sqlalchemy import select, update
 from app.api.routes import autopilot
 from app.config import Settings
 from app.database.models.autopilot_job import AutopilotJob
-from app.schemas.autopilot import AutopilotDiscoveryRequest, AutopilotJobStatus
+from app.schemas.autopilot import (
+    AutopilotDiscoveryRequest, AutopilotJobStatus, AutopilotSuiteRequest, QTXIRStep, QTXTestIR,
+)
 from app.services import autopilot_stop, autopilot_web
 
 # Every page has a "Log in" link and a hidden sign-in dialog, like most shops.
@@ -31,11 +33,17 @@ PAGES = {
 }
 
 
+VISITS: list[str] = []
+
+
 class Shop(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
     def do_GET(self):
+        VISITS.append(self.path)
+        if self.path.startswith("/late"):
+            time.sleep(1.5)
         refused = self.path == "/refused"
         self.send_response(403 if refused else 200)
         self.send_header("Content-Type", "text/html")
@@ -70,6 +78,7 @@ async def crawl(tmp_path, monkeypatch):
         request = AutopilotDiscoveryRequest(provider="playwright", target_kind="web", target_url=url, **options)
         return await service.discover("shop", request)
 
+    run.service = service
     return run
 
 
@@ -203,6 +212,83 @@ async def test_a_login_dialog_does_not_keep_a_guest_from_the_pages(crawl, dialog
     assert (len(guest.screens), guest.status) == (7, "completed")
 
 
+async def test_products_that_a_slow_site_loads_late_are_visited(crawl, shop, monkeypatch):
+    load = "fetch('%s').then(r => r.text()).then(t => { document.getElementById('list').innerHTML = t })"
+    monkeypatch.setitem(PAGES, "/", f"""<title>STORE</title><button id=laptops onclick="{load % '/late-laptops'}">Laptops tab</button>
+        <div id=list></div><script>{load % '/late-phones'}</script>""")
+    monkeypatch.setitem(PAGES, "/late-phones", '<a href="/item?id=1">Phone</a>')
+    monkeypatch.setitem(PAGES, "/late-laptops", '<a href="/item?id=2">Laptop</a>')
+    for number in (1, 2):
+        monkeypatch.setitem(PAGES, f"/item?id={number}", f"<title>STORE</title><h2>Item {number}</h2>")
+
+    names = [screen.page_label for screen in (await crawl(shop)).screens]
+
+    assert {"Item 1", "Item 2"} <= set(names)
+    assert len(names) == len(set(names)), names
+
+
+async def test_a_slow_host_lookup_does_not_hold_up_the_server(crawl):
+    lookups = []
+
+    def look_up(url, **_):
+        lookups.append(url)
+        time.sleep(1)
+        if "blocked" in url:
+            raise ValueError
+        return url
+
+    crawl.service.prototype.validate_web_url = look_up
+    checks = asyncio.gather(*(crawl.service._host_is_allowed(url) for url in (
+        "https://shop.example/a", "https://shop.example/b", "https://blocked.example/",
+    )))
+    began = time.monotonic()
+    await asyncio.sleep(0.01)
+    assert time.monotonic() - began < 0.5
+    assert await checks == [True, True, False]
+    assert len(lookups) == 2
+
+
+async def test_a_run_reports_and_saves_its_cases_and_loads_a_page_once_for_those_that_only_look(crawl, dialog_shop, monkeypatch):
+    monkeypatch.setattr(autopilot_web, "_SAVE_RESULTS_SECONDS", 0)
+    discovery = await crawl(dialog_shop, max_actions=40, max_screens=40, skip_sign_in=True)
+    contact = next(screen for screen in discovery.screens if screen.page_label == "New message")
+    cart = next(screen for screen in discovery.screens if screen.url.endswith("/cart"))
+
+    def case(name, screen, action, locator, bucket="ui_positive"):
+        return QTXTestIR(
+            test_id=name, title=name, suite="UI", priority="high", readiness="executable", source="deterministic",
+            bucket=bucket, page_url=screen.url, steps=[QTXIRStep(
+                action=action, description=action, screen_id=screen.screen_id, locator_strategy="css",
+                locator_value=locator, target=locator, value="a@b.example" if action == "fill" else None,
+            )],
+        )
+
+    checked, saved = [], []
+
+    async def save(result):
+        saved.append(len(result.tests))
+        return result
+
+    VISITS.clear()
+    result = await crawl.service.safe_suite(
+        "shop", AutopilotSuiteRequest(target_kind="web", target_url=dialog_shop, skip_sign_in=True), [
+            case("field", contact, "assert_visible", "#mail"),
+            case("cart", cart, "assert_visible", "h2"),
+            case("missing", contact, "assert_visible", "#nothing"),
+            case("typing", contact, "fill", "#mail"),
+            case("heading", contact, "assert_visible", "#contact h5"),
+        ], discovery=discovery, on_case_progress=checked.append, on_results=save,
+    )
+
+    assert {item.test_id: item.status for item in result.tests} == {
+        "field": "passed", "missing": "failed", "heading": "passed", "cart": "passed", "typing": "passed",
+    }
+    assert checked == [1, 2, 3, 4, 5]
+    assert saved == [1, 2, 3, 4]
+    # One visit for the three cases that look at the dialog, and one for the case that types.
+    assert sum(path in {"/", "/index.html"} for path in VISITS) == 2, VISITS
+
+
 @pytest.mark.parametrize("message, is_an_answer", [
     ("Product added", True), ("Thanks for the message!!", True),
     ("Error: cart is undefined", False), ("Could not save. Request failed", False),
@@ -258,10 +344,14 @@ async def test_continuing_as_a_guest_reuses_a_complete_guest_map(crawl, dialog_s
         provider="playwright", target_kind="web", target_url=dialog_shop, skip_sign_in=True,
     )
 
-    assert autopilot._guest_map_is_ready(discovery, request)
-    assert not autopilot._guest_map_is_ready(discovery.model_copy(update={"can_continue": True}), request)
-    assert not autopilot._guest_map_is_ready(discovery, request.model_copy(update={"skip_sign_in": False}))
-    assert not autopilot._guest_map_is_ready(discovery, request.model_copy(update={"scope_modules": ["Cart"]}))
+    assert autopilot._web_map_is_ready(discovery, request)
+    # A test run reuses the crawl that the person just watched. Running discovery again crawls again.
+    crawled_as_guest = discovery.model_copy(update={"skip_sign_in": True})
+    assert autopilot._web_map_is_ready(crawled_as_guest, request, for_cases=True)
+    assert not autopilot._web_map_is_ready(crawled_as_guest, request)
+    assert not autopilot._web_map_is_ready(discovery.model_copy(update={"can_continue": True}), request)
+    assert not autopilot._web_map_is_ready(discovery, request.model_copy(update={"skip_sign_in": False}))
+    assert not autopilot._web_map_is_ready(discovery, request.model_copy(update={"scope_modules": ["Cart"]}))
 
 
 async def test_a_link_whose_name_starts_another_links_name_is_still_found(crawl, shop, monkeypatch):
