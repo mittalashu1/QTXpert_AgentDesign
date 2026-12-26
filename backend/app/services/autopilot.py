@@ -3184,7 +3184,9 @@ class AutopilotPrototypeService:
             # password on the following screen.
             return True
 
-        auth_observed = any(screen_has_auth_checkpoint(screen) for screen in screens)
+        # A guest run leaves out the cases that only an account can perform.
+        guest_run = discovery.target_kind == "web" and discovery.skip_sign_in and not discovery.authenticated_surface_observed
+        auth_observed = not guest_run and any(screen_has_auth_checkpoint(screen) for screen in screens)
         affirmative_checkpoint_labels = {
             "proceed", "continue", "confirm", "yes", "accept", "allow", "enable", "verify", "submit",
         }
