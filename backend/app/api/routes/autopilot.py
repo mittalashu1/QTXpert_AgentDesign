@@ -195,6 +195,8 @@ _ACTIVE_SUITE_RUNS: set[str] = set()
 _SUITE_CASES_CHECKED: dict[str, int] = {}
 _SUITE_CASES_TOTAL: dict[str, int] = {}
 _SUITE_CASES_WAITING: dict[str, int] = {}
+# Running discovery again always looks at the website again.
+_WEB_MAP_REUSE = timedelta(minutes=60)
 _RUN_STALE_AFTER = timedelta(minutes=30)
 # A suite worker refreshes its run while it works, so a quiet run was lost in a
 # restart and can be started again without waiting for the general limit.
@@ -1992,7 +1994,7 @@ def _web_map_is_ready(
     ):
         return False
     finished = datetime.fromisoformat(str(discovery.finished_at).replace("Z", "+00:00"))
-    return datetime.now(timezone.utc) - finished < timedelta(minutes=15)
+    return datetime.now(timezone.utc) - finished < _WEB_MAP_REUSE
 
 
 def _discovery_target_is_verified(discovery: Optional[AutopilotDiscoveryResult]) -> bool:
@@ -7711,8 +7713,15 @@ async def get_autopilot_suite_run(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
     owner_id = user.id
-    await _require_owned_job(_service(settings), job_id, user, owner_id=owner_id)
-    run = _suite_run_state(await _safe_job_record(db, job_id, owner_id))
+    # The page asks this every few seconds, so read only the run itself.
+    record = await db.scalar(
+        select(AutopilotJob)
+        .options(load_only(AutopilotJob.suite_run, AutopilotJob.stop_requested))
+        .where(AutopilotJob.job_id == job_id, AutopilotJob.owner_id == owner_id)
+    )
+    if record is None:
+        await _require_owned_job(_service(settings), job_id, user, owner_id=owner_id)
+    run = _suite_run_state(record)
     if run and run.status == "running":
         return run.model_copy(update={
             "cases_checked": max(run.completed_cases, _SUITE_CASES_CHECKED.get(run.run_id, 0)),

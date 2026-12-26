@@ -493,6 +493,7 @@ const LEGACY_RUN_INSTRUCTIONS = [
   "Use supplied or saved Test Data first. Generate other test values when appropriate. Record blockers and continue the remaining journeys.",
 ].join("\n");
 const SIGN_IN_LINES = "User ID:\nPassword:";
+const GUEST_INSTRUCTIONS = /\b(?:as (?:a )?guest|guest only|without (?:signing|logging|sign|log)[ -]?in|(?:do not|don't) (?:sign|log) in|no (?:sign|log)[ -]?in)\b/i;
 const DEFAULT_RUN_INSTRUCTIONS = [
   "Modules: All",
   "Execution scope: Full functional regression",
@@ -503,6 +504,7 @@ const DEFAULT_RUN_INSTRUCTIONS = [
 function instructionsForEditor(saved?: string | null) {
   if (saved == null || saved === LEGACY_RUN_INSTRUCTIONS) return DEFAULT_RUN_INSTRUCTIONS;
   // Saved briefs contain planning text only. Restore the editable blank fields.
+  if (GUEST_INSTRUCTIONS.test(saved)) return saved;
   const brief = saved ? `${SIGN_IN_LINES}\n${saved}` : SIGN_IN_LINES;
   return brief.length <= 8000 ? brief : saved;
 }
@@ -903,6 +905,7 @@ function suiteVideoNote(value: unknown) {
     case "suppressed_sensitive_input": return "Video was withheld while entering sensitive data.";
     case "too_large":
     case "not_persisted_limit": return "Video exceeded the evidence storage limit.";
+    case "not_recorded_small_server": return "No video was recorded, to leave this server's memory to the test.";
     case "captured":
     case undefined:
     case null: return "";
@@ -1876,6 +1879,11 @@ export default function AutopilotPage() {
       try {
         const { data: run } = await apiClient.get<SuiteRunStatus | null>(`/autopilot/${jobId}/suite/run`, { timeout: 15000 });
         if (!watching) return;
+        if (run && !["queued", "running"].includes(run.status)) {
+          // The workspace status can still name the run that just ended.
+          queryClient.setQueryData<typeof workspaceActivity>(["autopilot-activity", selectedProjectId], (activity) =>
+            activity?.run_id === run.run_id && ["queued", "running", "stopping", "discovering"].includes(activity.state) ? null : activity);
+        }
         if (run?.status === "queued" || run?.status === "running") {
           observedActive = true;
           setSuiteProgress({ ...run, jobId });
@@ -1937,7 +1945,7 @@ export default function AutopilotPage() {
       window.removeEventListener("online", resumePolling);
       document.removeEventListener("visibilitychange", resumePolling);
     };
-  }, [analysis?.job_id, workspaceRunId, suiteRequest, applyJob, clearReconnecting, refreshSuiteDefects, refreshReport, refreshWorkflow]);
+  }, [analysis?.job_id, workspaceRunId, suiteRequest, queryClient, selectedProjectId, applyJob, clearReconnecting, refreshSuiteDefects, refreshReport, refreshWorkflow]);
 
   const restoredDiscoveryActive = Boolean(
     analysis && workspaceActivity?.job_id === analysis.job_id
@@ -2645,7 +2653,11 @@ export default function AutopilotPage() {
       }
     } catch (err) {
       if (activeProjectId.current !== discoveringProjectId) return;
-      if (err instanceof AutopilotRequestUnconfirmed || isTemporaryAutopilotError(err)) {
+      if (
+        err instanceof AutopilotRequestUnconfirmed || isTemporaryAutopilotError(err)
+        // An earlier attempt did reach the server. Follow that one.
+        || readableError(err, "").includes("while Runtime Discovery is active for this target")
+      ) {
         resumedDiscovery.current = { jobId, requestId: err instanceof AutopilotRequestUnconfirmed ? err.requestId : undefined };
         if (err instanceof AutopilotRequestUnconfirmed) setContextNotice(err.message);
       } else {
@@ -3550,7 +3562,8 @@ export default function AutopilotPage() {
                 ? suiteProgress.cases_checked || suiteProgress.total_cases ? "Testing the app" : "Preparing cases and connecting to the target"
               : suiteActive && suiteProgress?.activity === "discovery" ? "Discovering screens and journeys"
               : discoveryBusy || restoredDiscoveryActive || resumeBusy || activeActivity?.state === "discovering" ? "Discovering screens and journeys"
-              : suiteBusy ? "Starting execution" : analysisMilestone}
+              : suiteBusy ? "Starting execution"
+              : activeActivity?.state === "running" ? "Testing the app" : analysisMilestone}
           </Typography>
           <Typography variant="body2" color="text.secondary">
             {stopping ? "The current step can finish before the run stops."
