@@ -1,3 +1,4 @@
+from datetime import datetime
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
@@ -54,6 +55,19 @@ class UserOut(BaseModel):
     full_name: str
     role: UserRole
     is_active: bool
+
+
+class AuditEntryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    created_at: datetime
+    user_id: UUID | None
+    action: str
+    resource_type: str
+    resource_id: str | None
+    detail: dict | None
+    ip_address: str | None
 
 
 class TokenPair(BaseModel):

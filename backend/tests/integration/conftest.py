@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.api.middleware import AuditTrailMiddleware
 from app.api.routes.local_runners import _digest
 from app.auth.jwt import create_token
 from app.config import get_settings
@@ -26,9 +27,14 @@ LONG_AGO = datetime.now(timezone.utc) - timedelta(hours=1)
 
 
 @pytest.fixture
-async def world(client):
+async def world(client, monkeypatch):
     if not DATABASE_URL:
         pytest.skip("TEST_POSTGRES_URL is not set")
+
+    async def not_saved(_entry):
+        """The users below are deleted again. test_access_control covers the audit trail."""
+
+    monkeypatch.setattr(AuditTrailMiddleware, "_write", staticmethod(not_saved))
     engine = create_async_engine(DATABASE_URL, poolclass=NullPool)
     sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
 

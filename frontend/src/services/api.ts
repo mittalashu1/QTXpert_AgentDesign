@@ -1,3 +1,4 @@
+import { storedProjectId } from "@/services/selectedProject";
 import { apiClient } from "@/services/apiClient";
 import { postUpload } from "@/services/uploadRequest";
 import {
@@ -39,7 +40,7 @@ import {
   LocalDeviceRunner,
 } from "@/types/domain";
 
-const activeProjectId = () => localStorage.getItem("qtxpert-selected-project") || undefined;
+const activeProjectId = () => storedProjectId() || undefined;
 
 export const authApi = {
   login: (email: string, password: string) =>
