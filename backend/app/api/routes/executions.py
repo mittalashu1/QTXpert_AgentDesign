@@ -67,7 +67,11 @@ def _validated_target(value: str) -> str:
         raise ValueError("Execution target must be an HTTP(S) URL")
     if parsed.hostname.lower() == "localhost":
         raise ValueError("Local execution targets are disabled")
-    for item in socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)):
+    try:
+        found = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"The address {parsed.hostname} could not be found. Check the target URL.") from exc
+    for item in found:
         address = ipaddress.ip_address(item[4][0])
         if address.is_private or address.is_loopback or address.is_link_local or address.is_reserved:
             raise ValueError("Private-network execution targets are disabled")

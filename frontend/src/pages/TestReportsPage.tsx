@@ -84,6 +84,7 @@ function displayStatus(value: string) {
 }
 
 function targetLabel(run: ExecutionRun) {
+  if (run.provider === "manual") return "Run by a person";
   const targetKind = run.target_kind || "web";
   if (targetKind === "android") return `Android · ${run.device_name || "device"}${run.platform_version ? ` · ${run.platform_version}` : ""}`;
   if (targetKind === "ios") return `iOS · ${run.device_name || "device"}${run.platform_version ? ` · ${run.platform_version}` : ""}`;
@@ -344,7 +345,7 @@ export default function TestReportsPage() {
   const summaryPassed = summary.data?.passed_tests ?? 0;
   const summaryPassRate = summaryTotal > 0 ? Math.round(summaryPassed / summaryTotal * 100) : summary.data?.pass_rate ?? 0;
   const metricCards = selectedRun && selectedCounts
-    ? [["Tests in run", selectedCounts.total, "Selected execution snapshot"], ["Pass rate", `${Math.round(selectedCounts.passed / Math.max(selectedCounts.total, 1) * 100)}%`, "Passed ÷ total tests"], ["Failed", selectedCounts.failed, "Needs triage"], ["Blocked / pending", selectedCounts.blocked + selectedCounts.pending + selectedCounts.skipped, "Awaiting conclusive evidence"]]
+    ? [["Tests in run", selectedCounts.total, "Selected execution snapshot"], ["Pass rate", `${Math.round(selectedCounts.passed / Math.max(selectedCounts.total, 1) * 100)}%`, "Passed ÷ total tests"], ["Failed", selectedCounts.failed, "Needs triage"], ["No clear result", selectedCounts.blocked + selectedCounts.pending + selectedCounts.skipped, "Blocked, skipped or pending"]]
     : [["Tests executed", summaryTotal, "Across recorded runs"], ["Pass rate", `${summaryPassRate}%`, "Passed ÷ total tests"], ["Execution runs", summary.data?.execution_runs ?? 0, "Recorded cycles"], ["Open defects", summary.data?.open_defects ?? 0, "Requiring triage"]];
 
   return <Box>
@@ -418,11 +419,11 @@ export default function TestReportsPage() {
             {!selectedRun || !selectedCounts ? <Alert severity="info">Select a run to inspect its results.</Alert> : <>
               <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" spacing={1.25}>
                 <Box sx={{ minWidth: 0 }}><Stack direction="row" spacing={0.75} alignItems="center"><TimelineOutlinedIcon color="primary" /><Typography variant="h6" fontWeight={800} noWrap>{selectedRun.name || "Untitled run"}</Typography></Stack><Typography variant="body2" color="text.secondary" sx={{ mt: 0.35 }}>{targetLabel(selectedRun)} · {providerLabel(selectedRun)} · {runDate(selectedRun)}</Typography></Box>
-                <Stack direction="row" spacing={0.8} alignItems="center"><Chip label={displayStatus(selectedRun.status)} color={statusColor(selectedRun.status)} /><Button size="small" variant="outlined" startIcon={<ReplayOutlinedIcon />} disabled={!selectedRun.execution_plan_id || rerun.isPending || ["queued", "running"].includes(selectedRun.status)} onClick={() => rerun.mutate(selectedRun)}>Rerun</Button></Stack>
+                <Stack direction="row" spacing={0.8} alignItems="center"><Chip label={displayStatus(selectedRun.status)} color={statusColor(selectedRun.status)} /><Button size="small" variant="outlined" startIcon={<ReplayOutlinedIcon />} disabled={selectedRun.provider === "manual" || !selectedRun.execution_plan_id || rerun.isPending || ["queued", "running"].includes(selectedRun.status)} onClick={() => rerun.mutate(selectedRun)}>Rerun</Button></Stack>
               </Stack>
               {rerun.isError && <Alert severity="error" sx={{ mt: 2 }}>{rerun.error instanceof Error ? rerun.error.message : "The run could not be queued again."}</Alert>}
               <Divider sx={{ my: 2 }} />
-              <Grid container spacing={1} sx={{ mb: 2 }}>{[["Total", selectedCounts.total], ["Passed", selectedCounts.passed], ["Failed", selectedCounts.failed], ["Blocked", selectedCounts.blocked + selectedCounts.pending + selectedCounts.skipped]].map(([label, value]) => <Grid key={String(label)} size={{ xs: 6, sm: 3 }}><Box sx={{ p: 1.1, borderRadius: 1.75, bgcolor: "action.hover" }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography variant="h6" fontWeight={800}>{value}</Typography></Box></Grid>)}</Grid>
+              <Grid container spacing={1} sx={{ mb: 2 }}>{[["Total", selectedCounts.total], ["Passed", selectedCounts.passed], ["Failed", selectedCounts.failed], ["Blocked", selectedCounts.blocked], ["Skipped or pending", selectedCounts.skipped + selectedCounts.pending]].map(([label, value]) => <Grid key={String(label)} size={{ xs: 6, sm: 4 }}><Box sx={{ p: 1.1, borderRadius: 1.75, bgcolor: "action.hover" }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography variant="h6" fontWeight={800}>{value}</Typography></Box></Grid>)}</Grid>
               <Stack direction={{ xs: "column", sm: "row" }} spacing={1} sx={{ mb: 1.25 }}><TextField size="small" fullWidth value={resultSearch} onChange={(event) => setResultSearch(event.target.value)} placeholder="Search cases or errors" InputProps={{ startAdornment: <SearchOutlinedIcon sx={{ mr: 0.75, color: "text.secondary" }} /> }} /><FormControl size="small" sx={{ minWidth: 170 }}><InputLabel id="report-result-filter">Result status</InputLabel><Select labelId="report-result-filter" label="Result status" value={resultFilter} onChange={(event) => setResultFilter(event.target.value as ResultFilter)}><MenuItem value="all">All results</MenuItem><MenuItem value="passed">Passed</MenuItem><MenuItem value="failed">Failed</MenuItem><MenuItem value="blocked">Blocked</MenuItem><MenuItem value="skipped">Skipped</MenuItem><MenuItem value="pending">Pending</MenuItem></Select></FormControl></Stack>
               {ledgerError && <Alert severity="error" sx={{ mb: 1 }}>{ledgerError}</Alert>}
               {selectedRun.results.length === 0 ? <Alert severity="info">This run has no per-case results yet. Refresh while the worker is running.</Alert> : !selectedResults.length ? <Alert severity="info">No results match the current filter.</Alert> : <Stack spacing={0.9} sx={{ maxHeight: { lg: "calc(100vh - 520px)" }, overflowY: { lg: "auto" }, pr: { lg: 0.5 } }}>
@@ -457,6 +458,7 @@ export default function TestReportsPage() {
                     {result.evidence.business_verification === "verified" && <Chip size="small" color="success" label="Ledger verified" />}
                     {result.evidence.business_verification === "mismatch" && <Chip size="small" color="error" label="Ledger mismatch" />}
                   </Stack>}
+                  {result.evidence?.manual === true && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 0.5 }}>Recorded by {String(result.evidence.recorded_by || "a team member")}{result.status === "passed" && result.evidence.note ? `: ${String(result.evidence.note)}` : ""}</Typography>}
                   {ledgerDetails(result) && <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 0.5 }}>{ledgerDetails(result)}</Typography>}
                 </Box>)}
               </Stack>}

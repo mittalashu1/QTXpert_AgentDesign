@@ -1,5 +1,6 @@
 """Import and control versioned Test Design suites for execution."""
 import re
+from datetime import datetime, timezone
 from typing import Annotated
 from uuid import UUID
 
@@ -14,7 +15,7 @@ from app.config import Settings, get_settings
 from app.database.models.autopilot_input import AutopilotInputRecord
 from app.database.models.autopilot_job import AutopilotJob
 from app.database.models.document_intelligence import DocumentAnalysisRun
-from app.database.models.execution import ExecutionResult, ExecutionRun, ResultStatus
+from app.database.models.execution import ExecutionResult, ExecutionRun, ExecutionStatus, ResultStatus
 from app.database.models.local_runner import LocalRunnerJob
 from app.database.models.execution_plan import ExecutionPlan, ExecutionPlanCase
 from app.database.models.generation_run import GenerationRun, RunStatus
@@ -34,6 +35,7 @@ from app.schemas.execution import (
     ExecutionPlanPreflight,
     ExecutionPlanRerun,
     ExecutionRunOut,
+    ManualResultsCreate,
 )
 from app.llm.base import LLMProviderError
 from app.llm.factory import get_llm_provider
@@ -571,6 +573,21 @@ async def _preflight_plan(
         plan.status = "blocked"
 
 
+async def _created_run(db: AsyncSession, run_id: UUID) -> ExecutionRun:
+    persisted = await db.scalar(
+        select(ExecutionRun)
+        .options(
+            selectinload(ExecutionRun.results).selectinload(ExecutionResult.test_case),
+            selectinload(ExecutionRun.results).selectinload(ExecutionResult.execution_plan_case),
+            selectinload(ExecutionRun.results).selectinload(ExecutionResult.defects),
+        )
+        .where(ExecutionRun.id == run_id)
+    )
+    if persisted is None:  # pragma: no cover - the just-created row must exist
+        raise HTTPException(status_code=500, detail="Execution run could not be loaded after creation")
+    return persisted
+
+
 async def _queue_plan_execution(
     plan: ExecutionPlan,
     db: AsyncSession,
@@ -703,17 +720,7 @@ async def _queue_plan_execution(
     if provider == "local_runner":
         db.add(LocalRunnerJob(execution_run_id=run.id, status="queued"))
     await db.commit()
-    persisted = await db.scalar(
-        select(ExecutionRun)
-        .options(
-            selectinload(ExecutionRun.results).selectinload(ExecutionResult.test_case),
-            selectinload(ExecutionRun.results).selectinload(ExecutionResult.execution_plan_case),
-            selectinload(ExecutionRun.results).selectinload(ExecutionResult.defects),
-        )
-        .where(ExecutionRun.id == run.id)
-    )
-    if persisted is None:  # pragma: no cover - the just-created row must exist
-        raise HTTPException(status_code=500, detail="Execution run could not be loaded after creation")
+    persisted = await _created_run(db, run.id)
     if provider != "local_runner":
         background.add_task(_run_execution, persisted.id)
     return persisted
@@ -1172,6 +1179,11 @@ async def rerun_execution_plan(
     )
     if source is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source execution run not found for this plan")
+    if source.provider == "manual":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="These results were recorded by a person. Record new manual results in Test Execution.",
+        )
     case_ids = {result.execution_plan_case_id for result in source.results if result.execution_plan_case_id is not None}
     if not case_ids:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="The source run has no imported plan cases to rerun")
@@ -1216,3 +1228,72 @@ async def rerun_execution_plan(
         settings=settings,
     )
 
+
+@router.post("/execution-plans/{plan_id}/manual-results", response_model=ExecutionRunOut, status_code=status.HTTP_201_CREATED)
+async def record_manual_results(
+    plan_id: UUID,
+    payload: ManualResultsCreate,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    user: Annotated[User, Depends(get_current_user)],
+):
+    """Save the results of cases that a person ran, as one finished run.
+
+    Each save is its own run, so earlier results stay in the reports.
+    """
+    plan = await _load_plan(db, plan_id, user.id)
+    manual = {case.id: case for case in plan.cases if case.selected and case.execution_mode == "manual"}
+    recorded = {item.case_id: item for item in payload.results}
+    if len(recorded) != len(payload.results):
+        raise HTTPException(status_code=422, detail="Record one result for each case.")
+    if not recorded.keys() <= manual.keys():
+        raise HTTPException(status_code=409, detail="Only selected cases set to Manual review can have a manual result.")
+    unexplained = [manual[key].test_case_key for key, item in recorded.items() if item.status != "passed" and not item.note.strip()]
+    if unexplained:
+        raise HTTPException(status_code=422, detail=f"Add a note that says what happened for: {', '.join(unexplained[:12])}")
+    missing_source = [manual[key].test_case_key for key in recorded if manual[key].source_test_case_id is None]
+    if missing_source:
+        raise HTTPException(
+            status_code=409,
+            detail=f"These imported cases no longer have a source Test Design record: {', '.join(missing_source[:12])}",
+        )
+
+    counts = {name: sum(item.status == name for item in recorded.values()) for name in ("passed", "failed", "blocked")}
+    now = datetime.now(timezone.utc)
+    run = ExecutionRun(
+        project_id=plan.project_id,
+        requested_by_id=user.id,
+        execution_plan_id=plan.id,
+        name=((payload.name or "").strip() or f"Manual results · {plan.name}")[:255],
+        status=ExecutionStatus.COMPLETED,
+        browser="manual",
+        target_kind="web",
+        provider="manual",
+        total_tests=len(recorded),
+        passed_tests=counts["passed"],
+        failed_tests=counts["failed"],
+        blocked_tests=counts["blocked"],
+        started_at=now,
+        completed_at=now,
+    )
+    db.add(run)
+    await db.flush()
+    for key, item in recorded.items():
+        case, note = manual[key], item.note.strip()
+        db.add(ExecutionResult(
+            execution_run_id=run.id,
+            execution_plan_case_id=case.id,
+            test_case_id=case.source_test_case_id,
+            status=ResultStatus(item.status),
+            error_message=note if item.status != "passed" else None,
+            evidence={"manual": True, "recorded_by": user.full_name, "note": note},
+            execution_spec={"traceability": {
+                "requirement_ref": case.requirement_traceability,
+                "design_run_id": str(plan.source_generation_run_id) if plan.source_generation_run_id else None,
+                "design_case_id": str(case.source_test_case_id),
+                "plan_case_id": str(case.id),
+                "case_key": case.test_case_key,
+                "provider": "manual",
+            }},
+        ))
+    await db.commit()
+    return await _created_run(db, run.id)

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { AppBar, Avatar, Badge, Box, Button, Chip, CircularProgress, Collapse, Dialog, DialogContent, DialogTitle, Divider, Drawer, IconButton, InputAdornment, List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Stack, TextField, Toolbar, Tooltip, Typography, useMediaQuery, useTheme } from "@mui/material";
+import { Alert, AppBar, Avatar, Badge, Box, Button, Chip, CircularProgress, Collapse, Dialog, DialogContent, DialogTitle, Divider, Drawer, IconButton, InputAdornment, List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Snackbar, Stack, TextField, Toolbar, Tooltip, Typography, useMediaQuery, useTheme } from "@mui/material";
 import DashboardOutlinedIcon from "@mui/icons-material/DashboardOutlined";
 import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
 import ArchitectureOutlinedIcon from "@mui/icons-material/ArchitectureOutlined";
@@ -21,12 +21,16 @@ import NotificationsNoneOutlinedIcon from "@mui/icons-material/NotificationsNone
 import BugReportOutlinedIcon from "@mui/icons-material/BugReportOutlined";
 import WarningAmberOutlinedIcon from "@mui/icons-material/WarningAmberOutlined";
 import CheckCircleOutlineOutlinedIcon from "@mui/icons-material/CheckCircleOutlineOutlined";
+import HelpOutlineOutlinedIcon from "@mui/icons-material/HelpOutlineOutlined";
+import HistoryOutlinedIcon from "@mui/icons-material/HistoryOutlined";
+import MenuBookOutlinedIcon from "@mui/icons-material/MenuBookOutlined";
 import MenuRoundedIcon from "@mui/icons-material/MenuRounded";
 import { useAuth } from "@/contexts/AuthContext";
 import { useThemeMode } from "@/contexts/ThemeModeContext";
 import ProjectSelector from "@/components/ProjectSelector";
 import { autopilotActivityApi, dashboardApi } from "@/services/api";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
+import { onAccessRefused } from "@/services/accessNotice";
 import { requestLeave } from "@/services/leaveRequest";
 import type { DashboardSummary } from "@/types/domain";
 import { qtxpertColors, qtxpertEffects } from "@/theme/theme";
@@ -59,10 +63,17 @@ interface WorkspaceNotice {
   icon: ReactNode;
 }
 
+const accountPages = [
+  { to: "/history", label: "Design history", icon: <HistoryOutlinedIcon /> },
+  { to: "/prompt-library", label: "Prompt library", icon: <MenuBookOutlinedIcon /> },
+  { to: "/help", label: "Help", icon: <HelpOutlineOutlinedIcon /> },
+];
+
 const searchablePages = [
   ...navigation,
   { to: "/test-data/uploads", label: "Test data repository", icon: <CloudUploadOutlinedIcon /> },
   { to: "/test-data/documents", label: "Document repository", icon: <DescriptionOutlinedIcon /> },
+  ...accountPages,
 ];
 
 const activityLabels = {
@@ -140,6 +151,7 @@ export default function AppLayout() {
   const [noticeAnchorEl, setNoticeAnchorEl] = useState<null | HTMLElement>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchValue, setSearchValue] = useState("");
+  const [refusal, setRefusal] = useState("");
   const [navHovered, setNavHovered] = useState(false);
   const [navFocused, setNavFocused] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -207,6 +219,8 @@ export default function AppLayout() {
     window.addEventListener("keydown", handleSearchShortcut);
     return () => window.removeEventListener("keydown", handleSearchShortcut);
   }, []);
+
+  useEffect(() => onAccessRefused(setRefusal), []);
 
   const openPage = (path: string) => {
     setSearchOpen(false);
@@ -390,6 +404,7 @@ export default function AppLayout() {
             <Divider />
             <MenuItem onClick={() => { setProfileAnchorEl(null); navigate("/profile"); }}>Profile</MenuItem>
             {user?.role === "admin" && <MenuItem onClick={() => { setProfileAnchorEl(null); navigate("/administration/users"); }}>Administration</MenuItem>}
+            {accountPages.map((page) => <MenuItem key={page.to} onClick={() => { setProfileAnchorEl(null); navigate(page.to); }}>{page.label}</MenuItem>)}
             <Divider />
             <MenuItem onClick={() => { setProfileAnchorEl(null); requestLeave(() => { logout(); navigate("/login"); }); }}>Sign out</MenuItem>
           </Menu>
@@ -471,6 +486,7 @@ export default function AppLayout() {
       </Drawer>
       <Box component="main" className="qtxpert-workspace-main" sx={{ ml: `${drawerRootWidth}px`, p: { xs: 1.5, md: 2.25 }, minHeight: "100vh", minWidth: 0, bgcolor: isDesignModule ? designColors.page : "transparent", transition: "margin-left 180ms ease" }}>
         <Box aria-hidden sx={{ height: workspaceToolbarHeight }} />
+        {user?.role === "viewer" && <Alert severity="info" sx={{ mb: 1.5 }}>You can view results but not change or run anything. Ask an administrator if you need more access.</Alert>}
         {isDesignModule ? <DesignModuleTheme mode={mode}><Outlet /></DesignModuleTheme> : <Outlet />}
       </Box>
       <Dialog open={searchOpen} onClose={() => { setSearchOpen(false); setSearchValue(""); }} fullWidth maxWidth="sm">
@@ -498,6 +514,9 @@ export default function AppLayout() {
           </List>
         </DialogContent>
       </Dialog>
+      <Snackbar open={Boolean(refusal)} autoHideDuration={8000} onClose={(_, reason) => { if (reason !== "clickaway") setRefusal(""); }}>
+        <Alert severity="warning" variant="filled" onClose={() => setRefusal("")}>{refusal}</Alert>
+      </Snackbar>
     </Box>
   );
 }

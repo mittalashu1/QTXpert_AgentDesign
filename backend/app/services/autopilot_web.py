@@ -1224,7 +1224,10 @@ class AutopilotWebService:
                             await _close_quietly(page.close())
                             page = await open_page()
                             continue
-                        warnings.append(f"Could not inspect {current_url}: {type(exc).__name__}: {str(exc)[:180]}")
+                        if "ERR_NAME_NOT_RESOLVED" in str(exc):
+                            warnings.append(f"The address of {current_url} could not be found. Check it for a typing mistake.")
+                        else:
+                            warnings.append(f"Could not inspect {current_url}: {type(exc).__name__}: {str(exc)[:180]}")
 
             async def follow_transactions() -> None:
                 journey_page = await context.new_page()

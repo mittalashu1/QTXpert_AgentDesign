@@ -3,15 +3,19 @@ import { Card, CardContent, Stack, Typography } from "@mui/material";
 const FAQ = [
   {
     q: "What file types can I upload?",
-    a: "PDF, DOCX, TXT, and Markdown for BRDs; JSON or CSV for Jira exports.",
+    a: "PDF, DOCX, TXT and Markdown for requirements, and JSON or CSV for Jira exports. You can also attach an app or a video, but QTXpert does not look inside those, so describe what to test.",
   },
   {
-    q: "How is my LLM provider selected?",
-    a: "Set it in Settings \u2192 API Configuration. The active provider is used for every generation run unless overridden per-request.",
+    q: "Can I paste a Jira, Confluence or website link?",
+    a: "Yes, if anyone can open the page without signing in. QTXpert reads its text and tells you when it cannot. Export a private page and add it as a document instead.",
+  },
+  {
+    q: "Which AI provider is used?",
+    a: "Your server administrator chooses it. Administrators and QA leads can see and test it under Settings, AI provider.",
   },
   {
     q: "What export formats are supported?",
-    a: "JSON, CSV, Excel, Markdown, and ready-to-import payloads for TestRail, Zephyr, Xray, and Azure DevOps Test Plans.",
+    a: "Excel, CSV and JSON. Open a design set in Test Design and use the download buttons above the cases. Most test management tools can import the Excel or CSV file.",
   },
   {
     q: "How are automation candidates identified?",

@@ -43,6 +43,7 @@ import { executionPlansApi, executionsApi, localRunnersApi, testCasesApi, upload
 import { useSelectedProject } from "@/hooks/useSelectedProject";
 import PageHeader from "@/components/PageHeader";
 import RepositoryAssetPicker from "@/components/RepositoryAssetPicker";
+import ManualResultsDialog from "@/components/ManualResultsDialog";
 import NewFixtureValue from "@/components/NewFixtureValue";
 import LocalRunnerPairing, { LOCAL_RUNNER_START_COMMAND } from "@/components/LocalRunnerPairing";
 import { repositoryAssetExtension, useRepositoryAssets } from "@/components/repositoryAssets";
@@ -50,6 +51,8 @@ import type {
   AuthoredAutomation, ExecutionFixtureBinding, ExecutionPlan, ExecutionPlanCase, ExecutionProvider, ExecutionRun,
   ExecutionTargetKind, UploadedAsset,
 } from "@/types/domain";
+
+const planStorageKey = (projectId: string) => `qtxpert-execution-plan:${projectId}`;
 
 type CaseExecutionUpdate = {
   id: string;
@@ -136,6 +139,7 @@ function runStatusColor(status: string): "success" | "error" | "warning" | "info
 }
 
 function executionTargetLabel(run: ExecutionRun) {
+  if (run.provider === "manual") return "Run by a person";
   if (run.target_kind === "android") return `Android · ${run.device_name || "device"}${run.platform_version ? ` · ${run.platform_version}` : ""}`;
   if (run.target_kind === "ios") return `iOS · ${run.device_name || "device"}${run.platform_version ? ` · ${run.platform_version}` : ""}`;
   return `Web · ${run.base_url || "target unavailable"}`;
@@ -152,6 +156,8 @@ export default function TestExecutionPage() {
   const [searchParams] = useSearchParams();
   const [sourceRunId, setSourceRunId] = useState(searchParams.get("design") || "");
   const [planId, setPlanId] = useState("");
+  const [recordingManual, setRecordingManual] = useState(false);
+  const [manualRun, setManualRun] = useState<ExecutionRun | null>(null);
   const [planName, setPlanName] = useState("");
   const [suiteType, setSuiteType] = useState<"smoke" | "feature" | "regression" | "deep_regression">("regression");
   const [targetKind, setTargetKind] = useState<ExecutionTargetKind>("web");
@@ -227,6 +233,20 @@ export default function TestExecutionPage() {
     },
     onError: (reason) => setUploadError(apiErrorMessage(reason, "The mobile app could not be uploaded.")),
   });
+
+  // Reopen the plan that was open last time in this project, if it still exists.
+  useEffect(() => {
+    if (!selectedProjectId || !plans.data) return;
+    const remembered = localStorage.getItem(planStorageKey(selectedProjectId));
+    if (remembered && plans.data.some((item) => item.id === remembered)) setPlanId((current) => current || remembered);
+  }, [plans.data, selectedProjectId]);
+
+  const openPlan = (id: string) => {
+    setPlanId(id);
+    setManualRun(null);
+    if (id) localStorage.setItem(planStorageKey(selectedProjectId!), id);
+    else localStorage.removeItem(planStorageKey(selectedProjectId!));
+  };
 
   const completedRuns = useMemo(
     () => (history.data ?? []).filter((run) => run.status === "completed" && run.test_case_count > 0),
@@ -339,7 +359,7 @@ export default function TestExecutionPage() {
       suite_type: suiteType,
     }).then((response) => response.data),
     onSuccess: (created) => {
-      setPlanId(created.id);
+      openPlan(created.id);
       setPlanName("");
       const targets = new Set(created.cases.flatMap((item) => item.automation ? [item.automation.target_kind] : []));
       if (targets.size === 1) chooseTargetKind([...targets][0]);
@@ -531,6 +551,7 @@ export default function TestExecutionPage() {
   }, [runFilter, runSearch, runs.data]);
 
   const selectedAutomated = currentCases.filter((item) => selection[item.id] && (modes[item.id] ?? item.execution_mode) === "automated");
+  const selectedManual = currentCases.filter((item) => item.selected && item.execution_mode === "manual");
   const unprepared = selectedAutomated.filter((item) => !item.automation);
   const planEditable = Boolean(currentPlan && ["draft", "ready", "blocked"].includes(currentPlan.status));
   const readyCount = currentPlan?.ready_cases ?? 0;
@@ -633,6 +654,7 @@ export default function TestExecutionPage() {
               variant="contained"
               startIcon={<AddTaskOutlinedIcon />}
               disabled={!sourceRunId || importPlan.isPending}
+              sx={{ flexShrink: 0, whiteSpace: "nowrap" }}
               onClick={() => importPlan.mutate()}
             >
               {importPlan.isPending ? "Importing…" : "Import test set"}
@@ -650,7 +672,7 @@ export default function TestExecutionPage() {
             <Stack direction={{ xs: "column", md: "row" }} spacing={2} alignItems={{ md: "center" }}>
               <FormControl fullWidth>
                 <InputLabel id="plan-label">Execution plan</InputLabel>
-                <Select labelId="plan-label" label="Execution plan" value={planId} onChange={(event) => { setPlanId(event.target.value); setPreflightSignature(""); }}>
+                <Select labelId="plan-label" label="Execution plan" value={planId} onChange={(event) => { openPlan(event.target.value); setPreflightSignature(""); }}>
                   <MenuItem value=""><em>Choose an imported plan</em></MenuItem>
                   {plans.data.map((item) => <MenuItem key={item.id} value={item.id} title={item.name || item.source_title || undefined}><Box sx={{ maxWidth: { xs: 260, md: 560 }, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{planTitle(item)} · {item.selected_automated_cases} automated · {item.status}</Box></MenuItem>)}
                 </Select>
@@ -700,6 +722,9 @@ export default function TestExecutionPage() {
                 }}>Select candidates</Button>
                 <Button size="small" onClick={() => { setSelection(Object.fromEntries(currentCases.map((item) => [item.id, false]))); setSelectionDirty(true); }}>Clear selection</Button>
                 <Box sx={{ flex: 1 }} />
+                {selectedManual.length > 0 && <Button variant="outlined" startIcon={<FactCheckOutlinedIcon />} disabled={selectionDirty} onClick={() => setRecordingManual(true)}>
+                  Record manual results
+                </Button>}
                 <Button variant="outlined" startIcon={<RuleOutlinedIcon />} disabled={saveSelection.isPending} onClick={() => saveSelection.mutate(undefined)}>
                   {saveSelection.isPending ? "Saving…" : "Save selection"}
                 </Button>
@@ -709,6 +734,9 @@ export default function TestExecutionPage() {
               </Grid>
               {saveSelection.isError && <Alert severity="error" sx={{ mb: 2 }}>{apiErrorMessage(saveSelection.error, "The case selection could not be saved.")}</Alert>}
               {selectionDirty && <Alert severity="info" sx={{ mb: 2 }}>You have unsaved case changes. Save the selection before running preflight.</Alert>}
+              {manualRun && <Alert severity="success" sx={{ mb: 2 }} onClose={() => setManualRun(null)} action={<Button color="inherit" size="small" onClick={() => navigate(`/reports?run=${manualRun.id}`)}>Open report</Button>}>
+                Saved {manualRun.total_tests} manual result{manualRun.total_tests === 1 ? "" : "s"}.
+              </Alert>}
               <Stack spacing={1.25}>
                 {caseGroups.map(([group, items]) => <Box key={group}>
                   <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.75 }}><Typography variant="subtitle2" sx={{ fontWeight: 800, textTransform: "capitalize" }}>{group.replace(/[_-]/g, " ")}</Typography><Chip size="small" label={`${items.length} ${items.length === 1 ? "case" : "cases"}`} /></Stack>
@@ -1028,6 +1056,13 @@ export default function TestExecutionPage() {
           {!runs.isLoading && !filteredExecutionRuns.length && planRuns.length === 0 && <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1 }}>Runs will appear here after a successful preflight and execution.</Typography>}
         </CardContent>
       </Card>
+      {recordingManual && currentPlan && <ManualResultsDialog
+        planId={currentPlan.id}
+        projectId={selectedProjectId}
+        cases={selectedManual}
+        onClose={() => setRecordingManual(false)}
+        onSaved={(run) => { setRecordingManual(false); setManualRun(run); }}
+      />}
       <Dialog open={Boolean(caseEditor)} onClose={() => { if (!saveSelection.isPending) setCaseEditor(null); }} fullWidth maxWidth="md">
         <DialogTitle>Edit case for execution</DialogTitle>
         <DialogContent dividers>
