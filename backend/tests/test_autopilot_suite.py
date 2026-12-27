@@ -3886,3 +3886,59 @@ def test_keeping_app_data_leaves_out_only_the_cases_that_clear_it():
     kept = ready(no_reset=True)
     assert kept.pop("runtime_permission") != "executable"
     assert set(kept.values()) == {"executable"}
+
+
+@pytest.mark.parametrize("shows_password", [False, True])
+def test_a_run_stops_signing_in_after_two_failures(tmp_path, monkeypatch, shows_password):
+    from appium import webdriver
+    from app.services import autopilot_suite
+
+    driver = _Driver()
+    driver.page_source = f'<hierarchy><node package="com.qtx.demo" text="{"Pw-12345" if shows_password else "Login"}" /></hierarchy>'
+    driver.get_screenshot_as_file = lambda path: bool(Path(path).write_bytes(b"screen"))
+    prototype = type("Prototype", (), {"_job_dir": lambda _self, _id: tmp_path})()
+    service = AutopilotSuiteService(Settings(), prototype)
+    monkeypatch.setattr(webdriver, "Remote", lambda *_args, **_kwargs: driver)
+    monkeypatch.setattr(service, "_activate_verified_target", lambda *_args, **_kwargs: (True, "ready", {}))
+    monkeypatch.setattr(service, "_prepare_test_screen", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(service, "_reset_to_application", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("app.services.autopilot_suite.time.sleep", lambda _seconds: None)
+    submitted = []
+
+    def execute(_driver, test, *_args, **_kwargs):
+        submitted.append(test.test_id)
+        if test.test_id == "works":
+            return {"signed_in_screen_id": "home"}
+        raise autopilot_suite.SignInNotReached("Login did not reach the observed signed-in screen within 30 seconds.")
+
+    monkeypatch.setattr(service, "_execute_test", execute)
+    case = _test_ir([QTXIRStep(action="launch_app", description="Launch")])
+    tests = [case.model_copy(update={"test_id": key}) for key in ("first", "works", "second", "third", "never")]
+
+    results = service._run_sync(
+        "test-job", "http://localhost:4723", "demo.apk", AutopilotSuiteRequest(provider="appium"),
+        tests, "com.qtx.demo", None, 1000, 1000, 1000, {"password": "Pw-12345"},
+    )
+
+    assert submitted == ["first", "works", "second", "third"]
+    assert "2 times in a row" in results[-1].error and "not locked" in results[-1].error
+    assert "2 times" not in results[2].error
+    status = results[-1].evidence.get("screenshot_status")
+    assert status == ("suppressed_sensitive_input" if shows_password else None)
+
+
+@pytest.mark.parametrize(("source", "seen"), [
+    ('<node text="Welcome back" /><node text="Incorrect password" />', "still shows its sign-in form. Its message: incorrect password"),
+    ('<node class="android.widget.ImageView" content-desc="Cards Cards" selected="true" clickable="true" enabled="true" />', "another tab selected: cards cards"),
+    ('<node text="Something new" />', "not in the map"),
+])
+def test_a_failed_sign_in_says_what_the_app_shows(monkeypatch, source, seen):
+    service = AutopilotSuiteService(Settings(), prototype=object())
+    form = _observed_screen("form", [])
+    monkeypatch.setattr(service, "_identify_discovered_screen", lambda *_args, page_source, **_kwargs: (
+        form if "Welcome back" in page_source else None
+    ))
+
+    message = service._after_sign_in(_Driver(), _navigation_discovery(), "form", "com.qtx.demo", f"<hierarchy>{source}</hierarchy>")
+
+    assert seen in message

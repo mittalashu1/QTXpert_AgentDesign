@@ -3226,7 +3226,17 @@ class AutopilotPrototypeService:
                 if screen.url:
                     web_entry_screens.setdefault(screen.url, screen.screen_id)
 
+        reached_tabs = {
+            AutopilotDiscoveryService._active_tab_labels(screen.controls) for screen in screens if screen.screen_id in paths
+        }
         for screen_index, screen in enumerate(screens, start=1):
+            if discovery.target_kind != "web" and screen.screen_id not in paths and (
+                # Nobody can bring up an expired session on demand.
+                screen.screen_id in expired_session_screens
+                # A second view of a tab page that has its own route adds nothing that can run.
+                or (tabs := AutopilotDiscoveryService._active_tab_labels(screen.controls)) and tabs in reached_tabs
+            ):
+                continue
             screen_label = cls._runtime_screen_label(screen, screen_index)
             journey_label = screen.journey or observed_journey_label(screen, screen_index)
             controls = [

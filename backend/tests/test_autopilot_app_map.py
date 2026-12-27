@@ -11,6 +11,7 @@ from app.schemas.autopilot import AutopilotAnalysis, AutopilotDiscoveryRequest, 
 from app.services.autopilot import AutopilotPrototypeService
 from app.services.autopilot_discovery import AutopilotDiscoveryService
 from app.services.autopilot_labels import observed_journey_label
+from app.services.autopilot_suite import AutopilotSuiteService
 from app.services.autopilot_ir import AutopilotIRCompiler
 
 TABS = ("Home", "Accounts", "Cards", "Loans")
@@ -123,6 +124,24 @@ def test_an_expired_session_at_the_start_is_not_part_of_the_routes(tmp_path, mon
     assert opened.readiness == "executable"
     # The sign-in form is the start, so Login is needed once and never on the notice.
     assert [step.screen_id for step in opened.steps if step.action == "tap"] == ["screen-002"]
+    assert not any(step.screen_id == "screen-001" for test in bundle.tests for step in test.steps)
+
+
+def test_a_second_view_of_a_page_without_a_route_makes_no_cases(tmp_path):
+    discovery = _full_map()
+    twin = discovery.screens[2].model_copy(update={"screen_id": "screen-009", "fingerprint": "twin"})
+    lost = discovery.screens[3].model_copy(update={"screen_id": "screen-010", "fingerprint": "lost", "controls": [
+        control.model_copy(update={"selected": False}) for control in discovery.screens[3].controls
+    ]})
+    discovery = discovery.model_copy(update={"screens": [*discovery.screens, twin, lost]})
+    service = AutopilotPrototypeService(Settings(AUTOPILOT_STORAGE_PATH=str(tmp_path)))
+    analysis = AutopilotAnalysis(job_id=discovery.job_id, filename="demo.apk", sha256="1" * 64, tests=[])
+
+    screens = {test.runtime_screen_id for test in service.expand_discovered_coverage(analysis, discovery).tests}
+
+    assert "screen-003" in screens and "screen-009" not in screens
+    # A page that has no route yet is still reported.
+    assert "screen-010" in screens
 
 
 def test_a_module_is_found_by_the_name_that_the_map_shows():
@@ -215,3 +234,84 @@ def test_a_screen_keeps_its_id_in_the_next_crawl(tmp_path, monkeypatch, page, ex
     )
 
     assert [screen.screen_id for screen in result["screens"]] == [expected]
+
+
+@pytest.mark.parametrize("keyboard_closes", [True, False])
+def test_a_case_taps_login_where_it_is_after_typing(tmp_path, monkeypatch, keyboard_closes):
+    def form(login):
+        return FORM.replace('content-desc="Login"', f'content-desc="Login" bounds="[0,{login - 50}][720,{login + 50}]"')
+
+    monkeypatch.setitem(PAGES, "form", form(1498))
+    discovery = _crawl("form", "accounts", routes=[("form", "Login", "accounts")], target_identity="com.qtx.demo")
+    service = AutopilotPrototypeService(Settings(AUTOPILOT_STORAGE_PATH=str(tmp_path)))
+    analysis = AutopilotAnalysis(job_id=discovery.job_id, filename="demo.apk", sha256="1" * 64, tests=[])
+    values = {"__auth_approved": "1"} | {
+        item.key: "Saved-Value" for item in AutopilotDiscoveryService.runtime_input_requests(discovery.screens)
+    }
+    bundle = AutopilotIRCompiler().compile_bundle(
+        service.expand_discovered_coverage(analysis, discovery), discovery, input_values=values,
+    )
+    case = next(test for test in bundle.tests if test.title == "Accounts \u2014 Open and inspect Accounts")
+
+    class Element:
+        def __init__(self, driver, name):
+            self.driver, self.name, self.text = driver, name, name
+
+        def clear(self):
+            pass
+
+        def click(self):
+            pass
+
+        def send_keys(self, _value):
+            self.driver.keyboard = True
+
+        def is_enabled(self):
+            return True
+
+        is_displayed = is_enabled
+
+        def get_attribute(self, _name):
+            return None
+
+    class Driver:
+        capabilities = {"appium:appPackage": "com.qtx.demo", "appium:appActivity": ".MainActivity"}
+        current_package, current_activity = "com.qtx.demo", ".MainActivity"
+        keyboard = signed_in = False
+        taps = []
+
+        @property
+        def page_source(self):
+            return PAGES["accounts"] if self.signed_in else form(834 if self.keyboard else 1498)
+
+        def find_element(self, _by, value):
+            return Element(self, value)
+
+        def find_elements(self, _by, value):
+            return [Element(self, value)]
+
+        def hide_keyboard(self):
+            self.keyboard = self.keyboard and not keyboard_closes
+
+        def execute_script(self, script, arguments=None):
+            if script == "mobile: clickGesture":
+                self.taps.append(arguments["y"])
+                self.signed_in = arguments["y"] == (834 if self.keyboard else 1498)
+
+        def get_screenshot_as_file(self, path):
+            return bool(Path(path).write_bytes(b"screen"))
+
+    clock = [0.0]
+    monkeypatch.setattr("app.services.autopilot_suite.time.sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr("app.services.autopilot_suite.time.monotonic", lambda: clock[0])
+    driver = Driver()
+    driver.taps = []
+    steps = [step for step in case.steps if step.action != "launch_app"]
+
+    evidence = AutopilotSuiteService(Settings(), prototype=object())._execute_test(
+        driver, case.model_copy(update={"steps": steps}), tmp_path, "com.qtx.demo",
+        input_values=values, sensitive_input_keys=set(values), discovery=discovery,
+    )
+
+    assert driver.taps == [1498 if keyboard_closes else 834]
+    assert evidence["signed_in_screen_id"] == "screen-002"

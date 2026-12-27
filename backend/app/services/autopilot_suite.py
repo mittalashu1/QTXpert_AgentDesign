@@ -52,6 +52,12 @@ from app.services.autopilot_instructions import matches_module
 
 
 _LOGGER = logging.getLogger("qtxpert")
+# Many banks lock an account after three wrong attempts.
+_SIGN_IN_ATTEMPTS = 2
+
+
+class SignInNotReached(ProviderLifecycleUnavailable):
+    """The sign-in was sent, and the app did not open the screen that follows it."""
 
 
 class AutopilotSuiteService:
@@ -1676,6 +1682,7 @@ class AutopilotSuiteService:
                     execution_tests = self._group_screen_checks(execution_tests)
             session_verified = False
             session_timed_out = False
+            failed_sign_ins = 0
             prompt_case_count = 0
             transient_launch_settle_attempted: set[str] = set()
             transient_launch_recovery_attempted: set[str] = set()
@@ -2021,6 +2028,8 @@ class AutopilotSuiteService:
                     sign_in_verified = evidence.get("signed_in_screen_id") or any(
                         hop.get("authentication_replayed") == "true" for hop in setup_navigation
                     )
+                    if sign_in_verified:
+                        failed_sign_ins = 0
                     if share_sign_in and sign_in_verified:
                         if session_timed_out and not evidence.get("session_timed_out"):
                             evidence["sign_in_recovered_after_timeout"] = True
@@ -2031,6 +2040,13 @@ class AutopilotSuiteService:
                 except (ProviderLifecycleUnavailable, LocalDeviceUnavailable) as exc:
                     session_verified = False
                     blocked_reason = str(exc)[:1200]
+                    if isinstance(exc, SignInNotReached):
+                        failed_sign_ins += 1
+                        if failed_sign_ins >= _SIGN_IN_ATTEMPTS:
+                            blocked_reason = (
+                                f"Autopilot signed in {failed_sign_ins} times in a row and could not verify a signed-in screen. "
+                                f"It stopped, so that the account is not locked. {blocked_reason}"
+                            )[:1200]
                     if isinstance(exc, LocalDeviceUnavailable) or (
                         has_discovery_screen
                         and not has_prompt_step
@@ -2050,6 +2066,10 @@ class AutopilotSuiteService:
                     # replaces it with repository asset IDs before returning
                     # the durable result.
                     evidence["evidence_dir"] = str(evidence_dir)
+                    if isinstance(exc, SignInNotReached) and driver is not None:
+                        screenshot_status = self._keep_sign_in_screenshot(driver, evidence_dir, input_values)
+                        if screenshot_status:
+                            evidence["screenshot_status"] = screenshot_status
                     status = "blocked"
                     error = blocked_reason
                     dependency = blocked_reason
@@ -3040,7 +3060,44 @@ class AutopilotSuiteService:
                         deadline = time.monotonic() + 30.0
             time.sleep(0.5)
             source = safe_page_source(driver)
-        raise ProviderLifecycleUnavailable("Login did not reach the observed signed-in screen within 30 seconds.")
+        raise SignInNotReached(
+            "Login did not reach the observed signed-in screen within 30 seconds. "
+            + self._after_sign_in(driver, discovery, transition.from_screen_id, package, source)
+        )
+
+    def _after_sign_in(self, driver, discovery, form_id: str, package: str | None, source: str) -> str:
+        """Say what the app shows after a sign-in that led nowhere, without its private text."""
+        from app.services.autopilot_discovery import AutopilotDiscoveryService
+
+        controls = AutopilotDiscoveryService.parse_controls(source)
+        tabs = AutopilotDiscoveryService._active_tab_labels(controls)
+        messages = sorted(self._validation_messages(source))
+        reached = self._identify_discovered_screen(driver, discovery, package, page_source=source) if discovery else None
+        if AutopilotDiscoveryService._is_session_timeout_controls(controls):
+            seen = "The app says that the session has expired."
+        elif tabs:
+            seen = f"The app opened with another tab selected: {', '.join(tabs)}."
+        elif reached is not None and reached.screen_id == form_id:
+            seen = "The app still shows its sign-in form."
+        elif reached is not None:
+            seen = f"The app shows {self._screen_reference(reached)}."
+        else:
+            seen = "The app shows a screen that is not in the map."
+        return f"{seen} Its message: {messages[0][:200]}" if messages else seen
+
+    @staticmethod
+    def _keep_sign_in_screenshot(driver, evidence_dir: Path, input_values: Dict[str, str]) -> str | None:
+        """Keep a picture of a failed sign-in, unless a typed value is readable on the screen."""
+        try:
+            source = safe_page_source(driver)
+            if any(key != "__auth_approved" and len(str(value)) >= 3 and str(value) in source
+                   for key, value in input_values.items()):
+                return "suppressed_sensitive_input"
+            if driver.get_screenshot_as_file(str(evidence_dir / "failure.png")):
+                return None
+        except Exception:
+            pass
+        return "capture_unavailable"
 
     @staticmethod
     def _screen_setup_count(test: QTXTestIR) -> int:
@@ -4434,7 +4491,12 @@ class AutopilotSuiteService:
                                     None,
                                 )
                                 if origin and AutopilotDiscoveryService._credential_controls(origin):
-                                    auth_submit = AutopilotDiscoveryService._auth_submit_control(origin.controls)
+                                    # The map holds where Login was before anything was typed. Read it again.
+                                    auth_submit = AutopilotDiscoveryService._refresh_auth_submit(
+                                        driver, origin.model_copy(deep=True), package, discovery.target_activity,
+                                    ) or AutopilotDiscoveryService._auth_submit_control(origin.controls)
+                                    if auth_submit and auth_submit.semantic_label == step.target:
+                                        element = self._find_semantic_element(driver, step, locator_map)
                             if origin and auth_submit and auth_submit.semantic_label == step.target:
                                 AutopilotDiscoveryService._submit_observed_auth(
                                     driver, auth_submit, element, target_kind,
@@ -4599,7 +4661,9 @@ class AutopilotSuiteService:
                     )
                     if verified is False:
                         raise AssertionError("The device did not confirm the entered value")
-                    if sensitive and credential is None:
+                    following = test.steps[index].action if index < len(test.steps) else None
+                    if sensitive and credential is None or following in {"tap", "click"}:
+                        # An open keyboard moves or covers the control that is tapped next.
                         try:
                             driver.hide_keyboard()
                         except Exception:
