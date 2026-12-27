@@ -561,14 +561,16 @@ async def test_failed_sign_in_still_runs_the_cases_that_need_no_account(monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cases_ran", [True, False])
-async def test_run_without_sign_in_still_asks_for_the_sign_in(monkeypatch, cases_ran):
+@pytest.mark.parametrize("after_restart", [True, False])
+async def test_run_without_sign_in_still_asks_for_the_sign_in(monkeypatch, cases_ran, after_restart):
     run_id = str(uuid4())
     record = SimpleNamespace(
         suite_run={"run_id": run_id, "status": "queued", "updated_at": datetime.now(timezone.utc).isoformat()},
         stop_requested=False, suite_execution=None,
     )
+    iteration = SimpleNamespace(id=uuid4(), summary={})
     db = SimpleNamespace(
-        scalar=AsyncMock(return_value=record), commit=AsyncMock(), get=AsyncMock(return_value=SimpleNamespace(id=uuid4())),
+        scalar=AsyncMock(return_value=record), commit=AsyncMock(), get=AsyncMock(return_value=iteration),
     )
 
     @asynccontextmanager
@@ -589,11 +591,20 @@ async def test_run_without_sign_in_still_asks_for_the_sign_in(monkeypatch, cases
         **({"return_value": public} if cases_ran else {"side_effect": HTTPException(409, "No case is ready.")}),
     ))
     monkeypatch.setattr(autopilot, "save_suite_iteration", AsyncMock())
+    service = SimpleNamespace(
+        load_job=AsyncMock(return_value={"job_id": "job", "phase": "exploring"}), update_job=AsyncMock(),
+    )
+    monkeypatch.setattr(autopilot, "_service", lambda _: service)
 
-    await autopilot._run_queued_suite("job", uuid4(), run_id, request, None)
+    await autopilot._run_queued_suite("job", uuid4(), run_id, request, None, resumed=after_restart)
 
+    # The crawl that the restart ended does not refuse its own successor.
+    assert service.update_job.await_count == int(after_restart)
     assert record.suite_run["status"] == "waiting_for_input"
     assert "Sign-in could not be verified" in record.suite_run["error"]
+    # What a new server process needs to go on with the cases and not with the crawl.
+    assert iteration.summary["sign_in_failed"] is True
+    assert (iteration.summary["request"]["discover_first"], iteration.summary["request"]["skip_sign_in"]) == (False, True)
     if cases_ran:
         assert record.suite_execution["passed_count"] == 3
         assert record.suite_execution["sign_in_required"] is True

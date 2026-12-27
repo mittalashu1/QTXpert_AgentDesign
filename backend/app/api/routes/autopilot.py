@@ -28,6 +28,7 @@ from app.database.models.autopilot_execution import AutopilotExecution
 from app.database.models.autopilot_input import AutopilotInputRecord
 from app.database.models.autopilot_job import AutopilotJob, AutopilotSetupDraft, job_list_options, saved_analysis_sha
 from app.database.models.autopilot_plan import AutopilotPlan
+from app.database.models.autopilot_suite_iteration import AutopilotSuiteIteration
 from app.database.models.confirmed_test_target import ConfirmedTestTarget
 from app.database.models.autopilot_application_map import AutopilotApplicationMap
 from app.database.models.autopilot_context_source import AutopilotContextSource
@@ -125,6 +126,7 @@ from app.services.autopilot_test_data_workbook import (
 )
 from app.services.autopilot_suite import AutopilotSuiteService
 from app.services.autopilot_stop import AutopilotStopped, check_stop_requested, stop_requested, watch_stop_request
+from app.services.autopilot_resume import memory_now
 from app.services.autopilot_suite_history import (
     get_suite_iteration,
     latest_case_outcomes,
@@ -7004,6 +7006,7 @@ async def _execute_autopilot_suite(
     *,
     run_id: Optional[str] = None,
     discovery_for_replay: Optional[AutopilotDiscoveryResult] = None,
+    resumed: bool = False,
 ):
     """Execute eligible QTX IR cases and record cases awaiting setup or review."""
     service = _service(settings)
@@ -7050,7 +7053,7 @@ async def _execute_autopilot_suite(
         and (bool(payload.test_ids) or prior_suite.get("executed_count") == 0)
         and _discovery_is_ready_for_cases(latest_discovery)
     )
-    if phase not in SUITE_RUNNABLE_PHASES and not retrying_local_suite and discovery_for_replay is None:
+    if phase not in SUITE_RUNNABLE_PHASES and not retrying_local_suite and discovery_for_replay is None and not resumed:
         raise HTTPException(
             status_code=409,
             detail=f"Case execution cannot start while Autopilot is in the {phase} phase.",
@@ -7163,11 +7166,15 @@ async def _execute_autopilot_suite(
                 "target_url": job.get("target_url") if setup.progressive_intake else payload.target_url or job.get("target_url"),
             })
             progress: dict[str, Any] = {}
+            earlier = None
+            if resumed and (getattr(record, "suite_execution", None) or {}).get("run_id") == run_id:
+                earlier = AutopilotSuiteResult.model_validate(record.suite_execution)
             if run_id:
                 _SUITE_CASES_TOTAL[run_id] = len(candidates)
                 _SUITE_CASES_WAITING[run_id] = len(deferred) if payload.include_deferred else 0
-                _SUITE_STARTED[run_id] = time.monotonic()
+                _SUITE_STARTED[run_id] = time.monotonic() - (earlier.duration_seconds if earlier else 0)
                 progress = {
+                    **({"earlier": earlier} if earlier else {}),
                     "on_case_progress": partial(_SUITE_CASES_CHECKED.__setitem__, run_id),
                     "on_rest": partial(_SUITE_RESTING.__setitem__, run_id),
                     "on_results": lambda results: _save_suite_run_progress(job_id, owner_id, run_id, results, settings),
@@ -7572,11 +7579,12 @@ async def _discover_for_queued_suite(
 
 async def _execute_queued_suite(
     job_id: str, owner_id: UUID, run_id: str, request: AutopilotSuiteRequest, settings: Settings,
+    **resuming: bool,
 ) -> None:
     heartbeat = asyncio.create_task(_keep_suite_run_alive(job_id, run_id))
     try:
         async with watch_stop_request(job_id):
-            await _run_queued_suite(job_id, owner_id, run_id, request, settings)
+            await _run_queued_suite(job_id, owner_id, run_id, request, settings, **resuming)
     finally:
         heartbeat.cancel()
         await asyncio.gather(heartbeat, return_exceptions=True)
@@ -7594,7 +7602,7 @@ async def _keep_suite_run_alive(job_id: str, run_id: str) -> None:
                 if saved and saved.get("run_id") == run_id and saved.get("status") in _ACTIVE_SUITE_STATUSES:
                     await db.execute(
                         update(AutopilotJob).where(AutopilotJob.job_id == job_id).values(
-                            suite_run={**saved, "updated_at": datetime.now(timezone.utc).isoformat()},
+                            suite_run={**saved, **memory_now(), "updated_at": datetime.now(timezone.utc).isoformat()},
                             # Workspace ordering follows user-visible changes, not heartbeats.
                             updated_at=AutopilotJob.updated_at,
                         )
@@ -7606,12 +7614,15 @@ async def _keep_suite_run_alive(job_id: str, run_id: str) -> None:
 
 async def _run_queued_suite(
     job_id: str, owner_id: UUID, run_id: str, request: AutopilotSuiteRequest, settings: Settings,
+    *, sign_in_failed: bool = False, resumed: bool = False,
 ) -> None:
     result = None
     error = None
     run_status = "completed"
     discovery_for_replay = None
-    sign_in_failed = False
+    # When the crawl itself was interrupted, nothing of the run has been executed yet.
+    crawl_was_lost = resumed and request.discover_first
+    resumed = resumed and not request.discover_first
     try:
         async with AsyncSessionLocal() as db:
             record = await _safe_job_record(db, job_id, owner_id)
@@ -7626,6 +7637,11 @@ async def _run_queued_suite(
             await db.commit()
             settings = await _settings_for_job(db, settings, record)
             if request.discover_first:
+                if crawl_was_lost:
+                    # The phase of the lost crawl would refuse the new one.
+                    service = _service(settings)
+                    job = await service.load_job(job_id)
+                    await _close_lost_phase(service, job, lost=phase_for_job(job) in {"running", "exploring"})
                 without_sign_in = request.skip_sign_in
                 request, discovery_for_replay = await _discover_for_queued_suite(
                     job_id, owner_id, run_id, request, settings, db,
@@ -7638,6 +7654,12 @@ async def _run_queued_suite(
                 record.suite_run = current.model_copy(update={
                     "activity": "execution", "updated_at": datetime.now(timezone.utc).isoformat(),
                 }).model_dump(mode="json")
+                iteration = await db.get(AutopilotSuiteIteration, run_id)
+                if iteration is not None:
+                    iteration.summary = {
+                        **iteration.summary, "sign_in_failed": sign_in_failed,
+                        "request": request.model_copy(update={"discover_first": False}).model_dump(mode="json"),
+                    }
                 await db.commit()
             check_stop_requested()
             user = await db.get(User, owner_id)
@@ -7645,6 +7667,7 @@ async def _run_queued_suite(
                 return
             result = await _execute_autopilot_suite(
                 job_id, request, user, settings, db, run_id=run_id, discovery_for_replay=discovery_for_replay,
+                resumed=resumed,
             )
             if sign_in_failed:
                 result = result.model_copy(update={"sign_in_required": True})

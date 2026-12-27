@@ -1323,6 +1323,12 @@ class AutopilotSuiteRunStatus(BaseModel):
     # The run waits, with its browser closed, until the server has memory again.
     resting: bool = False
     seconds_left: Optional[int] = None
+    # Server restarts that the run survived, and its finished cases at the last one.
+    restarts: int = Field(default=0, ge=0)
+    cases_at_restart: int = Field(default=0, ge=0)
+    # The server's memory at the last sign of life.
+    memory_mb: Optional[int] = None
+    highest_memory_mb: Optional[int] = None
     error: Optional[str] = None
 
 

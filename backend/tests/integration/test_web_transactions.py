@@ -87,10 +87,16 @@ def discovery_request(shop, **options):
     )
 
 
-def compile_cases(discovery, full_uat=True):
+class ServerLost(BaseException):
+    pass
+
+
+def compile_cases(discovery, full_uat=True, only_transactions=True):
     plan = AutopilotAnalysis(job_id="shop", filename="shop", sha256="x", target_kind="web")
     plan = AutopilotPrototypeService.expand_discovered_coverage(plan, discovery)
     tests = AutopilotIRCompiler().compile_bundle(plan, discovery, full_uat=full_uat).tests
+    if not only_transactions:
+        return tests
     return {item.title.split(": ")[-1]: item for item in tests if "Complete transaction" in item.title}
 
 
@@ -120,6 +126,27 @@ async def test_a_confirmed_shop_is_ordered_from_and_the_order_is_replayed(chromi
     request = AutopilotSuiteRequest(provider="playwright", target_kind="web", target_url=shop, run_all_eligible=True)
     passed = await web.safe_suite("shop", request, [cases["Add to cart"]], discovery=discovery)
     assert (passed.tests[0].status, passed.tests[0].error) == ("passed", None)
+
+    # When the server restarts, the run goes on. An order that may have been sent is not sent again.
+    saves = []
+
+    async def lose_the_server(result):
+        saves.append(result)
+        raise ServerLost
+
+    with pytest.raises(ServerLost):
+        await web.safe_suite("shop", request, [cases["Add to cart"]], discovery=discovery, on_results=lose_the_server)
+    assert (saves[0].tests[0].status, "not sent a second time" in saves[0].tests[0].error) == ("blocked", True)
+    page = next(
+        item for item in compile_cases(discovery, only_transactions=False) if item.suite == "Page-level"
+    )
+    continued = await web.safe_suite(
+        "shop", request, [cases["Add to cart"], page], discovery=discovery, earlier=saves[0],
+    )
+    assert [(test.test_id, test.status) for test in continued.tests] == [
+        (cases["Add to cart"].test_id, "blocked"), (page.test_id, "passed"),
+    ]
+    assert continued.started_at == saves[0].started_at
 
     # A shop that breaks after discovery is reported as a failure.
     monkeypatch.setitem(PAGES, "/cart", PAGES["/cart"].replace("Thank you for your purchase!", "Sorry"))
