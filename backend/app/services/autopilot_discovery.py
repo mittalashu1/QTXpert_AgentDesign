@@ -50,7 +50,7 @@ from app.services.appium_compat import (
 )
 from app.services.local_autopilot import LocalAndroidTarget, LocalAutopilotTransport, LocalDeviceUnavailable
 from app.services.autopilot_instructions import (
-    auth_binding_key, field_identity, is_transit, matches_module, repeated_primary_tab_name, scope_allows_navigation,
+    auth_binding_key, field_identity, is_transit, matches_module, is_primary_tab, repeated_primary_tab_name, scope_allows_navigation,
 )
 from app.services.autopilot_labels import input_probe_guidance, observed_journey_label, observed_page_label
 
@@ -72,7 +72,7 @@ _BLOCKED_TERMS = {
 }
 _SAFE_NAVIGATION_TERMS = {
     "menu", "more", "more options", "settings", "help", "about", "search", "skip", "back", "home",
-    "dismiss", "scrim",
+    "dismiss", "scrim", "close", "got it",
     "login", "log in", "sign in", "register", "sign up", "forgot password",
     "continue", "next", "unlock", "authenticate",
     "forgot username", "privacy", "terms", "language", "profile",
@@ -118,6 +118,11 @@ _TRANSACTION_VERBS = {"pay", "sell", "buy", "redeem", "withdraw", "trade", "inve
 _SWITCH_CLASS = re.compile(r"(?:switch|checkbox|radiobutton|togglebutton|seekbar|checkedtextview|slider|picker)$", re.I)
 # Balances, card numbers and dates start here. They are private and change between runs.
 _CHANGING_VALUE = re.compile(r"[\d*\u2022\n]|\b(?:AED|USD|EUR|GBP|INR|SAR|xx+)\b", re.I)
+_APP_ERROR = re.compile(
+    r"\b(?:unexpected (?:technical )?error|technical error|system error|service (?:is )?(?:currently |temporarily )?unavailable|"
+    r"network error|no internet connection|something went wrong|unable to (?:fetch|load|get|retrieve|connect|process)|"
+    r"(?:could not|couldn't|failed to) (?:fetch|load|get|retrieve|connect|process)|(?:please )?try again later)\b", re.I,
+)
 _PASSWORD_CHANGE_FIELD = re.compile(
     r"\b(?:current|old|new|confirm|repeat|retype)\s+(?:new\s+)?password\b",
     re.I,
@@ -1431,7 +1436,8 @@ class AutopilotDiscoveryService:
                 used.add(caption)
                 continue
             area = box(tile)
-            siblings = list(parents.get(tile, []))
+            parent = parents.get(tile)
+            siblings = list(parent) if parent is not None else []
             if area is None or not siblings:
                 continue
             left, top, right, bottom = area
@@ -1447,15 +1453,14 @@ class AutopilotDiscoveryService:
             if not below:
                 continue
             caption = min(below, key=lambda item: item[0])[1]
-            at, own = siblings.index(caption), siblings.index(tile)
-            between = siblings[own:at] if own < at else siblings[at + 1:own + 1]
+            # Count from the parent. On a phone, a position on the preceding-sibling
+            # axis was counted from the far end, which opened the wrong tile.
             position = sum(
-                node.get("class") == tile_class and node.get("clickable") == "true" for node in between
+                node.get("class") == tile_class and node.get("clickable") == "true"
+                for node in siblings[:siblings.index(tile) + 1]
             )
-            axis = "preceding" if own < at else "following"
             captions[tile] = (
-                re.sub(r"\s+", " ", words(caption)),
-                f"//*[{caption_path(caption)}]/{axis}-sibling::*[{kind}][{position}]",
+                re.sub(r"\s+", " ", words(caption)), f"//*[*[{caption_path(caption)}]]/*[{kind}][{position}]",
             )
             used.add(caption)
         return captions
@@ -1475,6 +1480,14 @@ class AutopilotDiscoveryService:
             if cls._is_transaction_navigation_entry(control.semantic_label)
         }
         tappable = {cls._navigation_label(control.semantic_label) for control in controls if control.clickable}
+        buttons = [control for control in controls if control.clickable and control.semantic_label and (control.content_description or control.text)]
+        if len(buttons) <= 2 and any(_APP_ERROR.search(control.semantic_label) for control in controls):
+            # Nothing is decided by leaving an error message.
+            controls = [
+                control.model_copy(update={"risk": "safe", "risk_reason": None})
+                if control.clickable and cls._normalize(control.semantic_label) in {"ok", "okay", "cancel"} else control
+                for control in controls
+            ]
         marked: list[DiscoveredControl] = []
         rows = 0
         openers: set[str] = set()
@@ -1531,6 +1544,32 @@ class AutopilotDiscoveryService:
         """Bring a map from before ``mark_page_entries`` up to date, so that the crawl goes on where it stopped."""
         if discovery.target_kind != "android":
             return discovery
+        # These locators could open the tile next to the one they name.
+        unsure = {
+            (screen.screen_id, control.control_id) for screen in discovery.screens for control in screen.controls
+            if any("-sibling::" in locator.value for locator in control.locators)
+        }
+        renamed = {
+            edge.to_screen_id for edge in discovery.transitions
+            if (edge.from_screen_id, edge.control_id) in unsure and edge.to_screen_id != edge.from_screen_id
+        }
+        if unsure:
+            screens = []
+            for screen in discovery.screens:
+                update: dict[str, Any] = {"controls": [
+                    control for control in screen.controls if (screen.screen_id, control.control_id) not in unsure
+                ]}
+                if screen.screen_id in renamed:
+                    title = cls._page_title(screen.controls) or observed_page_label(screen.model_copy(update={"page_label": None}))
+                    update |= {"page_label": title, "journey": title}
+                screens.append(screen.model_copy(update=update))
+            discovery = discovery.model_copy(update={
+                "screens": screens, "can_continue": True,
+                "unvisited_edge_count": discovery.unvisited_edge_count + len(unsure),
+                "transitions": [
+                    edge for edge in discovery.transitions if (edge.from_screen_id, edge.control_id) not in unsure
+                ],
+            })
         screens = [
             screen.model_copy(update={"controls": cls.mark_page_entries(screen.controls)}) for screen in discovery.screens
         ]
@@ -1559,6 +1598,31 @@ class AutopilotDiscoveryService:
         return discovery.model_copy(update={
             "screens": screens, "can_continue": True, "unvisited_edge_count": discovery.unvisited_edge_count + added,
         })
+
+    @classmethod
+    def _page_title(cls, controls: list[DiscoveredControl]) -> Optional[str]:
+        """Return the title that a page shows at its top."""
+        if any(is_primary_tab(control.semantic_label) for control in controls):
+            return None
+        boxes = {
+            control.control_id: tuple(map(int, found.groups())) for control in controls
+            if (found := re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", control.bounds or ""))
+        }
+        height = max((box[3] for box in boxes.values()), default=0)
+        titles = sorted(
+            (boxes[control.control_id][1], boxes[control.control_id][0], re.sub(r"\s+", " ", control.semantic_label).strip())
+            for control in controls
+            if control.control_id in boxes and boxes[control.control_id][1] < height * 0.15
+            and not control.clickable and not control.input_capable and not control.scrollable
+            and (control.content_description or control.text)
+        )
+        if not titles:
+            return None
+        title = titles[0][2]
+        return title if (
+            3 <= len(title) <= 40 and not _CHANGING_VALUE.search(title) and re.search(r"[^\W\d_]{3}", title)
+            and not re.match(r"(?:hi|hello|hey|welcome|good (?:morning|afternoon|evening))\b", title, re.I)
+        ) else None
 
     @classmethod
     def _page_name_from(cls, control: Optional[DiscoveredControl]) -> Optional[str]:
@@ -1841,6 +1905,8 @@ class AutopilotDiscoveryService:
         candidates.sort(key=lambda item: (
             0 if cls._is_auth_entry_control(item.semantic_label) else 1,
             0 if cls._normalize(item.semantic_label) == "scrim" else 1,
+            # Look at a page before closing it.
+            cls._normalize(item.semantic_label) in {"close", "got it", "ok", "okay", "cancel"},
             # Try controls revealed by this viewport before leaving it through
             # an unchanged tab already exercised on another screen.
             item.control_id in visited_controls,
@@ -2418,6 +2484,14 @@ class AutopilotDiscoveryService:
                         continue
                     if len(matches) == 1:
                         match = matches[0]
+                        if locator.value.startswith("//*[*[@"):
+                            # Never tap the neighbour of the tile that was meant.
+                            found, wanted = (
+                                re.findall(r"-?\d+", value)[::2] for value in (attribute(match, "bounds"), control.bounds or "")
+                            )
+                            if found and wanted and found != wanted:
+                                last_error = LookupError(f"Another tile answered for {control.semantic_label}")
+                                continue
                         expected_class = str(control.class_name or "").strip()
                         actual_class = attribute(match, "class") or attribute(match, "type")
                         if expected_class and actual_class and actual_class != expected_class:
@@ -3313,11 +3387,11 @@ class AutopilotDiscoveryService:
                 and control.class_name in {"android.widget.TextView", "XCUIElementTypeStaticText"}
             ), "") if request.scope_modules and not active_tabs else ""
             heading_module = next((module for module in request.scope_modules if matches_module([module], heading)), None)
-            issue = "The app displayed a technical or service error." if any(
-                re.search(r"\b(?:unexpected technical error|system error|service unavailable|network error|no internet connection)\b",
-                          control.semantic_label, re.I)
-                for control in controls
-            ) else None
+            failure = next((
+                control.semantic_label for control in controls
+                if not control.input_capable and _APP_ERROR.search(control.semantic_label)
+            ), None)
+            issue = f"The app showed an error: {self._without_personal_data(failure)[:240]}" if failure else None
             scoped_from_parent = bool(
                 source_screen and source_screen.in_requested_scope and not active_tabs
                 and (trigger_control is None or not is_transit(trigger_control.semantic_label))
@@ -3357,6 +3431,14 @@ class AutopilotDiscoveryService:
             if opened_as and opened_as.endswith(("?", "\u061f")):
                 # The answer to a question belongs to the page that lists it.
                 opened_as = source_screen.page_label
+            title = self._page_title(controls) if source_screen is not None and not is_ios else None
+            if title:
+                # A page's own title says more than the tile that opened it. Tabs in a page share one title.
+                taken = any(item.page_label == title and item.fingerprint != fp for item in screens)
+                opened_as = (
+                    f"{title} \u00b7 {opened_as}" if taken and opened_as and opened_as.casefold() != title.casefold()
+                    and not opened_as.startswith(title) else title
+                )
             screen_number = next_screen_number
             screen_id = duplicate_screen_id or known_screen_id(package_name, activity_name, controls) or f"screen-{screen_number:03d}"
             if duplicate:

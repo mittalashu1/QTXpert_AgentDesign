@@ -526,8 +526,8 @@ def test_a_tile_is_tapped_on_its_icon_and_a_row_on_its_container():
 
     assert set(controls) == {"Send Money", "Utilities", "Card settings"}
     icon = '[@class="android.widget.ImageView" and @clickable="true"]'
-    assert controls["Send Money"].locators[0].value == f'//*[@content-desc="Send Money"]/preceding-sibling::*{icon}[2]'
-    assert controls["Utilities"].locators[0].value == f'//*[@content-desc="Utilities"]/preceding-sibling::*{icon}[1]'
+    assert controls["Send Money"].locators[0].value == f'//*[*[@content-desc="Send Money"]]/*{icon}[1]'
+    assert controls["Utilities"].locators[0].value == f'//*[*[@content-desc="Utilities"]]/*{icon}[2]'
     assert controls["Card settings"].locators[0].value == (
         '//*[@class="android.view.ViewGroup" and @clickable="true" and .//*[@text="Card settings"]]'
     )
@@ -620,3 +620,84 @@ def test_a_case_walks_from_page_to_page_without_a_new_sign_in(tmp_path, monkeypa
 
     assert navigation is not None and [hop["control"] for hop in navigation] == expected
     assert driver.path[-1] == target.lower() and navigation[-1]["to_screen"] == screens[target].screen_id
+
+
+def test_a_tap_never_lands_on_the_neighbour_of_a_tile():
+    tile = next(
+        control for control in AutopilotDiscoveryService.parse_controls(BANK["home"])
+        if control.semantic_label == "Utilities" and control.clickable
+    )
+
+    class Driver:
+        def __init__(self, bounds):
+            self.bounds = bounds
+
+        def find_elements(self, _by, _value):
+            bounds = self.bounds
+
+            class Element:
+                def get_attribute(self, name):
+                    return bounds if name == "bounds" else None
+
+            return [Element()]
+
+    find = AutopilotDiscoveryService._find_discovered_element
+    by = type("By", (), {"ACCESSIBILITY_ID": "a11y", "ID": "id", "XPATH": "xpath"})
+    # The page may have scrolled, so only the column has to fit.
+    assert find(Driver("[200,308][330,438]"), tile, by)
+    with pytest.raises(LookupError):
+        find(Driver("[20,508][150,638]"), tile, by)
+
+
+def test_a_map_with_unsure_tiles_opens_them_again():
+    saved = _crawl("home", "cards")
+    tile = next(
+        control for control in AutopilotDiscoveryService.parse_controls(BANK["home"])
+        if control.semantic_label == "Utilities" and control.clickable
+    )
+    tile = tile.model_copy(update={"locators": [
+        tile.locators[0].model_copy(update={"value": '//*[@content-desc="Utilities"]/preceding-sibling::*[1]'}),
+    ]})
+    transfers = AutopilotDiscoveryService.parse_controls(_titled("Transfers", "Bank Transfer"))
+    saved = saved.model_copy(update={
+        "screens": [
+            saved.screens[0].model_copy(update={"controls": [tile]}),
+            saved.screens[1].model_copy(update={"controls": transfers, "page_label": "Utilities"}),
+        ],
+        "transitions": [DiscoveredTransition(
+            from_screen_id="screen-001", to_screen_id="screen-002", control_id=tile.control_id, control_label="Utilities",
+        )],
+    })
+
+    updated = _app_map_for_run(saved, _run_request())
+
+    assert updated.can_continue and not updated.transitions and not updated.screens[0].controls
+    assert updated.screens[1].page_label == "Transfers"
+
+
+def _titled(title, *rows):
+    texts = [(title, 60), *((row, 300 + 100 * index) for index, row in enumerate(rows)), ("End of the page", 1500)]
+    return _source(*(
+        _view(text).replace(" />", f' bounds="[40,{top}][680,{top + 50}]" />') for text, top in texts
+    ))
+
+
+def test_a_page_has_its_own_title_and_an_error_message_is_closed_and_kept(tmp_path, monkeypatch):
+    monkeypatch.setitem(BANK, "send money", _titled("Transfers", "Choose who to pay", "Recent people"))
+    failure = "Unable to fetch the exchange rate for the selected country. Please try again later."
+    monkeypatch.setitem(BANK, "utilities", _source(_view(failure), _view("Close", True, "Button")))
+    find = _BankDriver.find_elements
+
+    def find_elements(self, by, value):
+        element = find(self, by, value)[0]
+        if value == "Close":
+            element.click = lambda: (self.taps.append("Close"), setattr(self, "path", ["home"]))
+        return [element]
+
+    monkeypatch.setattr(_BankDriver, "find_elements", find_elements)
+    driver, result = _bank_crawl(tmp_path, monkeypatch)
+
+    screens = {screen.page_label: screen for screen in result["screens"]}
+    assert "Transfers" in screens and "Send Money" not in screens
+    assert "Close" in driver.taps
+    assert any(failure[:60] in issue for issue in screens["Utilities"].observed_issues)
