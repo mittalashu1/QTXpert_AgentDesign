@@ -701,3 +701,13 @@ def test_a_page_has_its_own_title_and_an_error_message_is_closed_and_kept(tmp_pa
     assert "Transfers" in screens and "Send Money" not in screens
     assert "Close" in driver.taps
     assert any(failure[:60] in issue for issue in screens["Utilities"].observed_issues)
+
+
+def test_a_saved_page_is_named_after_the_tab_that_it_shows():
+    home = _BAR.replace('content-desc="Home&#10;Home"', 'content-desc="Home&#10;Home" selected="true"')
+    saved = _crawl("home")
+    saved = saved.model_copy(update={"screens": [saved.screens[0].model_copy(update={
+        "page_label": "Cards", "controls": AutopilotDiscoveryService.parse_controls(_source(home)),
+    })]})
+
+    assert _app_map_for_run(saved, _run_request()).screens[0].page_label == "Home"

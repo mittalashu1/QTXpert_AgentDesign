@@ -1486,6 +1486,31 @@ def test_local_navigation_setup_retries_once_after_android_home(
     assert retry_evidence == ({"setup_retry_reason": "android_home"} if expect_retry else {})
 
 
+@pytest.mark.parametrize(("reason", "restarts"), [
+    ("No safe, observed navigation path leads from Global Remittance to Home.", True),
+    ("The app opened, but Autopilot could not match the current screen to the saved discovery map.", True),
+    ("The uploaded app is not in the foreground.", False),
+])
+def test_a_page_without_a_way_back_restarts_the_app_once(monkeypatch, reason, restarts):
+    service = AutopilotSuiteService(Settings(), prototype=object())
+    driver = _Driver()
+    driver.page_source = '<hierarchy><node package="com.qtx.demo" /></hierarchy>'
+    ready = (_test_ir([]), [])
+    prepare = Mock(side_effect=[ProviderLifecycleUnavailable(reason), ready])
+    start = Mock()
+    monkeypatch.setattr(service, "_activate_application", start)
+
+    def prepared():
+        return service._prepare_local_case_with_retry(driver, "com.qtx.demo", ".MainActivity", prepare, {}, None)
+
+    if restarts:
+        assert prepared() == ready
+    else:
+        with pytest.raises(ProviderLifecycleUnavailable):
+            prepared()
+    assert start.call_count == int(restarts)
+
+
 def test_repair_live_route_does_not_back_out_after_an_unchanged_tap(monkeypatch):
     service = AutopilotSuiteService(Settings(), prototype=object())
     discovery = _navigation_discovery()

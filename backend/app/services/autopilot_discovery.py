@@ -1570,9 +1570,14 @@ class AutopilotDiscoveryService:
                     edge for edge in discovery.transitions if (edge.from_screen_id, edge.control_id) not in unsure
                 ],
             })
-        screens = [
-            screen.model_copy(update={"controls": cls.mark_page_entries(screen.controls)}) for screen in discovery.screens
-        ]
+        screens = []
+        for screen in discovery.screens:
+            tabs = cls._active_tab_labels(screen.controls)
+            tab = repeated_primary_tab_name(tabs[0]) if len(tabs) == 1 else None
+            screens.append(screen.model_copy(update={
+                "controls": cls.mark_page_entries(screen.controls),
+                **({"page_label": tab.title(), "journey": tab.title()} if tab else {}),
+            }))
         added = sum(
             new.risk != old.risk
             for before, after in zip(discovery.screens, screens) for old, new in zip(before.controls, after.controls)
@@ -1594,7 +1599,7 @@ class AutopilotDiscoveryService:
             for screen in screens for control in screen.controls
         )
         if not added:
-            return discovery
+            return discovery.model_copy(update={"screens": screens})
         return discovery.model_copy(update={
             "screens": screens, "can_continue": True, "unvisited_edge_count": discovery.unvisited_edge_count + added,
         })
@@ -3406,12 +3411,19 @@ class AutopilotDiscoveryService:
                 else bool(heading_module) or scoped_from_parent or scoped_from_entry
             ))
             duplicate_screen_id = seen_fingerprints.get(fp)
+            tapped_tab = repeated_primary_tab_name(trigger_control.semantic_label) if (
+                trigger_control is not None and source_screen is not None and fp != source_screen.fingerprint
+            ) else None
             if duplicate_screen_id is None:
                 near_duplicate = next(
                     (
                         existing
                         for existing in screens
-                        if self._screen_similarity(
+                        # The tab that was tapped cannot lead to the page of another tab.
+                        if not (tapped_tab and (existing_tabs := self._active_tab_labels(existing.controls)) and not any(
+                            (repeated_primary_tab_name(label) or label) == tapped_tab for label in existing_tabs
+                        ))
+                        and self._screen_similarity(
                             existing,
                             package_name,
                             activity_name,
@@ -3446,8 +3458,9 @@ class AutopilotDiscoveryService:
                 existing.in_requested_scope = existing.in_requested_scope or in_scope
                 if heading_module:
                     existing.page_label, existing.journey = heading, heading_module
-                elif opened_as and existing.screen_id != source_screen.screen_id and repeated_primary_tab_name(
-                    trigger_control.semantic_label
+                elif (
+                    opened_as and tapped_tab and existing.screen_id != source_screen.screen_id
+                    and not self._active_tab_labels(existing.controls)
                 ):
                     existing.page_label = existing.journey = opened_as
                 if issue and issue not in existing.observed_issues:
