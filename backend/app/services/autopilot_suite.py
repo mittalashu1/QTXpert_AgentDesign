@@ -13,6 +13,7 @@ import logging
 import re
 import time
 import xml.etree.ElementTree as ET
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Lock
@@ -49,7 +50,7 @@ from app.services.appium_compat import (
 from app.services.local_autopilot import LocalAndroidTarget, LocalAutopilotTransport, LocalDeviceUnavailable
 from app.services.autopilot_ir import AutopilotIRCompiler
 from app.services.autopilot_field_probes import validation_messages
-from app.services.autopilot_instructions import matches_module
+from app.services.autopilot_instructions import is_primary_tab, matches_module
 
 
 _LOGGER = logging.getLogger("qtxpert")
@@ -382,6 +383,7 @@ class AutopilotSuiteService:
         completed_runtime: dict[str, AutopilotSuiteTestResult] = {}
         scheduled_runtime = {test.test_id: test for test in runtime_candidates}
         paused_between_cases = Event()
+        started_cases: list[str] = []
 
         def record_case(result: AutopilotSuiteTestResult) -> None:
             with progress_lock:
@@ -541,8 +543,9 @@ class AutopilotSuiteService:
                 batch_options = {}
                 if request.run_all_eligible:
                     batch_options = {
-                        "case_start_deadline": time.perf_counter() + window - min(120, window / 3),
+                        "case_start_deadline": time.perf_counter() + window - min(240, window / 3),
                         "paused_between_cases": paused_between_cases,
+                        "started_cases": started_cases,
                     }
                 results = await asyncio.wait_for(
                     asyncio.to_thread(
@@ -588,6 +591,14 @@ class AutopilotSuiteService:
                 "The device suite reached its time limit. Unfinished cases are marked blocked."
                 if timed_out else f"{type(exc).__name__}: {exc}"[:1200]
             )
+            # A slow case ends its session, not the run: the cases that were not
+            # started go to the next one. Without progress there is no next one.
+            unstarted = []
+            if timed_out and request.run_all_eligible and request.provider == "local_runner" and completed_on_device:
+                connector_error = "This case was still running when its phone session reached the time limit."
+                unstarted = [
+                    key for key in scheduled_runtime if key not in completed_on_device and key not in started_cases
+                ]
             selection_ids = {test.test_id for test in selected}
             selected = selected + [test for key, test in scheduled_runtime.items() if key not in selection_ids]
             if request.prompt_only and discovery is not None and completed_on_device:
@@ -608,7 +619,7 @@ class AutopilotSuiteService:
                     page_url=test.page_url,
                 )
                 for test in scheduled_runtime.values()
-                if test.test_id not in completed_on_device
+                if test.test_id not in completed_on_device and test.test_id not in unstarted
             ]
             failure_map = {item.test_id: item for item in [*completed_results, *failure_results]}
             deferred_map = {item.test_id: item for item in deferred_results}
@@ -634,10 +645,14 @@ class AutopilotSuiteService:
                 failed_count=sum(item.status == "failed" for item in completed_results),
                 skipped_count=sum(item.status in {"blocked", "skipped"} for item in ordered_failure_results),
                 bucket_counts=self._bucket_counts(selected),
-                error=connector_error,
+                error=None if unstarted else connector_error,
                 tests=ordered_failure_results,
                 discovery_update=discovery_update,
-                remaining_count=max(remaining_count, len(failure_results)) if timed_out else remaining_count,
+                remaining_count=(
+                    len(unstarted) if unstarted
+                    else max(remaining_count, len(failure_results)) if timed_out else remaining_count
+                ),
+                unstarted_test_ids=unstarted,
             )
         finally:
             stop_runtime.set()
@@ -1416,6 +1431,7 @@ class AutopilotSuiteService:
         stop_requested: Event | None = None,
         case_start_deadline: float | None = None,
         paused_between_cases: Event | None = None,
+        started_cases: list[str] | None = None,
     ) -> list[AutopilotSuiteTestResult]:
         from appium import webdriver
         from appium.webdriver.client_config import AppiumClientConfig
@@ -1697,6 +1713,8 @@ class AutopilotSuiteService:
                     if results and time.perf_counter() >= case_start_deadline:
                         paused_between_cases.set()
                         break
+                if started_cases is not None:
+                    started_cases.append(test.test_id)
                 test_started = time.perf_counter()
                 evidence_dir = evidence_root / self._safe_name(test.test_id)
                 evidence_dir.mkdir(parents=True, exist_ok=True)
@@ -3110,7 +3128,8 @@ class AutopilotSuiteService:
     def _screen_setup_count(test: QTXTestIR) -> int:
         """Skip a recorded route only once the case's own screen is reverified."""
         prefix = test.sign_in_setup_count
-        if not test.observed_start_screen_id:
+        # An acceptance case walks the whole way from the first signed-in page.
+        if not test.observed_start_screen_id or test.bucket == "uat":
             return prefix
         for index, step in enumerate(test.steps[prefix:], start=prefix):
             if step.screen_id == test.observed_start_screen_id and step.action != "launch_app":
@@ -3124,7 +3143,7 @@ class AutopilotSuiteService:
     @classmethod
     def _session_group_entry(cls, test: QTXTestIR) -> QTXIRStep | None:
         """Locate the starting screen for a compatible in-session check."""
-        if test.bucket in {"installation", "permissions", "security", "resilience", "compatibility", "uat", "integration", "sit"}:
+        if test.bucket in {"installation", "permissions", "security", "resilience", "compatibility", "integration", "sit"}:
             return None
         steps = test.steps[test.sign_in_setup_count:]
         isolated_actions = {"prompt_choice", "reset", "reset_state", "background_app", "restore_app", "fill", "clear", "select"}
@@ -3156,6 +3175,45 @@ class AutopilotSuiteService:
         for checks in by_screen.values():
             grouped.extend(checks)
         return grouped
+
+    @classmethod
+    def _recorded_hop(cls, discovery, current, entry, visited: set[str]):
+        """Return the first step of the shortest recorded way from one signed-in page to another."""
+        from app.services.autopilot_discovery import AutopilotDiscoveryService
+
+        screens = {
+            screen.screen_id: screen for screen in discovery.screens
+            if not cls._screen_has_credential_fields(screen) and not AutopilotDiscoveryService._is_session_timeout(screen)
+        }
+        ways: dict[str, list[tuple[Any, str]]] = {}
+        for edge in discovery.transitions:
+            source, target = screens.get(edge.from_screen_id), screens.get(edge.to_screen_id)
+            if source is None or target is None or source is target or edge.prompt_path:
+                continue
+            if edge.action == "back":
+                ways.setdefault(source.screen_id, []).append((None, target.screen_id))
+            elif edge.action == "tap":
+                control = next((item for item in source.controls if item.control_id == edge.control_id), None)
+                if control is not None and AutopilotDiscoveryService._can_reopen_observed_control(
+                    control, include_transaction_journeys=True,
+                ):
+                    ways.setdefault(source.screen_id, []).append((control, target.screen_id))
+                # Android's Back returns from a page to the one that opened it.
+                if not any(is_primary_tab(item.semantic_label) for item in target.controls):
+                    ways.setdefault(target.screen_id, []).append((None, source.screen_id))
+        queue = deque([(current.screen_id, None)])
+        seen = {current.screen_id, *visited}
+        while queue:
+            screen_id, first = queue.popleft()
+            for control, target_id in ways.get(screen_id, []):
+                if target_id in seen:
+                    continue
+                hop = first or (control, target_id)
+                if target_id == entry.screen_id:
+                    return hop
+                seen.add(target_id)
+                queue.append((target_id, hop))
+        return None
 
     def _restore_signed_in_entry(
         self, driver, test: QTXTestIR, discovery: AutopilotDiscoveryResult, package: str,
@@ -3198,7 +3256,30 @@ class AutopilotSuiteService:
                     not entry_step.locator_value or self._step_locator_available(driver, entry_step, locator_map)
                 ) else None
             if len(expected_tabs) != 1:
-                return None
+                # Some apps do not report which tab is selected. Walk back the way
+                # that the crawl recorded, one verified page at a time.
+                hop = self._recorded_hop(discovery, current, entry, visited) if current is not None else None
+                if hop is None:
+                    return None
+                visited.add(current.screen_id)
+                control, target_id = hop
+                try:
+                    if control is None:
+                        safe_navigate_back(driver, target_kind="android")
+                    else:
+                        live = [item for item in controls if item.enabled and item.clickable and item.risk == "safe"
+                                and item.semantic_label == control.semantic_label]
+                        if len(live) != 1:
+                            return None
+                        AutopilotDiscoveryService._find_discovered_element(driver, live[0], AppiumBy).click()
+                except Exception:
+                    return None
+                time.sleep(1.2)
+                navigation.append({
+                    "from_screen": current.screen_id, "to_screen": target_id,
+                    "control": control.semantic_label if control else "Back",
+                })
+                continue
 
             # Use the same observed tab control on a sibling tab. Subpages
             # without that control may return along a recorded Back edge.

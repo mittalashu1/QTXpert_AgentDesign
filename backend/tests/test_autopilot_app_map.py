@@ -584,3 +584,39 @@ def test_an_older_plan_shows_whole_sentences():
     }).tests[0]
 
     assert test.expected == ["The app starts."]
+
+
+def test_the_tabs_and_the_questions_of_an_app_are_tested_once(tmp_path, monkeypatch):
+    answer = "Which areas have water? The whole country, " + "and every island that has a harbour, " * 4
+    monkeypatch.setitem(BANK, "utilities", _source(
+        _view("Choose a provider"), _view(answer), *(_view(f"Which areas have {name}?", True) for name in ("gas", "water", "power")),
+    ))
+    _, result = _bank_crawl(tmp_path, monkeypatch)
+    plan, _ = _bank_cases(tmp_path, result)
+
+    taps = [test.title for test in plan if "activate" in test.title]
+    for tab in ("Home", "Cards", "Loans"):
+        assert sum(f"activate {tab} on" in title for title in taps) == 1
+    assert sum("activate Which areas" in title for title in taps) == 1
+    assert all(len(test.title) < 160 for test in plan)
+
+
+@pytest.mark.parametrize(("start", "target", "expected"), [
+    ("PayDay Card", "Cards", ["Back", "Cards Cards"]),
+    ("Cards", "Send Money", ["Home Home", "Send Money"]),
+    ("Loans", "Home", ["Home Home"]),
+])
+def test_a_case_walks_from_page_to_page_without_a_new_sign_in(tmp_path, monkeypatch, start, target, expected):
+    _, result = _bank_crawl(tmp_path, monkeypatch)
+    discovery = _crawl("home").model_copy(update={"screens": result["screens"], "transitions": result["transitions"]})
+    screens = {screen.page_label: screen for screen in discovery.screens}
+    _, cases = _bank_cases(tmp_path, result)
+    case = next(test for test in cases if test.title.endswith(f"Open and inspect {target}"))
+    driver = _BankDriver()
+    driver.path = ["home", start.lower()] if start == "PayDay Card" else [start.lower()]
+    service = AutopilotSuiteService(Settings(), prototype=object())
+
+    navigation = service._restore_signed_in_entry(driver, case, discovery, "com.qtx.demo")
+
+    assert navigation is not None and [hop["control"] for hop in navigation] == expected
+    assert driver.path[-1] == target.lower() and navigation[-1]["to_screen"] == screens[target].screen_id

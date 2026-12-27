@@ -3271,16 +3271,35 @@ class AutopilotPrototypeService:
         def distinctiveness(control: DiscoveredControl) -> tuple[bool, int]:
             """Prefer what is fixed on a page and not repeated on every other page."""
             return (
-                bool(re.search(r"\d", control.semantic_label)),
+                bool(re.search(r"\d", control.semantic_label)) or len(control.semantic_label) > 60,
                 label_screens[AutopilotDiscoveryService._normalize(control.semantic_label)],
             )
 
+        # The same tabs are on every page. One page tests each of them, where it opened another page.
+        tab_pages: dict[str, str] = {}
+        if discovery.target_kind != "web":
+            for screen, moves in ((screen, moves) for moves in (True, False) for screen in screens):
+                for control in screen.controls:
+                    if (
+                        screen.screen_id in paths and is_primary_tab(control.semantic_label)
+                        and any(
+                            edge.from_screen_id == screen.screen_id and edge.control_id == control.control_id
+                            and edge.action == "tap" and (edge.to_screen_id != screen.screen_id) is moves
+                            for edge in discovery.transitions
+                        )
+                    ):
+                        tab_pages.setdefault(AutopilotDiscoveryService._navigation_label(control.semantic_label), screen.screen_id)
+        # Without a selected tab to compare, the name tells two views of one page.
+        names_reached = set() if any(
+            AutopilotDiscoveryService._active_tab_labels(screen.controls) for screen in screens
+        ) else {screen.page_label for screen in screens if screen.screen_id in paths and screen.page_label}
         for screen_index, screen in enumerate(screens, start=1):
             if discovery.target_kind != "web" and screen.screen_id not in paths and (
                 # Nobody can bring up an expired session on demand.
                 screen.screen_id in expired_session_screens
                 # A second view of a tab page that has its own route adds nothing that can run.
                 or (tabs := AutopilotDiscoveryService._active_tab_labels(screen.controls)) and tabs in reached_tabs
+                or screen.page_label in names_reached and any(is_primary_tab(control.semantic_label) for control in screen.controls)
             ):
                 continue
             screen_label = cls._runtime_screen_label(screen, screen_index)
@@ -3625,7 +3644,20 @@ class AutopilotPrototypeService:
                 for control in controls
                 if control.clickable and is_observed_navigation(screen.screen_id, control)
             ]
+            questions = [control for control in safe_controls if control.semantic_label.endswith(("?", "\u061f"))]
+            opened = {
+                edge.control_id for edge in discovery.transitions
+                if edge.action == "tap" and edge.from_screen_id == screen.screen_id and edge.to_screen_id != screen.screen_id
+            }
+            # One answer shows that the questions of a page open.
+            question = next((item for item in questions if item.control_id in opened), questions[0] if questions else None)
             for control in safe_controls:
+                if discovery.target_kind != "web" and (
+                    any(control is item for item in questions) and control is not question
+                    or tab_pages.get(AutopilotDiscoveryService._navigation_label(control.semantic_label), screen.screen_id)
+                    != screen.screen_id and is_primary_tab(control.semantic_label)
+                ):
+                    continue
                 if (
                     discovery.target_kind == "web" and control.semantic_label == control.class_name
                     and not control.text and not control.content_description
@@ -3975,14 +4007,19 @@ class AutopilotPrototypeService:
             input_summary.append(
                 "Runtime Discovery found no sign-in form; public/read-only journeys can continue without credentials."
             )
-        doubled_labels = {
-            control.semantic_label for screen in screens for control in screen.controls
-            if repeated_primary_tab_name(control.semantic_label)
-        }
-        if doubled_labels:
+        short_labels: dict[str, str] = {}
+        for control in (control for screen in screens for control in screen.controls):
+            label = re.sub(r"\s+", " ", control.semantic_label).strip()
+            if repeated_primary_tab_name(label):
+                short_labels[label] = label.split()[0]
+            elif len(label) > 60 and discovery.target_kind != "web":
+                question = re.match(r".{3,100}?[?\u061f]", label)
+                short = question.group(0) if question else label[:60].rsplit(" ", 1)[0].rstrip(" ,.;:") + "\u2026"
+                short_labels[label] = short_labels[label[:120].strip()] = short
+        if short_labels:
             def shown(text: str) -> str:
-                for label in doubled_labels:
-                    text = text.replace(label, label.split()[0])
+                for label in sorted(short_labels, key=len, reverse=True):
+                    text = text.replace(label, short_labels[label])
                 return text
 
             merged = [
