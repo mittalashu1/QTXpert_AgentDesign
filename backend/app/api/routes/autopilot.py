@@ -204,6 +204,8 @@ _SUITE_RESTING: dict[str, bool] = {}
 _ESTIMATE_AFTER_CASES = 5
 # Running discovery again always looks at the website again.
 _WEB_MAP_REUSE = timedelta(minutes=60)
+# An app changes only with a new upload, but what its server shows can change.
+_APP_MAP_REUSE = timedelta(hours=24)
 _RUN_STALE_AFTER = timedelta(minutes=30)
 # A suite worker refreshes its run while it works, so a quiet run was lost in a
 # restart and can be started again without waiting for the general limit.
@@ -1935,6 +1937,8 @@ def _merge_discovery_snapshot(
     # it ineligible for execution until a later discovery verifies the target.
     if previous.screen_count <= 0:
         return latest.model_copy(update={"runtime_prompts": merged_prompts})
+    if latest.target_kind != "web" and latest.discovery_modules is not None:
+        previous = AutopilotDiscoveryService.mark_scope(previous, latest.discovery_modules)
     reason = (
         latest.checkpoint_message
         or latest.target_identity_reason
@@ -1975,8 +1979,73 @@ def _merge_discovery_snapshot(
     )
 
 
+def _app_modules_are_mapped(discovery: AutopilotDiscoveryResult, modules: list[str]) -> bool:
+    return all(
+        any(screen.in_requested_scope for screen in AutopilotDiscoveryService.mark_scope(discovery, [module]).screens)
+        for module in modules
+    )
+
+
+def _smaller_app_map(previous: AutopilotDiscoveryResult, latest: AutopilotDiscoveryResult) -> bool:
+    """Whether a crawl of an app left out screens that an earlier crawl had reached."""
+    return (
+        latest.target_kind in {"android", "ios"}
+        and all(getattr(previous, field) == getattr(latest, field) for field in (
+            "job_id", "target_kind", "provider", "device_name", "local_runner_id", "skip_sign_in",
+        ))
+        and _discovery_is_ready_for_cases(previous)
+        and previous.screen_count > latest.screen_count
+        # Signing in for the first time matters more than the number of screens.
+        and (previous.authenticated_surface_observed or not latest.authenticated_surface_observed)
+        # Cases from a map with transactions must not reach a run without them.
+        and (latest.full_uat_exploration or not previous.full_uat_exploration)
+        and (
+            latest.unvisited_edge_count > 0 or latest.observe_only
+            or bool(latest.discovery_modules) and previous.discovery_modules != latest.discovery_modules
+        )
+        # A module that only the new crawl found is worth more than the old map.
+        and (_app_modules_are_mapped(previous, latest.discovery_modules or [])
+             or not _app_modules_are_mapped(latest, latest.discovery_modules or []))
+    )
+
+
+def _app_map_for_run(
+    discovery: Optional[AutopilotDiscoveryResult], payload: AutopilotDiscoveryRequest,
+) -> Optional[AutopilotDiscoveryResult]:
+    """Return the saved map of an app when a test run can build on it instead of starting over."""
+    if (
+        discovery is None or payload.continuation_token or payload.observe_only or discovery.observe_only
+        or discovery.target_kind not in {"android", "ios"} or not _discovery_is_ready_for_cases(discovery)
+        or any(getattr(discovery, field) != getattr(payload, field) for field in (
+            "provider", "device_name", "local_runner_id", "skip_sign_in",
+        ))
+        # Cases from a map with transactions must not reach a run without them.
+        or discovery.full_uat_exploration and not payload.full_uat_exploration
+        or not payload.skip_sign_in and not discovery.authenticated_surface_observed
+        and any(item.category == "credential" for item in discovery.input_requests)
+    ):
+        return None
+    finished = datetime.fromisoformat(str(discovery.finished_at).replace("Z", "+00:00"))
+    if datetime.now(timezone.utc) - finished > _APP_MAP_REUSE:
+        return None
+    return AutopilotDiscoveryService.mark_scope(discovery, payload.scope_modules)
+
+
+def _app_map_is_complete(discovery: AutopilotDiscoveryResult, payload: AutopilotDiscoveryRequest) -> bool:
+    """Whether a saved app map already holds everything that this crawl would look for."""
+    return (
+        not discovery.can_continue
+        and discovery.full_uat_exploration == payload.full_uat_exploration
+        and (discovery.transaction_journey_mapping_requested or not payload.include_transaction_journeys)
+        and (not discovery.discovery_modules or discovery.discovery_modules == payload.scope_modules)
+        and _app_modules_are_mapped(discovery, payload.scope_modules)
+    )
+
+
 def _lost_part_of_the_map(previous: AutopilotDiscoveryResult, latest: AutopilotDiscoveryResult) -> bool:
     """Whether a crawl that did not finish mapped less than the same crawl had saved before."""
+    if _smaller_app_map(previous, latest):
+        return True
     cut_short = (
         latest.local_session_interrupted or _web_pass_was_cut_short(latest)
         or latest.stop_reason == _DISCOVERY_STOPPED
@@ -6405,6 +6474,7 @@ async def _discover_autopilot_target(
         existing_discovery,
         **({"include_authentication": False} if payload.skip_sign_in else {}),
     )
+    saved_map = None
     map_is_ready = _web_map_is_ready(existing_discovery, payload, for_cases=bool(run_id))
     if map_is_ready and not existing_discovery.unopened_links:
         reason = "The previous pass had just mapped these pages."
@@ -6466,15 +6536,26 @@ async def _discover_autopilot_target(
             record = await _safe_job_record(db, job_id, owner_id)
             if settings.APP_ENV != "local" and record is not None and record.repository_asset_id and not payload.appium_app:
                 raise HTTPException(status_code=400, detail="Hosted custom Appium requires a remote IPA reference for iOS discovery.")
-        result = await _run_without_db_connection(
-            db,
-            AutopilotDiscoveryService(settings, service).run,
-            job_id,
-            payload,
-            input_values=discovery_input_values,
-            **({"previous_discovery": continuation} if continuation is not None else {}),
-            **_local_autopilot_options(record, payload, analysis_for_discovery),
-        )
+        saved_map = _app_map_for_run(existing_discovery, payload) if run_id else None
+        if saved_map and _app_map_is_complete(saved_map, payload):
+            result = saved_map
+        else:
+            starting_map = continuation
+            if saved_map:
+                # Continue the saved map, also when that crawl had come to its end.
+                starting_map = saved_map.model_copy(update={"exploration_cursor": saved_map.exploration_cursor or run_id})
+                payload = payload.model_copy(update={"continuation_token": starting_map.exploration_cursor})
+            known_screens = existing_discovery.screens if existing_discovery and not starting_map else None
+            result = await _run_without_db_connection(
+                db,
+                AutopilotDiscoveryService(settings, service).run,
+                job_id,
+                payload,
+                input_values=discovery_input_values,
+                **({"previous_discovery": starting_map} if starting_map else {}),
+                **({"known_screens": known_screens} if known_screens else {}),
+                **_local_autopilot_options(record, payload, analysis_for_discovery),
+            )
     record = await _safe_job_record(db, job_id, owner_id)
     if continuation is not None:
         job = await service.load_job(job_id)
@@ -6483,9 +6564,12 @@ async def _discover_autopilot_target(
             raise HTTPException(status_code=409, detail="A newer discovery pass was saved. Refresh this run to continue from it.")
     result = result.model_copy(update={
         "request_id": request_id,
-        "transaction_journey_mapping_requested": payload.include_transaction_journeys,
-        "discovery_modules": payload.scope_modules,
         "skip_sign_in": payload.skip_sign_in,
+        # A map that was used again keeps the scope that it was made with.
+        **({} if result is saved_map else {
+            "transaction_journey_mapping_requested": payload.include_transaction_journeys,
+            "discovery_modules": payload.scope_modules,
+        }),
     })
     stopped = stop_requested() or bool(getattr(record, "stop_requested", False))
     if stopped:
