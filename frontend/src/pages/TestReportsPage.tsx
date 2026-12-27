@@ -51,6 +51,48 @@ type AutopilotSmokeExecution = {
   page_source_asset_id?: string | null;
 };
 
+type AutopilotRun = {
+  run_id: string;
+  job_id: string;
+  iteration: number;
+  status: "queued" | "running" | "completed" | "failed" | "stopped" | "waiting_for_input";
+  provider: string;
+  device_name: string;
+  started_at: string;
+  finished_at?: string | null;
+  selected_count: number;
+  executed_count: number;
+  passed_count: number;
+  failed_count: number;
+  error?: string | null;
+};
+type AutopilotRunHistory = { iterations: AutopilotRun[]; total: number };
+
+const AUTOPILOT_RUNS_SHOWN = 10;
+
+const autopilotRunStatus: Record<AutopilotRun["status"], { label: string; color: "success" | "error" | "warning" | "info" }> = {
+  queued: { label: "Queued", color: "info" },
+  running: { label: "Running", color: "info" },
+  completed: { label: "Finished", color: "success" },
+  failed: { label: "Ended early", color: "error" },
+  stopped: { label: "Stopped", color: "warning" },
+  waiting_for_input: { label: "Waiting for input", color: "warning" },
+};
+
+function isAutopilotRunActive(run: AutopilotRun) {
+  return run.status === "queued" || run.status === "running";
+}
+
+/** Cases that ended without a pass or a fail: blocked, or never reached. */
+function autopilotCasesWithoutResult(run: AutopilotRun) {
+  return Math.max(0, run.selected_count - run.passed_count - run.failed_count);
+}
+
+function autopilotRunDuration(run: AutopilotRun) {
+  if (!run.finished_at) return null;
+  return durationLabel(Math.max(0, new Date(run.finished_at).getTime() - new Date(run.started_at).getTime()));
+}
+
 function ledgerDetails(result: ExecutionResult): string | null {
   const raw = result.evidence?.ledger;
   if (!raw || typeof raw !== "object") return null;
@@ -235,6 +277,14 @@ export default function TestReportsPage() {
     queryFn: () => apiClient.get<AutopilotSmokeExecution[]>(`/autopilot/${latestAutopilotJob.data!.job_id}/executions`).then((response) => response.data),
     enabled: Boolean(latestAutopilotJob.data?.job_id),
   });
+  const autopilotRuns = useQuery({
+    queryKey: ["autopilot-suite-history", latestAutopilotJob.data?.job_id, "reports"],
+    queryFn: () => apiClient.get<AutopilotRunHistory>(`/autopilot/${latestAutopilotJob.data!.job_id}/suite/history`, {
+      params: { limit: AUTOPILOT_RUNS_SHOWN },
+    }).then((response) => response.data),
+    enabled: Boolean(latestAutopilotJob.data?.job_id),
+    refetchInterval: (query) => query.state.data?.iterations.some(isAutopilotRunActive) ? 10_000 : false,
+  });
   const importLedger = useMutation({
     mutationFn: async ({ resultId, file }: { resultId: string; file: File }) => {
       if (file.size > 64_000) throw new Error("Select a signed ledger JSON file under 64 KB.");
@@ -345,22 +395,25 @@ export default function TestReportsPage() {
   const summaryTotal = summary.data?.total_execution_tests ?? 0;
   const summaryPassed = summary.data?.passed_tests ?? 0;
   const summaryPassRate = summaryTotal > 0 ? Math.round(summaryPassed / summaryTotal * 100) : summary.data?.pass_rate ?? 0;
+  const latestAutopilotRun = autopilotRuns.data?.iterations[0];
   const metricCards = selectedRun && selectedCounts
     ? [["Tests in run", selectedCounts.total, "Selected execution snapshot"], ["Pass rate", `${Math.round(selectedCounts.passed / Math.max(selectedCounts.total, 1) * 100)}%`, "Passed ÷ total tests"], ["Failed", selectedCounts.failed, "Needs triage"], ["No clear result", selectedCounts.blocked + selectedCounts.pending + selectedCounts.skipped, "Blocked, skipped or pending"]]
-    : [["Tests executed", summaryTotal, "Across recorded runs"], ["Pass rate", `${summaryPassRate}%`, "Passed ÷ total tests"], ["Execution runs", summary.data?.execution_runs ?? 0, "Recorded cycles"], ["Open defects", summary.data?.open_defects ?? 0, "Requiring triage"]];
+    : latestAutopilotRun
+      ? [["Cases in latest run", latestAutopilotRun.selected_count, "Autopilot"], ["Pass rate", `${Math.round(latestAutopilotRun.passed_count / Math.max(latestAutopilotRun.selected_count, 1) * 100)}%`, "Passed ÷ cases in the run"], ["Failed", latestAutopilotRun.failed_count, "Needs triage"], ["No clear result", autopilotCasesWithoutResult(latestAutopilotRun), "Blocked or not reached"]]
+      : [["Tests executed", summaryTotal, "Across recorded runs"], ["Pass rate", `${summaryPassRate}%`, "Passed ÷ total tests"], ["Execution runs", summary.data?.execution_runs ?? 0, "Recorded cycles"], ["Open defects", summary.data?.open_defects ?? 0, "Requiring triage"]];
 
   return <Box>
-    <PageHeader title="Test reports" description="A concise, traceable view of every execution, result and evidence trail." actions={<Tooltip title="Refresh reports"><IconButton onClick={() => { void runs.refetch(); void summary.refetch(); void latestAutopilotJob.refetch(); if (latestAutopilotJob.data?.job_id) void autopilotExecutions.refetch(); }} aria-label="Refresh reports"><RefreshOutlinedIcon /></IconButton></Tooltip>} />
+    <PageHeader title="Test reports" description="A concise, traceable view of every execution, result and evidence trail." actions={<Tooltip title="Refresh reports"><IconButton onClick={() => { void runs.refetch(); void summary.refetch(); void latestAutopilotJob.refetch(); if (latestAutopilotJob.data?.job_id) { void autopilotExecutions.refetch(); void autopilotRuns.refetch(); } }} aria-label="Refresh reports"><RefreshOutlinedIcon /></IconButton></Tooltip>} />
     <Grid container spacing={1.5} sx={{ mb: 2.5 }}>{metricCards.map(([label, value, helper]) => <Grid key={String(label)} size={{ xs: 6, md: 3 }}><Card variant="outlined" sx={{ height: "100%" }}><CardContent sx={{ p: 1.5, "&:last-child": { pb: 1.5 } }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography variant="h5" sx={{ mt: 0.35, fontWeight: 800 }}>{value}</Typography><Typography variant="caption" color="text.secondary">{helper}</Typography></CardContent></Card></Grid>)}</Grid>
 
     <Card variant="outlined" sx={{ mb: 2.5 }}>
       <CardContent sx={{ p: 1.75, "&:last-child": { pb: 1.75 } }}>
         <Stack direction={{ xs: "column", sm: "row" }} spacing={1} justifyContent="space-between" alignItems={{ sm: "center" }}>
           <Box>
-            <Typography variant="h6" fontWeight={800}>Autopilot execution history</Typography>
-            <Typography variant="body2" color="text.secondary">Smoke runs and their saved evidence for the latest Autopilot analysis in this project.</Typography>
+            <Typography variant="h6" fontWeight={800}>Autopilot runs</Typography>
+            <Typography variant="body2" color="text.secondary">Runs for the latest Autopilot analysis in this project. Open a run to see its cases and evidence.</Typography>
           </Box>
-          <Button variant="outlined" onClick={() => navigate("/autopilot")}>Open Autopilot report</Button>
+          <Button variant="outlined" onClick={() => navigate("/autopilot")}>Open Autopilot</Button>
         </Stack>
         {latestAutopilotJob.isLoading && <LinearProgress sx={{ mt: 1.5 }} />}
         {latestAutopilotJob.isError && <Alert severity="warning" sx={{ mt: 1.5 }}>Autopilot history could not be loaded. Refresh the report to retry.</Alert>}
@@ -370,10 +423,33 @@ export default function TestReportsPage() {
           <Stack direction={{ xs: "column", sm: "row" }} spacing={0.75} alignItems={{ sm: "center" }}>
             <Typography variant="body2" fontWeight={700}>{latestAutopilotJob.data.filename}</Typography>
             <Chip size="small" variant="outlined" label={`Analysis ${displayStatus(latestAutopilotJob.data.status)}`} />
-            {autopilotExecutions.isLoading && <LinearProgress sx={{ flex: 1, minWidth: 80 }} />}
+            {(autopilotRuns.isLoading || autopilotExecutions.isLoading) && <LinearProgress sx={{ flex: 1, minWidth: 80 }} />}
           </Stack>
+          {autopilotRuns.isError && !autopilotRuns.data && <Box sx={{ mt: 1.25 }}><LoadFailedAlert what="Autopilot runs" onRetry={autopilotRuns.refetch} /></Box>}
+          {(autopilotRuns.data?.iterations ?? []).map((run) => {
+            const active = isAutopilotRunActive(run);
+            const withoutResult = autopilotCasesWithoutResult(run);
+            const details = [run.device_name || run.provider, new Date(run.started_at).toLocaleString(), autopilotRunDuration(run)];
+            return <Box key={run.run_id} sx={{ mt: 1.25, p: 1.25, border: "1px solid", borderColor: "divider", borderRadius: 1.75 }}>
+              <Stack direction={{ xs: "column", md: "row" }} spacing={1} justifyContent="space-between" alignItems={{ md: "center" }}>
+                <Box sx={{ minWidth: 0 }}>
+                  <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
+                    <Typography variant="body2" fontWeight={800}>Run {run.iteration}</Typography>
+                    <Chip size="small" label={autopilotRunStatus[run.status].label} color={autopilotRunStatus[run.status].color} />
+                    <Chip size="small" variant="outlined" color="success" label={`${run.passed_count} passed`} />
+                    <Chip size="small" variant="outlined" color="error" label={`${run.failed_count} failed`} />
+                    <Chip size="small" variant="outlined" color="warning" label={active ? `${withoutResult} without a result yet` : `${withoutResult} without a result`} />
+                  </Stack>
+                  <Typography variant="caption" color="text.secondary">{details.filter(Boolean).join(" · ")}</Typography>
+                  {run.error && <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>{run.error}</Typography>}
+                </Box>
+                <Button size="small" startIcon={<VisibilityOutlinedIcon />} aria-label={`Open Autopilot run ${run.iteration}`} onClick={() => navigate(`/autopilot?${new URLSearchParams({ job: run.job_id, run: run.run_id })}`)}>Open run</Button>
+              </Stack>
+            </Box>;
+          })}
+          {(autopilotRuns.data?.total ?? 0) > AUTOPILOT_RUNS_SHOWN && <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1 }}>Showing the newest {AUTOPILOT_RUNS_SHOWN} of {autopilotRuns.data!.total} runs. Open Autopilot for older runs.</Typography>}
           {autopilotExecutions.isError && <Alert severity="warning" sx={{ mt: 1.25 }}>Autopilot smoke history is temporarily unavailable.</Alert>}
-          {autopilotExecutions.data?.length === 0 && <Alert severity="info" sx={{ mt: 1.25 }}>No smoke execution has been recorded for the latest Autopilot analysis.</Alert>}
+          {autopilotRuns.data?.iterations.length === 0 && autopilotExecutions.data?.length === 0 && <Alert severity="info" sx={{ mt: 1.25 }}>The latest Autopilot analysis has not been run yet.</Alert>}
           {(autopilotExecutions.data ?? []).map((execution) => <Box key={execution.execution_id} sx={{ mt: 1.25, p: 1.25, border: "1px solid", borderColor: "divider", borderRadius: 1.75 }}>
             <Stack direction={{ xs: "column", md: "row" }} spacing={1} justifyContent="space-between" alignItems={{ md: "center" }}>
               <Box>
@@ -399,11 +475,11 @@ export default function TestReportsPage() {
       <Grid size={{ xs: 12, lg: 3 }}>
         <Card variant="outlined" sx={{ height: "100%" }}>
           <CardContent sx={{ p: 1.5, "&:last-child": { pb: 1.5 } }}>
-            <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1.25 }}><Box><Typography variant="h6" fontWeight={800}>Test runs</Typography><Typography variant="caption" color="text.secondary">Select a run to inspect</Typography></Box>{runs.data && <Chip size="small" label={`${runs.data.length} total`} />}</Stack>
+            <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1.25 }}><Box><Typography variant="h6" fontWeight={800}>Test execution runs</Typography><Typography variant="caption" color="text.secondary">Select a run to inspect</Typography></Box>{runs.data && <Chip size="small" label={`${runs.data.length} total`} />}</Stack>
             <TextField size="small" fullWidth value={runSearch} onChange={(event) => setRunSearch(event.target.value)} placeholder="Search runs or targets" InputProps={{ startAdornment: <SearchOutlinedIcon sx={{ mr: 0.75, color: "text.secondary" }} /> }} sx={{ mb: 1 }} />
             <FormControl size="small" fullWidth sx={{ mb: 1.25 }}><InputLabel id="report-run-filter">Status</InputLabel><Select labelId="report-run-filter" label="Status" value={runFilter} onChange={(event) => setRunFilter(event.target.value as RunFilter)}><MenuItem value="all">All statuses</MenuItem><MenuItem value="running">Running</MenuItem><MenuItem value="queued">Queued</MenuItem><MenuItem value="completed">Completed</MenuItem><MenuItem value="failed">Failed</MenuItem><MenuItem value="cancelled">Cancelled</MenuItem></Select></FormControl>
             {runs.isError && !runs.data && <LoadFailedAlert what="Test runs" onRetry={runs.refetch} />}
-            {runs.data && !filteredRuns.length && <Alert severity="info">{runs.data.length ? "No runs match this filter." : "No test runs in this project yet."}</Alert>}
+            {runs.data && !filteredRuns.length && <Alert severity="info">{runs.data.length ? "No runs match this filter." : "No runs from Test execution yet. Autopilot runs are listed above."}</Alert>}
             <Stack spacing={0.75} sx={{ maxHeight: { xs: 300, lg: "calc(100vh - 350px)" }, overflowY: "auto", pr: 0.25 }}>
               {filteredRuns.map((run) => <Box key={run.id} role="button" tabIndex={0} onClick={() => chooseRun(run)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); chooseRun(run); } }} sx={{ p: 1.1, border: "1px solid", borderColor: run.id === selectedRunId ? "primary.main" : "divider", borderRadius: 1.75, cursor: "pointer", bgcolor: run.id === selectedRunId ? "action.selected" : "background.paper", transition: "border-color .15s, background-color .15s", "&:hover": { borderColor: "primary.main" }, "&:focus-visible": { outline: "2px solid", outlineColor: "primary.main", outlineOffset: 1 } }}>
                 <Stack direction="row" spacing={0.75} alignItems="center"><Typography variant="body2" fontWeight={800} noWrap sx={{ minWidth: 0, flex: 1 }}>{run.name || "Untitled run"}</Typography><Chip size="small" label={displayStatus(run.status)} color={statusColor(run.status)} sx={{ height: 21, "& .MuiChip-label": { px: 0.75, fontSize: ".66rem" } }} /></Stack>
