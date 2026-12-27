@@ -10,6 +10,7 @@ from app.config import Settings
 from app.schemas.autopilot import AutopilotAnalysis, AutopilotDiscoveryRequest, AutopilotDiscoveryResult, DiscoveredTransition
 from app.services.autopilot import AutopilotPrototypeService
 from app.services.autopilot_discovery import AutopilotDiscoveryService
+from app.services.autopilot_labels import observed_journey_label
 from app.services.autopilot_ir import AutopilotIRCompiler
 
 TABS = ("Home", "Accounts", "Cards", "Loans")
@@ -34,12 +35,17 @@ def _tab_page(active):
     return _source(_node(f"{active} overview", "TextView", False), *bar)
 
 
-POPUP = _source(_node("Session Timeout", "TextView", False), _node("Login"))
+# FMon's own markup: its Login buttons are enabled but not reported as clickable.
+POPUP = _source(
+    _node("Session Timeout", "TextView", False),
+    _node("Your session has timed out due to inactivity. Please log in again to continue.", "TextView", False),
+    _node("Login", clickable=False),
+)
 FORM = _source(
     _node("Welcome back", "TextView", False),
     '<node package="com.qtx.demo" class="android.widget.EditText" resource-id="com.qtx.demo:id/password" '
     'hint="Password" password="true" clickable="true" enabled="true" />',
-    _node("Login"),
+    _node("Login", clickable=False),
 )
 PAGES = {"popup": POPUP, "form": FORM, **{name.lower(): _tab_page(name) for name in TABS}}
 
@@ -117,6 +123,18 @@ def test_an_expired_session_at_the_start_is_not_part_of_the_routes(tmp_path, mon
     assert opened.readiness == "executable"
     # The sign-in form is the start, so Login is needed once and never on the notice.
     assert [step.screen_id for step in opened.steps if step.action == "tap"] == ["screen-002"]
+
+
+def test_a_module_is_found_by_the_name_that_the_map_shows():
+    # The map called this page Accounts because of its content, but it is open in the Home tab.
+    page = _source(_node("Send Money"), _node("Home Home", "ImageView", extra='selected="true" '), _node("Cards Cards", "ImageView"))
+    screen = _crawl("home").screens[0].model_copy(update={
+        "controls": AutopilotDiscoveryService.parse_controls(page), "page_label": "Accounts", "journey": "Accounts",
+    })
+    marked = AutopilotDiscoveryService.mark_scope(_full_map().model_copy(update={"screens": [screen]}), ["Accounts"])
+
+    assert marked.screens[0].in_requested_scope is True
+    assert observed_journey_label(screen) == "Home"
 
 
 def test_a_smaller_crawl_of_one_module_keeps_the_fuller_map():

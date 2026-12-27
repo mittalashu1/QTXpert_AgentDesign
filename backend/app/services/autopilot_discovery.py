@@ -1475,9 +1475,17 @@ class AutopilotDiscoveryService:
         return (
             any(_SESSION_EXPIRED.search(cls._normalize(control.semantic_label)) for control in controls)
             and not cls._active_tab_labels(controls)
-            and any(control.enabled and control.clickable and cls._is_auth_entry_control(control.semantic_label)
-                    for control in controls)
+            and bool(cls._auth_entry_buttons(controls))
         )
+
+    @classmethod
+    def _auth_entry_buttons(cls, controls: Iterable[DiscoveredControl]) -> list[DiscoveredControl]:
+        """Return the enabled Login buttons. Flutter can report its own buttons as not clickable."""
+        return [
+            control for control in controls
+            if control.enabled and cls._is_auth_entry_control(control.semantic_label)
+            and (control.clickable or control.class_name in {"android.widget.Button", "XCUIElementTypeButton"})
+        ]
 
     @classmethod
     def mark_scope(cls, discovery: AutopilotDiscoveryResult, modules: list[str]) -> AutopilotDiscoveryResult:
@@ -1487,7 +1495,8 @@ class AutopilotDiscoveryService:
         tabs = {key: cls._active_tab_labels(screen.controls) for key, screen in screens.items()}
         for key, screen in screens.items():
             screen.in_requested_scope = bool(modules) and matches_module(
-                modules, *(tabs[key] or (screen.page_label, screen.title, screen.journey)),
+                # People choose a module by the name that the map shows for its screens.
+                modules, *tabs[key], screen.page_label, screen.title, screen.journey,
             )
         pending = [edge for edge in marked.transitions if modules and edge.from_screen_id != edge.to_screen_id]
         changed = True

@@ -12,6 +12,7 @@ from typing import Iterable
 from urllib.parse import parse_qsl, unquote, urlparse
 
 from app.schemas.autopilot import DiscoveredControl, DiscoveredScreen
+from app.services.autopilot_instructions import repeated_primary_tab_name
 
 
 # Ordered from the most specific user journeys to broad navigation surfaces.
@@ -124,6 +125,9 @@ def observed_journey_label(screen: DiscoveredScreen, index: int = 1) -> str:
     active_tabs = [
         match.group(1) for control in screen.controls if control.selected
         and (match := re.fullmatch(r"(.+?)\s+tab\s+\d+\s+of\s+\d+", _clean(control.semantic_label), re.I))
+    ] or [
+        name.title() for control in screen.controls if control.selected
+        and (name := repeated_primary_tab_name(control.semantic_label))
     ]
     if len(active_tabs) == 1:
         return active_tabs[0]

@@ -6556,6 +6556,8 @@ async def _discover_autopilot_target(
                 **({"known_screens": known_screens} if known_screens else {}),
                 **_local_autopilot_options(record, payload, analysis_for_discovery),
             )
+            if payload.scope_modules and not any(screen.in_requested_scope for screen in result.screens):
+                result = AutopilotDiscoveryService.mark_scope(result, payload.scope_modules)
     record = await _safe_job_record(db, job_id, owner_id)
     if continuation is not None:
         job = await service.load_job(job_id)
