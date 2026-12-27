@@ -92,6 +92,7 @@ _SAFE_NAVIGATION_PATTERNS = (
     re.compile(r"^(?:open|view|go to|show)\s+(?:account|accounts|cards|portfolio|investments|transactions|activity|rewards|offers|benefits|support|notifications|documents|services|products|overview|insights|security)$", re.I),
 )
 _TAB_POSITION = re.compile(r"\s+tab\s+\d+\s+of\s+\d+$", re.I)
+_SESSION_EXPIRED = re.compile(r"^session (?:timeout|timed out|expired)\b|\bsession has (?:timed out|expired)\b")
 _TRANSACTION_REVIEW_NAVIGATION = re.compile(
     r"^(?:view|review|preview)\s+(?:the\s+)?(?:transfer|transaction|payment|order|deposit|withdrawal)(?:\s+details)?$",
     re.I,
@@ -1066,11 +1067,16 @@ class AutopilotDiscoveryService:
 
     @classmethod
     def select_entry_screen(cls, screens: Iterable[DiscoveredScreen]) -> DiscoveredScreen | None:
-        """Choose the first settled, interactive screen as the journey root."""
+        """Choose the first settled, interactive screen as the journey root.
+
+        An expired session can greet the person before the app itself. It is not
+        a step of any journey, because the next launch may not show it.
+        """
         candidates = list(screens or [])
+        settled = [screen for screen in candidates if not cls._looks_like_loading_screen(screen)]
         return next(
-            (screen for screen in candidates if not cls._looks_like_loading_screen(screen)),
-            candidates[0] if candidates else None,
+            (screen for screen in settled if not cls._is_session_timeout(screen)),
+            next(iter(settled or candidates), None),
         )
 
     @classmethod
@@ -1467,11 +1473,45 @@ class AutopilotDiscoveryService:
     @classmethod
     def _is_session_timeout_controls(cls, controls: list[DiscoveredControl]) -> bool:
         return (
-            not cls._active_tab_labels(controls)
-            and any(cls._normalize(control.semantic_label) == "session timeout" for control in controls)
-            and any(control.enabled and control.clickable and cls._is_auth_entry_control(control.semantic_label)
-                    for control in controls)
+            any(_SESSION_EXPIRED.search(cls._normalize(control.semantic_label)) for control in controls)
+            and not cls._active_tab_labels(controls)
+            and bool(cls._auth_entry_buttons(controls))
         )
+
+    @classmethod
+    def _auth_entry_buttons(cls, controls: Iterable[DiscoveredControl]) -> list[DiscoveredControl]:
+        """Return the enabled Login buttons. Flutter can report its own buttons as not clickable."""
+        return [
+            control for control in controls
+            if control.enabled and cls._is_auth_entry_control(control.semantic_label)
+            and (control.clickable or control.class_name in {"android.widget.Button", "XCUIElementTypeButton"})
+        ]
+
+    @classmethod
+    def mark_scope(cls, discovery: AutopilotDiscoveryResult, modules: list[str]) -> AutopilotDiscoveryResult:
+        """Mark which screens of a saved map belong to the requested modules."""
+        marked = discovery.model_copy(deep=True)
+        screens = {screen.screen_id: screen for screen in marked.screens}
+        tabs = {key: cls._active_tab_labels(screen.controls) for key, screen in screens.items()}
+        for key, screen in screens.items():
+            screen.in_requested_scope = bool(modules) and matches_module(
+                # People choose a module by the name that the map shows for its screens.
+                modules, *tabs[key], screen.page_label, screen.title, screen.journey,
+            )
+        pending = [edge for edge in marked.transitions if modules and edge.from_screen_id != edge.to_screen_id]
+        changed = True
+        while changed:
+            changed = False
+            for edge in pending:
+                source, destination = screens.get(edge.from_screen_id), screens.get(edge.to_screen_id)
+                if source is None or destination is None or destination.in_requested_scope or tabs[edge.to_screen_id]:
+                    continue
+                if matches_module(modules, edge.control_label) or (
+                    source.in_requested_scope and not is_transit(edge.control_label)
+                    and not cls._credential_controls(destination) and not cls._is_session_timeout(destination)
+                ):
+                    destination.in_requested_scope = changed = True
+        return marked
 
     @classmethod
     def _is_transaction_navigation_entry(cls, label: str) -> bool:
@@ -2291,6 +2331,7 @@ class AutopilotDiscoveryService:
         input_values: Optional[Mapping[str, str]] = None,
         *,
         previous_discovery: Optional[AutopilotDiscoveryResult] = None,
+        known_screens: Optional[list[DiscoveredScreen]] = None,
         local_target: Optional[LocalAndroidTarget] = None,
     ) -> AutopilotDiscoveryResult:
         job = await self.prototype.load_job(job_id)
@@ -2366,6 +2407,7 @@ class AutopilotDiscoveryService:
                     self.settings.AUTOPILOT_APPIUM_ADB_EXEC_TIMEOUT_SECONDS * 1000,
                     input_values or {},
                     **({"previous_discovery": previous_discovery} if previous_discovery is not None else {}),
+                    **({"known_screens": known_screens} if known_screens else {}),
                 ),
                 timeout=self.settings.AUTOPILOT_DISCOVERY_TIMEOUT_SECONDS,
             )
@@ -2526,6 +2568,7 @@ class AutopilotDiscoveryService:
         input_values: Optional[Mapping[str, str]] = None,
         *,
         previous_discovery: Optional[AutopilotDiscoveryResult] = None,
+        known_screens: Optional[list[DiscoveredScreen]] = None,
     ) -> Dict[str, Any]:
         from appium import webdriver
         from appium.webdriver.client_config import AppiumClientConfig
@@ -2664,7 +2707,8 @@ class AutopilotDiscoveryService:
         actions_attempted = 0
         verified_otp_fields = set(previous_discovery.verified_otp_fields) if previous_discovery else set()
         next_screen_number = 1 + max(
-            (int(screen_id.removeprefix("screen-")) for screen_id in saved_screens
+            (int(screen_id.removeprefix("screen-"))
+             for screen_id in (*saved_screens, *(screen.screen_id for screen in known_screens or []))
              if screen_id.removeprefix("screen-").isdigit()),
             default=0,
         )
@@ -2689,6 +2733,18 @@ class AutopilotDiscoveryService:
                 screens.append(keep)
             seen_fingerprints.clear()
             seen_fingerprints.update({screen.fingerprint: screen.screen_id for screen in screens})
+
+        def known_screen_id(
+            package_name: Optional[str], activity_name: Optional[str], controls: list[DiscoveredControl],
+        ) -> Optional[str]:
+            """Give a screen of an earlier crawl its earlier id, so that its cases keep their ids too."""
+            used = {screen.screen_id for screen in screens}
+            scores = [
+                (self._screen_similarity(known, package_name, activity_name, controls), known.screen_id)
+                for known in known_screens or [] if known.screen_id not in used
+            ]
+            best = max(scores, key=lambda item: item[0], default=(0.0, None))
+            return best[1] if best[0] >= 0.78 else None
 
         def scoped_controls(screen: DiscoveredScreen) -> list[DiscoveredControl]:
             if not request.scope_modules:
@@ -3054,7 +3110,7 @@ class AutopilotDiscoveryService:
                 duplicate_screen_id = near_duplicate.screen_id if near_duplicate else None
             duplicate = duplicate_screen_id is not None
             screen_number = next_screen_number
-            screen_id = duplicate_screen_id or f"screen-{screen_number:03d}"
+            screen_id = duplicate_screen_id or known_screen_id(package_name, activity_name, controls) or f"screen-{screen_number:03d}"
             if duplicate:
                 existing = next(screen for screen in screens if screen.screen_id == screen_id)
                 existing.in_requested_scope = existing.in_requested_scope or in_scope
@@ -3097,7 +3153,8 @@ class AutopilotDiscoveryService:
                     existing.screenshot_path = str(screenshot_path) if screenshot_path.exists() else None
                     existing.page_source_path = str(source_path)
                 return existing, True
-            next_screen_number += 1
+            if screen_id == f"screen-{screen_number:03d}":
+                next_screen_number += 1
             screenshot_path = evidence_dir / f"{screen_id}.png"
             source_path = evidence_dir / f"{screen_id}.xml"
             if persist_evidence:

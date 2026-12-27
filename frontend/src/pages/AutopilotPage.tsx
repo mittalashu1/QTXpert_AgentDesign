@@ -2624,7 +2624,8 @@ export default function AutopilotPage() {
       while (!discoveryStopped.current && discovered.can_continue && discovered.exploration_cursor
         && !cursors.has(discovered.exploration_cursor)
         // A website's guest pages come first. The sign-in is asked for once they are mapped.
-        && (selectedTarget.target_kind === "web" || !(discovered.input_requests || []).some(isBlockingCheckpoint))) {
+        && (selectedTarget.target_kind === "web" || discovered.authenticated_surface_observed
+          || !(discovered.input_requests || []).some(isBlockingCheckpoint))) {
         cursors.add(discovered.exploration_cursor);
         const previous = discovered;
         discovered = await discover(previous.exploration_cursor || undefined);

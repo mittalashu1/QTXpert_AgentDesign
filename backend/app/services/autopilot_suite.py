@@ -3912,8 +3912,8 @@ class AutopilotSuiteService:
         if not authentication_approved:
             raise ProviderLifecycleUnavailable("The app session expired. Approved saved sign-in inputs are required to resume.")
         entries = [
-            control for control in controls
-            if control.enabled and control.clickable and control.locators and self._auth_submit_label(control.semantic_label)
+            control for control in AutopilotDiscoveryService._auth_entry_buttons(controls)
+            if control.locators and self._auth_submit_label(control.semantic_label)
         ]
         if len(entries) != 1:
             raise ProviderLifecycleUnavailable("The app session expired, and its Login control could not be identified.")
