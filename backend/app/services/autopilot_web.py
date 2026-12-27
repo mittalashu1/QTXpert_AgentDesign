@@ -34,6 +34,7 @@ from app.schemas.autopilot import (
     DiscoveredTransition,
     DiscoveryLocator,
     QTXTestIR,
+    UnopenedLink,
     WebJourney,
 )
 from app.services.autopilot_field_probes import visible_copy_issue
@@ -95,7 +96,9 @@ _CRAWL_LOW_MEMORY = (
 _BROWSER_RESTART_SHARE = 0.8
 _TRANSACTION_START_SHARE = 0.6
 _MEMORY_LOOK_SECONDS = 0.1
-_MAX_BROWSER_RESTARTS = 12
+_MAX_UNOPENED_LINKS = 500
+# Each restart opens at least one more page, and the crawl has a time limit as well.
+_MAX_BROWSER_RESTARTS = 60
 _NOT_OPENED_LOW_MEMORY = (
     "QTXpert's server was low on memory, so the website could not be opened. "
     "Wait a minute, then run discovery again. This is not a fault in the website."
@@ -174,6 +177,7 @@ class _CaseGuard:
         self.context: Any = None
         self.reason: Optional[str] = None
         self.short_of_memory = False
+        self.highest_share = 0.0
         self._task = asyncio.ensure_future(self._watch())
 
     async def _watch(self) -> None:
@@ -184,6 +188,7 @@ class _CaseGuard:
             if stop_seen is None and stop_requested():
                 stop_seen = now
             used = memory_used_share() or 0
+            self.highest_share = max(self.highest_share, used)
             self.short_of_memory = self.short_of_memory or used >= _BROWSER_RESTART_SHARE
             if used >= _MEMORY_LIMIT_SHARE:
                 logger.warning("Autopilot ended a case because the server was low on memory")
@@ -434,7 +439,7 @@ async def _is_long_page(page: Any) -> bool:
         return False
 
 
-async def _capture_screenshot(page: Any, path: Path) -> tuple[str | None, str | None]:
+async def _capture_screenshot(page: Any, path: Path, *, whole_page: bool = True) -> tuple[str | None, str | None]:
     """Capture best-effort visual evidence without failing the web check.
 
     Full-page screenshots wait for every page font and may hang on public
@@ -443,8 +448,10 @@ async def _capture_screenshot(page: Any, path: Path) -> tuple[str | None, str | 
     short deadline, fall back to the viewport, and report the limitation as
     evidence instead of turning a successful page load into a false failure.
     """
+    # A picture of the whole page takes much more memory than one of the visible part.
+    whole_page = whole_page and (memory_used_share() or 0) < _BROWSER_RESTART_SHARE and not await _is_long_page(page)
     try:
-        await page.screenshot(path=str(path), full_page=not await _is_long_page(page), timeout=8000)
+        await page.screenshot(path=str(path), full_page=whole_page, timeout=8000)
         return str(path), None
     except Exception as first_error:
         try:
@@ -786,6 +793,18 @@ class AutopilotWebService:
         view_links: set[str] = set()
         observed_pages: dict[str, DiscoveredScreen] = {}
         pending_links: dict[str, list[tuple[str, DiscoveredControl]]] = {}
+        # A view such as a category is not opened again, so its links come from the previous pass.
+        known_controls = {(screen.screen_id, item.control_id): item for screen in screens for item in screen.controls}
+        unopened: list[str] = []
+        for link in previous_discovery.unopened_links if previous_discovery else []:
+            if not _same_origin(target_url, link.address):
+                continue
+            if link.address not in unopened:
+                unopened.append(link.address)
+            if source := known_controls.get((link.screen_id, link.control_id)):
+                pending_links.setdefault(link.address, []).append((link.screen_id, source))
+        # New pages come before those that are only looked at again.
+        queue = list(dict.fromkeys([*queue[:1], *unopened, *queue[1:]]))
         actions = 0
         authenticated = False
         stop_override: Optional[str] = None
@@ -1328,7 +1347,18 @@ class AutopilotWebService:
             can_continue=can_continue,
             visited_screen_count=len(screens),
             unvisited_edge_count=max(0, len(queue)),
+            unopened_links=self._unopened_links(queue, pending_links, visited) if screens else [],
         )
+
+    @staticmethod
+    def _unopened_links(
+        queue: Iterable[str], pending: Mapping[str, list[tuple[str, DiscoveredControl]]], visited: set[str],
+    ) -> list[UnopenedLink]:
+        links = [
+            UnopenedLink(address=address, screen_id=screen_id, control_id=control.control_id)
+            for address, sources in pending.items() if address not in visited for screen_id, control in sources
+        ]
+        return [*links, *(UnopenedLink(address=address) for address in queue if address not in pending)][:_MAX_UNOPENED_LINKS]
 
     async def _open_observed_case_page(
         self, page, start_url: str, destination: str, discovery: AutopilotDiscoveryResult,
@@ -2034,6 +2064,9 @@ class AutopilotWebService:
                 finally:
                     await guard.finish()
                     not_checked = guard.reason or not_checked
+                    if guard.highest_share:
+                        # Shows afterwards which case needed the most memory.
+                        evidence["server_memory_percent"] = round(guard.highest_share * 100)
                     if not_checked:
                         status_value, error = "blocked", not_checked
                         if context is signed_in_context:
@@ -2155,7 +2188,7 @@ class AutopilotWebService:
             for name, (width, height) in _LAYOUT_SIZES.items():
                 await page.set_viewport_size({"width": width, "height": height})
                 await asyncio.sleep(1)
-                await _capture_screenshot(page, evidence_dir / f"{name}.png")
+                await _capture_screenshot(page, evidence_dir / f"{name}.png", whole_page=False)
                 content = await page.evaluate("() => document.documentElement.scrollWidth")
                 evidence.setdefault("page_width", {})[name] = {"screen": width, "page": content}
                 if content > width + 10:

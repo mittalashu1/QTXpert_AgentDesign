@@ -6405,7 +6405,8 @@ async def _discover_autopilot_target(
         existing_discovery,
         **({"include_authentication": False} if payload.skip_sign_in else {}),
     )
-    if _web_map_is_ready(existing_discovery, payload, for_cases=bool(run_id)):
+    map_is_ready = _web_map_is_ready(existing_discovery, payload, for_cases=bool(run_id))
+    if map_is_ready and not existing_discovery.unopened_links:
         reason = "The previous pass had just mapped these pages."
         result = existing_discovery.model_copy(deep=True, update={
             "status": "completed", "stop_reason": reason, "checkpoint_message": None,
@@ -6424,7 +6425,8 @@ async def _discover_autopilot_target(
             job_id,
             web_request,
             input_values=discovery_input_values,
-            **({"previous_discovery": continuation} if continuation is not None else {}),
+            # A map that is ready but for a few pages is completed, not made again.
+            **({"previous_discovery": continuation or existing_discovery} if continuation or map_is_ready else {}),
         )
     else:
         artifact_path = await _ensure_local_artifact(db, service, job_id, user, owner_id=owner_id)
