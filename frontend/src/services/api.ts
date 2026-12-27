@@ -27,6 +27,7 @@ import {
   DocumentFindingStatus,
   DocumentProfile,
   ExecutionProvider,
+  ManualCaseResult,
   ExecutionTargetKind,
   Defect,
   DefectJiraDraft,
@@ -122,6 +123,8 @@ export const executionPlansApi = {
       automation?: AuthoredAutomation | null;
     }>,
   ) => apiClient.patch<ExecutionPlan>(`/execution-plans/${planId}/cases`, { cases }),
+  recordManualResults: (planId: string, results: ManualCaseResult[]) =>
+    apiClient.post<ExecutionRun>(`/execution-plans/${planId}/manual-results`, { results }),
   updateInputs: (planId: string, inputs: Record<string, string>) =>
     apiClient.patch<ExecutionPlan>(`/execution-plans/${planId}/inputs`, { inputs }),
   fixtures: (planId: string, target: { target_kind: ExecutionTargetKind; app_asset_id?: string; base_url?: string }) =>
@@ -276,6 +279,8 @@ export const requirementsApi = {
       project_id: projectId,
       upload_id: uploadId,
     }),
+  readLink: (projectId: string, kind: "jira" | "confluence" | "website", url: string) =>
+    apiClient.post<Requirement>("/requirements/from-link", { project_id: projectId, kind, url }, { timeout: 90_000 }),
   submitDirectPrompt: (projectId: string, title: string, content: string) =>
     apiClient.post<Requirement>("/requirements/direct-prompt", {
       project_id: projectId,
@@ -332,13 +337,8 @@ export const testCasesApi = {
 };
 
 export const settingsApi = {
-  listConfigurations: () => apiClient.get("/settings"),
-  createConfiguration: (payload: {
-    name: string;
-    llm_provider: string;
-    llm_model: string;
-    is_active: boolean;
-  }) => apiClient.post("/settings", payload),
+  activeProvider: () =>
+    apiClient.get<{ provider: string; routes: Record<string, string[]> }>("/settings/ai-provider"),
   testProvider: (provider: string) =>
     apiClient.post<{ provider: string; healthy: boolean; detail: string }>(
       "/settings/test-provider",

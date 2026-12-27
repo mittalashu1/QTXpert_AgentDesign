@@ -102,6 +102,9 @@ async def get_current_user(
     return user
 
 
+_ROLE_NAMES = {UserRole.ADMIN: "administrator", UserRole.QA_LEAD: "QA lead"}
+
+
 def require_roles(*allowed_roles: UserRole):
     """Dependency factory enforcing role-based access control on a route."""
 
@@ -109,7 +112,10 @@ def require_roles(*allowed_roles: UserRole):
         if user.role not in allowed_roles:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Requires one of roles: {[r.value for r in allowed_roles]}",
+                detail=(
+                    "Your role cannot do this. It needs "
+                    f"{' or '.join(_ROLE_NAMES.get(role, role.value.replace('_', ' ')) for role in allowed_roles)} access."
+                ),
             )
         return user
 

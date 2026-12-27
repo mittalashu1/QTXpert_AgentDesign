@@ -346,7 +346,13 @@ export interface GenerationRunSummary {
 export type ExecutionStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 export type ExecutionResultStatus = "pending" | "passed" | "failed" | "blocked" | "skipped";
 export type ExecutionTargetKind = "web" | "android" | "ios";
-export type ExecutionProvider = "playwright" | "browserstack" | "devicefarm" | "appium" | "local_runner";
+export type ExecutionProvider = "playwright" | "browserstack" | "devicefarm" | "appium" | "local_runner" | "manual";
+
+export interface ManualCaseResult {
+  case_id: string;
+  status: "passed" | "failed" | "blocked";
+  note: string;
+}
 
 export interface LocalDeviceRunner {
   id: string;

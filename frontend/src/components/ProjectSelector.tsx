@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  Alert,
   Box,
   Button,
   Dialog,
@@ -20,6 +21,7 @@ import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
 import { useAuth } from "@/contexts/AuthContext";
 import { useCreateProject, useUpdateProject } from "@/hooks/useProjects";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
+import { apiErrorMessage } from "@/services/apiError";
 
 export const PROJECT_CREATE_EVENT = "qtxpert:open-project-create";
 
@@ -37,6 +39,7 @@ export default function ProjectSelector({ topLevel = false }: { topLevel?: boole
   const [editName, setEditName] = useState("");
   const [editDescription, setEditDescription] = useState("");
   const isAdmin = user?.role === "admin";
+  const canCreate = user?.role !== "viewer";
 
   useEffect(() => {
     if (!selectedProject) return;
@@ -54,18 +57,18 @@ export default function ProjectSelector({ topLevel = false }: { topLevel?: boole
 
   const handleCreate = async () => {
     if (!name.trim()) return;
-    const project = await createProject.mutateAsync({ name: name.trim(), description });
-    selectProject(project.id);
+    const project = await createProject.mutateAsync({ name: name.trim(), description }).catch(() => null);
+    if (project) selectProject(project.id);
   };
 
   const handleUpdate = async () => {
     if (!selectedProject || !editName.trim()) return;
-    await updateProject.mutateAsync({
+    const updated = await updateProject.mutateAsync({
       id: selectedProject.id,
       name: editName.trim(),
       description: editDescription,
-    });
-    setEditOpen(false);
+    }).catch(() => null);
+    if (updated) setEditOpen(false);
   };
 
   const createDialog = (
@@ -77,6 +80,7 @@ export default function ProjectSelector({ topLevel = false }: { topLevel?: boole
       name={name}
       description={description}
       busy={createProject.isPending}
+      error={createProject.isError ? apiErrorMessage(createProject.error, "The project could not be created.") : ""}
       onNameChange={setName}
       onDescriptionChange={setDescription}
       onClose={() => setCreateOpen(false)}
@@ -93,6 +97,7 @@ export default function ProjectSelector({ topLevel = false }: { topLevel?: boole
       name={editName}
       description={editDescription}
       busy={updateProject.isPending}
+      error={updateProject.isError ? apiErrorMessage(updateProject.error, "The project could not be saved.") : ""}
       onNameChange={setEditName}
       onDescriptionChange={setEditDescription}
       onClose={() => setEditOpen(false)}
@@ -112,9 +117,9 @@ export default function ProjectSelector({ topLevel = false }: { topLevel?: boole
     return (
       <Stack direction="row" spacing={2} alignItems="center">
         <Typography color="text.secondary">No projects yet.</Typography>
-        <Button startIcon={<AddIcon />} variant="outlined" onClick={() => setCreateOpen(true)}>
+        {canCreate && <Button startIcon={<AddIcon />} variant="outlined" onClick={() => setCreateOpen(true)}>
           Create project
-        </Button>
+        </Button>}
         {createDialog}
       </Stack>
     );
@@ -143,7 +148,7 @@ export default function ProjectSelector({ topLevel = false }: { topLevel?: boole
           </IconButton>
         </Tooltip>
       )}
-      <Tooltip title="New project">
+      {canCreate && <Tooltip title="New project">
         <Button
           size="small"
           startIcon={<AddIcon />}
@@ -153,7 +158,7 @@ export default function ProjectSelector({ topLevel = false }: { topLevel?: boole
         >
           {compactViewport ? "" : "New project"}
         </Button>
-      </Tooltip>
+      </Tooltip>}
       {createDialog}
       {editDialog}
     </Stack>
@@ -168,6 +173,7 @@ function ProjectDialog({
   name,
   description,
   busy,
+  error,
   onNameChange,
   onDescriptionChange,
   onClose,
@@ -180,6 +186,7 @@ function ProjectDialog({
   name: string;
   description: string;
   busy: boolean;
+  error: string;
   onNameChange: (value: string) => void;
   onDescriptionChange: (value: string) => void;
   onClose: () => void;
@@ -192,6 +199,7 @@ function ProjectDialog({
         <Box sx={{ display: "flex", flexDirection: "column", gap: 2, pt: 1 }}>
           <TextField label="Project name" value={name} onChange={(event) => onNameChange(event.target.value)} autoFocus fullWidth />
           <TextField label="Description (optional)" value={description} onChange={(event) => onDescriptionChange(event.target.value)} multiline minRows={2} fullWidth />
+          {error && <Alert severity="error">{error}</Alert>}
         </Box>
       </DialogContent>
       <DialogActions>

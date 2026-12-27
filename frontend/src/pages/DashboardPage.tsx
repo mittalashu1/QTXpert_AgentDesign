@@ -205,6 +205,7 @@ interface WorkflowStage {
 export default function DashboardPage() {
   const { selectedProjectId, selectedProject } = useSelectedProject();
   const { user } = useAuth();
+  const canCreate = user?.role !== "viewer";
   const [preferences, setPreferences] = useState<DashboardPreferences>(defaultPreferences);
   const [draftPreferences, setDraftPreferences] = useState<DashboardPreferences>(defaultPreferences);
   const [customizeOpen, setCustomizeOpen] = useState(false);
@@ -438,8 +439,9 @@ export default function DashboardPage() {
           position: "absolute",
           zIndex: -1,
           top: -24,
-          left: -30,
-          right: -30,
+          // No wider than the page padding, or the page scrolls sideways on a phone.
+          left: { xs: -12, md: -18 },
+          right: { xs: -12, md: -18 },
           height: 420,
           pointerEvents: "none",
           background: "var(--design-atmosphere)",
@@ -536,9 +538,9 @@ export default function DashboardPage() {
                 <Button component={RouterLink} to="/autopilot" variant="contained" startIcon={<PlayArrowRoundedIcon />} endIcon={<ArrowForwardRoundedIcon />}>
                   Start Autopilot
                 </Button>
-                <Button variant="outlined" startIcon={<AddRoundedIcon />} onClick={openNewProject} sx={{ bgcolor: "var(--design-primary-soft)" }}>
+                {canCreate && <Button variant="outlined" startIcon={<AddRoundedIcon />} onClick={openNewProject} sx={{ bgcolor: "var(--design-primary-soft)" }}>
                   New project
-                </Button>
+                </Button>}
               </Stack>
             </Stack>
           </Grid>
@@ -724,7 +726,7 @@ export default function DashboardPage() {
                 </Stack>
                 <Grid container spacing={0.65}>
                   <Grid size={6}><Button component={RouterLink} to="/autopilot" size="small" variant="contained" startIcon={<PlayArrowRoundedIcon />} fullWidth sx={{ minHeight: 48, justifyContent: "flex-start", px: 0.9 }}>Autopilot</Button></Grid>
-                  <Grid size={6}><Button size="small" variant="outlined" startIcon={<AddRoundedIcon />} onClick={openNewProject} fullWidth sx={{ minHeight: 48, justifyContent: "flex-start", px: 0.9 }}>New project</Button></Grid>
+                  {canCreate && <Grid size={6}><Button size="small" variant="outlined" startIcon={<AddRoundedIcon />} onClick={openNewProject} fullWidth sx={{ minHeight: 48, justifyContent: "flex-start", px: 0.9 }}>New project</Button></Grid>}
                   <Grid size={6}><Button component={RouterLink} to="/design" size="small" variant="outlined" startIcon={<ArchitectureOutlinedIcon />} fullWidth sx={{ minHeight: 48, justifyContent: "flex-start", px: 0.9 }}>Test design</Button></Grid>
                   <Grid size={6}><Button component={RouterLink} to="/reports" size="small" variant="outlined" startIcon={<AssessmentOutlinedIcon />} fullWidth sx={{ minHeight: 48, justifyContent: "flex-start", px: 0.9 }}>Reports</Button></Grid>
                 </Grid>

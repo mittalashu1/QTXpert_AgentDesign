@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Alert,
   AlertTitle,
+  Autocomplete,
   Box,
   Button,
   Card,
@@ -75,6 +76,11 @@ const EMPTY_PREFERENCES: Omit<IntegrationUserPreferences, "id" | "user_id" | "cr
   notification_mode: "important",
   timezone: "Asia/Dubai",
 };
+
+/** Every zone the browser knows, plus the saved one, so that an older value stays visible. */
+function timeZones(saved: string) {
+  return [...new Set([...Intl.supportedValuesOf("timeZone"), "UTC", "Asia/Kolkata", saved])].filter(Boolean).sort();
+}
 
 function providerLabel(catalog: IntegrationCatalogItem[], provider: IntegrationProvider) {
   return catalog.find((item) => item.key === provider)?.label ?? provider;
@@ -293,7 +299,7 @@ export default function SettingsPage() {
       <PageHeader
         title="Settings"
         description="Connections, preferences and access in one place."
-        actions={<Button variant="outlined" startIcon={<SettingsSuggestOutlinedIcon />} onClick={() => navigate("/settings/api-configuration")}>API configuration</Button>}
+        actions={<Button variant="outlined" startIcon={<SettingsSuggestOutlinedIcon />} onClick={() => navigate("/settings/api-configuration")}>AI provider</Button>}
       />
 
       {notice && <Alert severity={notice.severity} onClose={() => setNotice(null)}>{notice.text}</Alert>}
@@ -351,7 +357,7 @@ export default function SettingsPage() {
         />
       )}
 
-      {tab === "access" && <AccessPanel role={overviewQuery.data?.role ?? user?.role ?? "viewer"} canManage={canManage} />}
+      {tab === "access" && <AccessPanel role={overviewQuery.data?.role ?? user?.role ?? "viewer"} isAdmin={user?.role === "admin"} />}
 
       <IntegrationDialog
         open={formOpen}
@@ -385,12 +391,12 @@ function ConnectionCard({ connection, catalog, onEdit, onDelete, onTest, testing
 }
 
 function PreferencesPanel({ catalog, connections, preferences, onChange, onSave, busy, canManage }: { catalog: IntegrationCatalogItem[]; connections: IntegrationConnection[]; preferences: typeof EMPTY_PREFERENCES; onChange: (value: typeof EMPTY_PREFERENCES) => void; onSave: () => void; busy: boolean; canManage: boolean }) {
-  return <Stack spacing={2.5}><Card><CardContent><Stack spacing={2}><Stack direction="row" spacing={1.5} alignItems="center"><PeopleAltOutlinedIcon color="primary" /><Box><Typography variant="h6">My preferences</Typography><Typography variant="body2" color="text.secondary">These choices affect your workspace experience, not organization credentials.</Typography></Box></Stack><Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", md: "1fr 1fr" }, gap: 2 }}><TextField select label="Default integration" value={preferences.default_provider ?? ""} onChange={(event) => onChange({ ...preferences, default_provider: (event.target.value || null) as IntegrationProvider | null })}><MenuItem value="">No default</MenuItem>{catalog.map((item) => <MenuItem key={item.key} value={item.key}>{item.label}</MenuItem>)}</TextField><TextField select label="Default saved connection" value={preferences.default_connection_id ?? ""} onChange={(event) => onChange({ ...preferences, default_connection_id: event.target.value || null })} disabled={!canManage || connections.length === 0}><MenuItem value="">No default</MenuItem>{connections.map((connection) => <MenuItem key={connection.id} value={connection.id}>{connection.name}</MenuItem>)}</TextField><TextField select label="Notification level" value={preferences.notification_mode} onChange={(event) => onChange({ ...preferences, notification_mode: event.target.value as IntegrationNotificationMode })}><MenuItem value="all">All connector events</MenuItem><MenuItem value="important">Important events only</MenuItem><MenuItem value="none">No connector notifications</MenuItem></TextField><TextField label="Timezone" value={preferences.timezone} onChange={(event) => onChange({ ...preferences, timezone: event.target.value })} /></Box><FormControlLabel control={<Checkbox checked={preferences.notifications_enabled} onChange={(event) => onChange({ ...preferences, notifications_enabled: event.target.checked })} />} label="Allow integration notifications" /><Button variant="contained" onClick={onSave} disabled={busy}>{busy ? "Saving…" : "Save preferences"}</Button></Stack></CardContent></Card></Stack>;
+  return <Stack spacing={2.5}><Card><CardContent><Stack spacing={2}><Stack direction="row" spacing={1.5} alignItems="center"><PeopleAltOutlinedIcon color="primary" /><Box><Typography variant="h6">My preferences</Typography><Typography variant="body2" color="text.secondary">These choices affect your workspace experience, not organization credentials.</Typography></Box></Stack><Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", md: "1fr 1fr" }, gap: 2 }}><TextField select label="Default integration" value={preferences.default_provider ?? ""} onChange={(event) => onChange({ ...preferences, default_provider: (event.target.value || null) as IntegrationProvider | null })}><MenuItem value="">No default</MenuItem>{catalog.map((item) => <MenuItem key={item.key} value={item.key}>{item.label}</MenuItem>)}</TextField><TextField select label="Default saved connection" value={preferences.default_connection_id ?? ""} onChange={(event) => onChange({ ...preferences, default_connection_id: event.target.value || null })} disabled={!canManage || connections.length === 0}><MenuItem value="">No default</MenuItem>{connections.map((connection) => <MenuItem key={connection.id} value={connection.id}>{connection.name}</MenuItem>)}</TextField><TextField select label="Notification level" value={preferences.notification_mode} onChange={(event) => onChange({ ...preferences, notification_mode: event.target.value as IntegrationNotificationMode })}><MenuItem value="all">All connector events</MenuItem><MenuItem value="important">Important events only</MenuItem><MenuItem value="none">No connector notifications</MenuItem></TextField><Autocomplete disableClearable options={timeZones(preferences.timezone)} value={preferences.timezone} onChange={(_, timezone) => onChange({ ...preferences, timezone })} renderInput={(params) => <TextField {...params} label="Time zone" />} /></Box><FormControlLabel control={<Checkbox checked={preferences.notifications_enabled} onChange={(event) => onChange({ ...preferences, notifications_enabled: event.target.checked })} />} label="Allow integration notifications" /><Button variant="contained" onClick={onSave} disabled={busy}>{busy ? "Saving…" : "Save preferences"}</Button></Stack></CardContent></Card></Stack>;
 }
 
-function AccessPanel({ role, canManage }: { role: string; canManage: boolean }) {
+function AccessPanel({ role, isAdmin }: { role: string; isAdmin: boolean }) {
   const roles = [["Admin", "Manage users, workspace connections, scopes, and approval gates."], ["QA lead", "Manage project connections and quality-system mappings."], ["QA engineer / automation engineer", "Use approved context and execution connections."], ["Business analyst", "Review imported context and traceability."], ["Viewer", "Read approved settings and evidence only."]];
-  return <Stack spacing={2.5}><Alert severity="info"><AlertTitle>Current access boundary</AlertTitle>QTXpert currently treats the authenticated account as the workspace boundary. Project-scoped connections are limited to projects owned by the configuring account. Organization memberships and project-member enforcement are the next access-control milestone.</Alert><Card><CardContent><Stack spacing={2}><Stack direction="row" spacing={1.5} alignItems="center"><AdminPanelSettingsOutlinedIcon color="primary" /><Box><Typography variant="h6">Access & roles</Typography><Typography variant="body2" color="text.secondary">Your role: <strong>{role.replaceAll("_", " ")}</strong></Typography></Box></Stack>{roles.map(([name, description]) => <Box key={name}><Typography fontWeight={600}>{name}</Typography><Typography variant="body2" color="text.secondary">{description}</Typography></Box>)}{canManage && <Button variant="outlined" component={Link} href="/administration/users" startIcon={<PeopleAltOutlinedIcon />}>Manage users</Button>}</Stack></CardContent></Card></Stack>;
+  return <Stack spacing={2.5}><Alert severity="info"><AlertTitle>Current access boundary</AlertTitle>QTXpert currently treats the authenticated account as the workspace boundary. Project-scoped connections are limited to projects owned by the configuring account. Organization memberships and project-member enforcement are the next access-control milestone.</Alert><Card><CardContent><Stack spacing={2}><Stack direction="row" spacing={1.5} alignItems="center"><AdminPanelSettingsOutlinedIcon color="primary" /><Box><Typography variant="h6">Access & roles</Typography><Typography variant="body2" color="text.secondary">Your role: <strong>{role.replaceAll("_", " ")}</strong></Typography></Box></Stack>{roles.map(([name, description]) => <Box key={name}><Typography fontWeight={600}>{name}</Typography><Typography variant="body2" color="text.secondary">{description}</Typography></Box>)}{isAdmin && <Button variant="outlined" component={Link} href="/administration/users" startIcon={<PeopleAltOutlinedIcon />}>Manage users</Button>}</Stack></CardContent></Card></Stack>;
 }
 
 function IntegrationDialog({ open, editing, form, catalog, selectedProjectName, busy, onChange, onClose, onSubmit }: { open: boolean; editing: boolean; form: IntegrationFormState; catalog: IntegrationCatalogItem[]; selectedProjectName: string | null; busy: boolean; onChange: (value: IntegrationFormState) => void; onClose: () => void; onSubmit: () => void }) {

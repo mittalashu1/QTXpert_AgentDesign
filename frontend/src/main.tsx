@@ -1,12 +1,14 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MutationCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createBrowserRouter, RouterProvider } from "react-router-dom";
 import { AuthProvider } from "@/contexts/AuthContext";
 import { ThemeModeProvider } from "@/contexts/ThemeModeContext";
 import App from "@/App";
+import { announceRefusal } from "@/services/accessNotice";
 
 const queryClient = new QueryClient({
+  mutationCache: new MutationCache({ onError: announceRefusal }),
   defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } },
 });
 

@@ -1,14 +1,16 @@
 from datetime import datetime, timezone
 from typing import Annotated, List
 from uuid import UUID
+from zoneinfo import available_timezones
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps.auth_deps import get_current_user, require_roles
-from app.database.models.config_and_audit import ApiConfiguration, AuditLog
+from app.config import Settings, get_settings
+from app.database.models.config_and_audit import AuditLog
 from app.database.models.integration import IntegrationConnection, IntegrationUserPreference
 from app.database.models.project import Project
 from app.database.models.user import User, UserRole
@@ -30,17 +32,10 @@ from app.schemas.integrations import (
 router = APIRouter(prefix="/settings", tags=["settings"])
 
 
-class ApiConfigurationIn(BaseModel):
-    name: str
-    llm_provider: str
-    llm_model: str
-    is_active: bool = True
-
-
-class ApiConfigurationOut(ApiConfigurationIn):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: str
+class ActiveProviderOut(BaseModel):
+    provider: str
+    # Each step of the work, with the provider:model pairs it tries in order.
+    routes: dict[str, List[str]]
 
 
 class ProviderTestRequest(BaseModel):
@@ -231,42 +226,22 @@ async def _preferences_for_user(db: AsyncSession, user: User) -> IntegrationUser
     )
 
 
-@router.get("", response_model=List[ApiConfigurationOut])
-async def list_configurations(
-    db: Annotated[AsyncSession, Depends(get_db_session)],
+@router.get("/ai-provider", response_model=ActiveProviderOut)
+async def active_ai_provider(
     user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.QA_LEAD))],
+    settings: Annotated[Settings, Depends(get_settings)],
 ):
-    result = await db.execute(select(ApiConfiguration))
-    rows = result.scalars().all()
-    return [
-        ApiConfigurationOut(
-            id=str(row.id),
-            name=row.name,
-            llm_provider=row.llm_provider,
-            llm_model=row.llm_model,
-            is_active=row.is_active,
-        )
-        for row in rows
-    ]
+    """Report which AI this server uses. It is chosen in the server's own settings."""
+    def models(value: str) -> list[str]:
+        return [item.strip() for item in value.split(",") if item.strip()]
 
-
-@router.post("", response_model=ApiConfigurationOut, status_code=status.HTTP_201_CREATED)
-async def create_configuration(
-    payload: ApiConfigurationIn,
-    db: Annotated[AsyncSession, Depends(get_db_session)],
-    user: Annotated[User, Depends(require_roles(UserRole.ADMIN))],
-):
-    config = ApiConfiguration(**payload.model_dump())
-    db.add(config)
-    await db.commit()
-    await db.refresh(config)
-    return ApiConfigurationOut(
-        id=str(config.id),
-        name=config.name,
-        llm_provider=config.llm_provider,
-        llm_model=config.llm_model,
-        is_active=config.is_active,
-    )
+    if settings.LLM_PROVIDER != "router":
+        return ActiveProviderOut(provider=settings.LLM_PROVIDER, routes={})
+    return ActiveProviderOut(provider="router", routes={
+        "Simple steps": models(settings.LLM_ROUTER_LOW_COST),
+        "Standard steps": models(settings.LLM_ROUTER_STANDARD),
+        "Complex steps": models(settings.LLM_ROUTER_COMPLEX),
+    })
 
 
 @router.post("/test-provider", response_model=ProviderTestResult)
@@ -477,6 +452,12 @@ async def update_integration_preferences(
     db: Annotated[AsyncSession, Depends(get_db_session)],
     user: Annotated[User, Depends(get_current_user)],
 ):
+    known_zones = available_timezones()
+    if known_zones and payload.timezone not in known_zones:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Choose a time zone from the list, for example Asia/Dubai.",
+        )
     if payload.default_connection_id is not None:
         connection = await db.scalar(
             select(IntegrationConnection).where(

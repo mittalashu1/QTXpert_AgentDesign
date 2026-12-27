@@ -126,6 +126,24 @@ class ExecutionPlanRerun(BaseModel):
     source_execution_id: UUID
     name: str | None = Field(default=None, max_length=255)
 
+
+class ManualCaseResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    case_id: UUID
+    status: Literal["passed", "failed", "blocked"]
+    note: str = Field(default="", max_length=4000)
+
+
+class ManualResultsCreate(BaseModel):
+    """What a person found when they ran the manual cases of a plan themselves."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=255)
+    results: list[ManualCaseResult] = Field(min_length=1, max_length=2000)
+
+
 class DefectCreate(BaseModel):
     title: str = Field(min_length=1, max_length=500)
     description: str = Field(min_length=1, max_length=10000)

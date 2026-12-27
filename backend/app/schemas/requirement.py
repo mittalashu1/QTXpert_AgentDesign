@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -39,6 +39,14 @@ class ReuseRequirementRequest(BaseModel):
 
     project_id: UUID
     upload_id: UUID
+
+
+class LinkedRequirementRequest(BaseModel):
+    """Create a requirement from the text of a page that anyone can open."""
+
+    project_id: UUID
+    kind: Literal["jira", "confluence", "website"]
+    url: str = Field(min_length=1, max_length=2000)
 
 
 class RequirementOut(BaseModel):

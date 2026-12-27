@@ -48,13 +48,26 @@ function apiErrorMessage(reason: unknown, fallback: string): string {
   return serverErrorMessage(reason, reason instanceof Error ? reason.message : fallback);
 }
 
+// QTXpert stores these files but cannot look inside them.
+const UNREAD_FILE = /\.(apk|ipa|zip|mp4|mov|webm)$/i;
+const LINK_HELP: Record<string, string> = {
+  jira: "QTXpert reads the issue if anyone can open it without signing in. For a private issue, export it and add it under Documents.",
+  confluence: "QTXpert reads the page if anyone can open it without signing in. For a private page, export it and add it under Documents.",
+  website: "QTXpert reads the text of this one page. To explore a whole website, use Autopilot.",
+};
+
+/** Blank lines are kept while someone types, and left out of what is saved. */
+function withoutBlankSteps(cases: TestCase[]): TestCase[] {
+  return cases.map((item) => ({ ...item, steps: item.steps.filter((step) => String(step).trim()) }));
+}
+
 const SOURCES: InputSource[] = [
-  { id: "app", label: "App / APK / IPA", description: "Upload a product package (up to 300 MB)", kind: "file", accept: ".apk,.ipa,.zip" },
+  { id: "app", label: "App / APK / IPA", description: "Attach a build, then describe it (up to 300 MB)", kind: "file", accept: ".apk,.ipa,.zip" },
   { id: "document", label: "Documents", description: "PDF, DOCX, TXT, CSV", kind: "file", accept: FILE_EXTENSIONS },
-  { id: "video", label: "Video walkthrough", description: "MP4, MOV, WEBM", kind: "file", accept: ".mp4,.mov,.webm" },
-  { id: "jira", label: "Jira", description: "Paste a story or export URL", kind: "link", placeholder: "https://company.atlassian.net/browse/QA-123" },
-  { id: "confluence", label: "Confluence", description: "Paste a requirements page", kind: "link", placeholder: "https://company.atlassian.net/wiki/..." },
-  { id: "website", label: "Website URL", description: "Explore a live product", kind: "link", placeholder: "https://your-product.example" },
+  { id: "video", label: "Video walkthrough", description: "Attach a recording, then describe it", kind: "file", accept: ".mp4,.mov,.webm" },
+  { id: "jira", label: "Jira", description: "Read a public issue", kind: "link", placeholder: "https://company.atlassian.net/browse/QA-123" },
+  { id: "confluence", label: "Confluence", description: "Read a public page", kind: "link", placeholder: "https://company.atlassian.net/wiki/..." },
+  { id: "website", label: "Website URL", description: "Read one public page", kind: "link", placeholder: "https://your-product.example" },
 ];
 
 function EditableCase({ testCase, onChange }: { testCase: TestCase; onChange: (next: TestCase) => void }) {
@@ -79,7 +92,7 @@ function EditableCase({ testCase, onChange }: { testCase: TestCase; onChange: (n
         <TextField label="Scenario" value={testCase.scenario} onChange={(e) => onChange({ ...testCase, scenario: e.target.value })} fullWidth />
         <TextField label="Objective" value={testCase.objective} onChange={(e) => onChange({ ...testCase, objective: e.target.value })} fullWidth multiline minRows={2} />
         <TextField label="Preconditions" value={testCase.preconditions ?? ""} onChange={(e) => onChange({ ...testCase, preconditions: e.target.value })} fullWidth multiline minRows={2} />
-        <TextField label="Steps (one per line)" value={testCase.steps.join("\n")} onChange={(e) => onChange({ ...testCase, steps: e.target.value.split("\n").filter(Boolean) })} fullWidth multiline minRows={3} />
+        <TextField label="Steps (one per line)" value={testCase.steps.join("\n")} onChange={(e) => onChange({ ...testCase, steps: e.target.value.split("\n") })} fullWidth multiline minRows={3} />
         <TextField label="Expected result" value={testCase.expected_result} onChange={(e) => onChange({ ...testCase, expected_result: e.target.value })} fullWidth multiline minRows={2} />
       </Stack>
     </AccordionDetails>
@@ -380,8 +393,17 @@ export default function GenerateTestCasesPage() {
     mutationFn: async () => {
       if (!selectedProjectId) throw new Error("Create or select a project before generating test cases.");
       if (!files.length && !sourceUrl.trim() && !prompt.trim() && !selectedDocumentAssetIds.length) throw new Error("Add a file, link, repository document, or prompt first.");
-      setMessage("Checking repository documents and preparing generation…");
+      const unread = files.filter((file) => UNREAD_FILE.test(file.name));
+      if (unread.length && unread.length === files.length && !prompt.trim() && !selectedDocumentAssetIds.length) {
+        throw new Error(`QTXpert cannot look inside ${unread.map((file) => file.name).join(", ")}. Describe what to test in Test focus or add a document. To explore an app, use Autopilot.`);
+      }
       const requirementIds: string[] = [];
+      if (source.kind === "link" && sourceUrl.trim()) {
+        // First, so that nothing is stored or generated when the page cannot be read.
+        setMessage("Reading the linked page…");
+        requirementIds.push((await requirementsApi.readLink(selectedProjectId, source.id as "jira" | "confluence" | "website", sourceUrl.trim())).data.id);
+      }
+      setMessage("Checking repository documents and preparing generation…");
       for (const assetId of selectedDocumentAssetIds) {
         requirementIds.push((await requirementsApi.reuseUpload(selectedProjectId, assetId)).data.id);
       }
@@ -585,7 +607,7 @@ export default function GenerateTestCasesPage() {
       if (localPreview) {
         return saveChatSnapshot(run, draftCases) ?? { ...run, test_cases: draftCases };
       }
-      return testCasesApi.updateRun(run.id, draftCases).then((response) => response.data);
+      return testCasesApi.updateRun(run.id, withoutBlankSteps(draftCases)).then((response) => response.data);
     },
     onSuccess: (updatedRun) => {
       unsaved.setDirty(false);
@@ -733,7 +755,7 @@ export default function GenerateTestCasesPage() {
             ))}
           </Grid>
           <input ref={fileInputRef} hidden type="file" multiple accept={source.accept ?? FILE_EXTENSIONS} onChange={onFiles} />
-          {source.kind === "link" && <TextField label={`${source.label} link`} value={sourceUrl} onChange={(e) => setSourceUrl(e.target.value)} placeholder={source.placeholder} fullWidth helperText="Used as context for this design." />}
+          {source.kind === "link" && <TextField label={`${source.label} link`} value={sourceUrl} onChange={(e) => setSourceUrl(e.target.value)} placeholder={source.placeholder} fullWidth helperText={LINK_HELP[source.id]} />}
           {source.kind === "file" && <Box
             role="button"
             tabIndex={0}
