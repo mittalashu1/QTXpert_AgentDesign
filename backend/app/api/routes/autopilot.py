@@ -2028,7 +2028,9 @@ def _app_map_for_run(
     finished = datetime.fromisoformat(str(discovery.finished_at).replace("Z", "+00:00"))
     if datetime.now(timezone.utc) - finished > _APP_MAP_REUSE:
         return None
-    return AutopilotDiscoveryService.mark_scope(discovery, payload.scope_modules)
+    return AutopilotDiscoveryService.mark_scope(
+        AutopilotDiscoveryService.with_page_entries(discovery), payload.scope_modules,
+    )
 
 
 def _app_map_is_complete(discovery: AutopilotDiscoveryResult, payload: AutopilotDiscoveryRequest) -> bool:

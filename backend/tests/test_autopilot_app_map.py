@@ -315,3 +315,191 @@ def test_a_case_taps_login_where_it_is_after_typing(tmp_path, monkeypatch, keybo
 
     assert driver.taps == [1498 if keyboard_closes else 834]
     assert evidence["signed_in_screen_id"] == "screen-002"
+
+
+def _view(label, clickable=False, kind="View"):
+    name = f"android.view.{kind}" if kind == "View" else f"android.widget.{kind}"
+    return (
+        f'<node package="com.qtx.demo" class="{name}" content-desc="{label}" clickable="{str(clickable).lower()}" '
+        f'enabled="true" />'
+    )
+
+
+# The layout of a real banking app: tiles whose captions are not clickable, a card
+# with a balance, the customer's name on every tab, and tabs without a selected state.
+_BAR = "".join(_view(f"{name}&#10;{name}", True, "ImageView") for name in ("Home", "Cards", "Loans"))
+_HEADER = _view("", True) + _view("Hi") + _view("", True, "ImageView") + _view("Sample Customer")
+BANK = {
+    "home": _source(
+        _HEADER, _view("PayDay Card&#10;**** 4321&#10;Available Balance&#10;AED 1,250.00", True),
+        _view("Send Money"), _view("Utilities"), _view("Explore our products"), _BAR,
+    ),
+    "cards": _source(_HEADER, _view("Recent Transactions"), _view("Download", True), _view("Freeze card", True), _BAR),
+    "loans": _source(_HEADER, _view("No active loans"), _BAR),
+    "payday card": _source(_view("Card details"), _view("Card limits and usage"), _view("Statement period")),
+    "send money": _source(
+        _view("Choose who to pay"),
+        '<node package="com.qtx.demo" class="android.widget.EditText" hint="Amount" clickable="true" enabled="true" '
+        'resource-id="com.qtx.demo:id/amount" />',
+        _view("Continue", True, "Button"),
+    ),
+    "utilities": _source(_view("Choose a provider"), _view("Electricity and water providers"), _view("Mobile providers")),
+}
+
+
+class _BankDriver:
+    capabilities = {"appium:appPackage": "com.qtx.demo", "appium:appActivity": ".MainActivity"}
+    current_package, current_activity = "com.qtx.demo", ".MainActivity"
+
+    def __init__(self):
+        self.path, self.taps, self.typed = ["home"], [], []
+
+    @property
+    def page_source(self):
+        return BANK[self.path[-1]]
+
+    def find_elements(self, _by, value):
+        driver = self
+
+        class Element:
+            text = value
+
+            def click(self):
+                label = next((name for name in (
+                    "Home", "Cards", "Loans", "PayDay Card", "Send Money", "Utilities", "Download", "Freeze card", "Continue",
+                ) if name in value), value)
+                driver.taps.append(label)
+                target = label.lower()
+                if target in BANK:
+                    driver.path = [target] if target in {"home", "cards", "loans"} else [*driver.path, target]
+
+            def send_keys(self, text):
+                driver.typed.append(text)
+
+            def is_enabled(self):
+                return True
+
+            is_displayed = is_enabled
+
+            def get_attribute(self, _name):
+                return None
+
+        return [Element()]
+
+    def find_element(self, by, value):
+        return self.find_elements(by, value)[0]
+
+    def back(self):
+        self.path = self.path[:-1] or ["home"]
+
+    def execute_script(self, *_args):
+        return False
+
+    def activate_app(self, _package):
+        pass
+
+    def get_screenshot_as_file(self, path):
+        Path(path).write_bytes(b"screen")
+        return True
+
+    def quit(self):
+        pass
+
+
+def _bank_crawl(tmp_path, monkeypatch, **options):
+    driver = _BankDriver()
+    monkeypatch.setattr(appium.webdriver, "Remote", lambda *args, **kwargs: driver)
+    monkeypatch.setattr("app.services.autopilot_discovery.time.sleep", lambda _seconds: None)
+    prototype = type("Prototype", (), {"_job_dir": staticmethod(lambda _job_id: tmp_path)})()
+    service = AutopilotDiscoveryService(Settings(AUTOPILOT_DISCOVERY_SETTLE_SECONDS=1), prototype)
+    result = service._run_sync(
+        "job", "https://hub.example.test", "app", AutopilotDiscoveryRequest(
+            provider="devicefarm", max_actions=60, max_screens=30, include_transaction_journeys=True,
+        ),
+        "com.qtx.demo", ".MainActivity", None, 1000, 1000, 1000, **options,
+    )
+    return driver, result
+
+
+def _bank_cases(tmp_path, result):
+    discovery = _crawl("home").model_copy(update={
+        "screens": result["screens"], "transitions": result["transitions"], "screen_count": len(result["screens"]),
+    })
+    service = AutopilotPrototypeService(Settings(AUTOPILOT_STORAGE_PATH=str(tmp_path)))
+    tests = service._build_deterministic_tests({"platform": "android", "permissions": [
+        "android.permission.INTERNET", "android.permission.CAMERA",
+    ]})
+    analysis = AutopilotAnalysis(job_id=discovery.job_id, filename="demo.apk", sha256="1" * 64, tests=tests)
+    plan = service.expand_discovered_coverage(analysis, discovery)
+    return plan.tests, AutopilotIRCompiler().compile_bundle(plan, discovery).tests
+
+
+def test_a_crawl_opens_the_pages_behind_the_tabs_and_changes_nothing(tmp_path, monkeypatch):
+    driver, result = _bank_crawl(tmp_path, monkeypatch)
+
+    assert {screen.page_label for screen in result["screens"]} == {
+        "Home", "Cards", "Loans", "PayDay Card", "Send Money", "Utilities",
+    }
+    assert not {"Download", "Freeze card", "Continue"} & set(driver.taps)
+    assert driver.typed == []
+
+
+def test_the_cases_of_a_deep_page_run_and_hold_no_personal_data(tmp_path, monkeypatch):
+    _, result = _bank_crawl(tmp_path, monkeypatch)
+    plan, cases = _bank_cases(tmp_path, result)
+
+    for page in ("PayDay Card", "Send Money", "Utilities"):
+        opened = next(test for test in cases if test.title.endswith(f"Open and inspect {page}"))
+        assert opened.readiness == "executable", (page, opened.readiness_reason)
+    told = "\n".join([text for test in plan for text in (test.title, test.objective, *test.expected)])
+    steps = " ".join(f"{step.description} {step.target} {step.locator_value}" for test in cases for step in test.steps)
+    for private in ("Sample Customer", "4321", "1,250"):
+        assert private not in told + steps
+    assert "Home Home" not in told and "Cards Cards" not in told
+    assert not any(step.target == "Continue" and step.action == "tap" for test in cases for step in test.steps)
+
+
+def test_a_mapped_app_keeps_no_case_that_can_never_run_without_saying_why(tmp_path, monkeypatch):
+    _, result = _bank_crawl(tmp_path, monkeypatch)
+    cases = {test.test_id: test for test in _bank_cases(tmp_path, result)[1]}
+
+    assert not {"QT-AUTO-PAGE-001", "QT-AUTO-UI-NEG-001", "QT-AUTO-REG-001"} & set(cases)
+    assert "did not ask for this permission" in cases["QT-AUTO-PERM-CAMERA"].readiness_reason
+    assert "by hand" in cases["QT-AUTO-NET-001"].readiness_reason
+
+
+@pytest.mark.parametrize(("nodes", "opened"), [
+    # The button of a bill is not a tile.
+    ([("Total due", False), ("Payments", True)], set()),
+    ([("Send Money", False), ("Pay", True), ("Utilities", False)], {"Send Money", "Utilities"}),
+    ([("Delete card", True), ("Log out", True), ("Share", True), ("Block card", True)], set()),
+    ([("Card settings", True), ("Statements", True)], {"Card settings", "Statements"}),
+    # A few rows stand for a long list, and a row of numbers says nothing.
+    ([(f"Shop {name} 12 Dec AED 5", True) for name in "ABCDEF"] + [("1234 5678", True)], {"Shop A", "Shop B", "Shop C"}),
+])
+def test_only_tiles_and_rows_that_open_a_page_are_tapped(nodes, opened):
+    controls = AutopilotDiscoveryService.parse_controls(_source(*(_view(label, tap) for label, tap in nodes)))
+
+    assert {control.semantic_label for control in controls if control.risk == "safe" and control.clickable} == opened
+
+
+def test_a_map_from_before_goes_on_with_the_pages_it_left_out():
+    saved = _crawl("home")
+    before = [control.model_copy(update={"risk": "review", "clickable": control.semantic_label.startswith("Pay")})
+              for control in AutopilotDiscoveryService.parse_controls(BANK["home"])
+              if control.semantic_label in {"PayDay Card", "Send Money", "Utilities"}]
+    saved = saved.model_copy(update={"screens": [saved.screens[0].model_copy(update={"controls": before})]})
+
+    updated = _app_map_for_run(saved, _run_request())
+
+    assert updated.can_continue and not _app_map_is_complete(updated, _run_request())
+    assert all(control.risk == "safe" and control.clickable for control in updated.screens[0].controls)
+
+
+def test_an_older_plan_shows_whole_sentences():
+    test = AutopilotAnalysis.model_validate({
+        "job_id": "22222222-2222-2222-2222-222222222222", "filename": "demo.apk", "sha256": "1" * 64,
+        "tests": [{"id": "QT-AI-001", "suite": "AI", "title": "Start", "objective": "The app starts.", "expected": list("The appl")}],
+    }).tests[0]
+
+    assert test.expected == ["The app starts."]

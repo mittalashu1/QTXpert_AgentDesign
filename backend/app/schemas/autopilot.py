@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 AutopilotTestBucket = Literal[
@@ -442,6 +442,13 @@ class AutopilotTest(BaseModel):
     test_data_refs: List[str] = Field(default_factory=list)
     duplicate_of: Optional[str] = None
     duplicate_status: Literal["unique", "similar", "duplicate", "unknown"] = "unknown"
+
+    @model_validator(mode="after")
+    def _repair_split_text(self) -> "AutopilotTest":
+        # Older plans saved the first letters of a sentence as separate items.
+        if len(self.expected) > 2 and all(len(item) <= 1 for item in self.expected):
+            self.expected = [self.objective]
+        return self
 
 
 class AutopilotAnalysis(BaseModel):

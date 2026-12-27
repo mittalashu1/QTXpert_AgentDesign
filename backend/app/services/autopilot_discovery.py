@@ -102,6 +102,22 @@ _SUBMISSION_LABEL = re.compile(
     r"delete|remove|erase|reset|sign out|log\s*out)\b",
     re.I,
 )
+# Buttons that do something, unlike a tile or a row that opens a page.
+_ACTION_LABEL = re.compile(
+    r"\b(?:ok|okay|yes|no|cancel|close|done|finish|continue|proceed|next|skip|"
+    r"accept|agree|allow|apply|save|update|upgrade|change|edit|create|add|generate|renew|activate|deactivate|enable|disable|"
+    r"turn (?:on|off)|freeze|unfreeze|block|unblock|lock|unlock|suspend|report|dispute|link|unlink|connect|disconnect|"
+    r"send|share|call|invite|switch|replace|set|stop|pause|start|join|leave|enrol|enroll|subscribe|unsubscribe|follow|like|rate|claim|convert|exchange|"
+    r"request|order|repay|settle|topup|refund|clear|reset|refresh|sync|copy|print|download|export|upload|import|"
+    r"install|uninstall|scan|record|capture|take (?:a )?(?:photo|picture)|chat|whatsapp|message|e-?mail|sms|"
+    r"google|facebook|apple|uae ?pass|biometrics?|face ?id|touch ?id|finger ?print|sign ?out|log ?out|sign ?in|log ?in)\b",
+    re.I,
+)
+# A verb can move money on its own, so these labels never count as a tile that only opens a page.
+_TRANSACTION_VERBS = {"pay", "sell", "buy", "redeem", "withdraw", "trade", "invest", "transfer", "deposit"}
+_SWITCH_CLASS = re.compile(r"(?:switch|checkbox|radiobutton|togglebutton|seekbar|checkedtextview|slider|picker)$", re.I)
+# Balances, card numbers and dates start here. They are private and change between runs.
+_CHANGING_VALUE = re.compile(r"[\d*\u2022\n]|\b(?:AED|USD|EUR|GBP|INR|SAR|xx+)\b", re.I)
 _PASSWORD_CHANGE_FIELD = re.compile(
     r"\b(?:current|old|new|confirm|repeat|retype)\s+(?:new\s+)?password\b",
     re.I,
@@ -1337,7 +1353,104 @@ class AutopilotDiscoveryService:
                     locators=locators,
                 )
             )
-        return controls
+        return cls.mark_page_entries(controls)
+
+    @classmethod
+    def mark_page_entries(cls, controls: list[DiscoveredControl]) -> list[DiscoveredControl]:
+        """Let a crawl open the tiles and rows that lead to a page, and nothing that acts by itself.
+
+        Only a page without a form qualifies: there, a tap cannot send what was typed.
+        """
+        if any(
+            control.input_capable and "search" not in control.semantic_label.casefold() for control in controls
+        ):
+            return controls
+        modules = {
+            cls._navigation_label(control.semantic_label) for control in controls
+            if cls._is_transaction_navigation_entry(control.semantic_label)
+        }
+        marked: list[DiscoveredControl] = []
+        rows = 0
+        openers: set[str] = set()
+        for control in controls:
+            label = cls._navigation_label(control.semantic_label)
+            described = control.content_description or control.text
+            if (
+                control.risk != "review" or not control.enabled or control.scrollable or control.input_capable
+                or not described or control.class_name.startswith("XCUIElementType")
+                or _SWITCH_CLASS.search(control.class_name)
+            ):
+                marked.append(control)
+                continue
+            if label in modules:
+                # One "Payments" on its own can be a heading or the button of a bill.
+                if len(modules) >= 2 and label not in _TRANSACTION_VERBS and control.locators:
+                    # Flutter reports clickable=false on the caption of a tile.
+                    control = control.model_copy(update={"risk": "safe", "risk_reason": None, "clickable": True})
+                marked.append(control)
+                continue
+            name = _CHANGING_VALUE.split(described, maxsplit=1)[0].strip(" ,.:;-\u2013|(")
+            if (
+                not control.clickable or _TRANSACTION_REVIEW_NAVIGATION.fullmatch(label)
+                or _SUBMISSION_LABEL.match(label) or _ACTION_LABEL.search(label)
+                or len(re.findall(r"[^\W\d_]", name)) < 3 or cls._normalize(name) in {"view", "image", "button", "icon"}
+            ):
+                marked.append(control)
+                continue
+            update: dict[str, Any] = {"risk": "safe", "risk_reason": None}
+            if name != described.strip():
+                # Rows of data look alike, so a few of them stand for the list.
+                if '"' in name or name in openers or rows >= 3:
+                    marked.append(control)
+                    continue
+                rows += 1
+                attribute = "content-desc" if control.content_description else "text"
+                match = f'//*[@class="{control.class_name}" and starts-with(@{attribute}, "{name}") and @clickable="true"]'
+                update.update({
+                    "semantic_label": re.sub(r"\s+", " ", name),
+                    "locators": [DiscoveryLocator(strategy="xpath", value=f"({match})[1]", confidence=0.93)],
+                })
+            elif not cls._safe_locator_confidence(control) if control.locators else True:
+                marked.append(control)
+                continue
+            openers.add(name)
+            marked.append(control.model_copy(update=update))
+        return marked
+
+    @classmethod
+    def with_page_entries(cls, discovery: AutopilotDiscoveryResult) -> AutopilotDiscoveryResult:
+        """Bring a map from before ``mark_page_entries`` up to date, so that the crawl goes on where it stopped."""
+        if discovery.target_kind != "android":
+            return discovery
+        screens = [
+            screen.model_copy(update={"controls": cls.mark_page_entries(screen.controls)}) for screen in discovery.screens
+        ]
+        added = sum(
+            new.risk != old.risk
+            for before, after in zip(discovery.screens, screens) for old, new in zip(before.controls, after.controls)
+        )
+        if not added:
+            return discovery
+        return discovery.model_copy(update={
+            "screens": screens, "can_continue": True, "unvisited_edge_count": discovery.unvisited_edge_count + added,
+        })
+
+    @classmethod
+    def _page_name_from(cls, control: Optional[DiscoveredControl]) -> Optional[str]:
+        """Name a page after the tab, tile or row that opened it."""
+        if control is None or control.risk != "safe":
+            return None
+        label = re.sub(r"\s+", " ", control.semantic_label).strip()
+        tab = repeated_primary_tab_name(label)
+        if tab:
+            return tab.title()
+        if (
+            is_transit(label) or cls._is_auth_entry_control(label)
+            or _ACTION_LABEL.search(label) and not cls._is_transaction_navigation_entry(label)
+            or cls._is_observed_tab_label(label) or not 3 <= len(label) <= 40
+        ):
+            return None
+        return label
 
     @classmethod
     def _active_tab_labels(cls, controls: Iterable[DiscoveredControl]) -> tuple[str, ...]:
@@ -1551,7 +1664,11 @@ class AutopilotDiscoveryService:
             and (control.clickable or cls._is_auth_entry_control(control.semantic_label))
             and not control.input_capable
             and (
-                control.risk == "safe"
+                control.risk == "safe" and (
+                    include_transaction_journeys or explore_named_uat_controls
+                    or not cls._is_transaction_navigation_entry(control.semantic_label)
+                    or cls._risk(control.semantic_label, {})[0] == "safe"
+                )
                 or include_transaction_journeys
                 and control.risk == "review"
                 and cls._is_transaction_navigation_entry(control.semantic_label)
@@ -3109,6 +3226,9 @@ class AutopilotDiscoveryService:
                 )
                 duplicate_screen_id = near_duplicate.screen_id if near_duplicate else None
             duplicate = duplicate_screen_id is not None
+            opened_as = self._page_name_from(trigger_control) if not active_tabs and (
+                source_screen is not None and fp != source_screen.fingerprint
+            ) else None
             screen_number = next_screen_number
             screen_id = duplicate_screen_id or known_screen_id(package_name, activity_name, controls) or f"screen-{screen_number:03d}"
             if duplicate:
@@ -3116,6 +3236,10 @@ class AutopilotDiscoveryService:
                 existing.in_requested_scope = existing.in_requested_scope or in_scope
                 if heading_module:
                     existing.page_label, existing.journey = heading, heading_module
+                elif opened_as and existing.screen_id != source_screen.screen_id and repeated_primary_tab_name(
+                    trigger_control.semantic_label
+                ):
+                    existing.page_label = existing.journey = opened_as
                 if issue and issue not in existing.observed_issues:
                     existing.observed_issues.append(issue)
                 existing.observed_issues = list(dict.fromkeys([
@@ -3172,7 +3296,7 @@ class AutopilotDiscoveryService:
                 fingerprint=fp,
                 package_name=package_name,
                 activity_name=activity_name,
-                journey=heading_module or observed_journey_label(
+                journey=heading_module or opened_as or observed_journey_label(
                     DiscoveredScreen(
                         screen_id=screen_id,
                         fingerprint=fp,
@@ -3182,7 +3306,7 @@ class AutopilotDiscoveryService:
                     ),
                     screen_number,
                 ),
-                page_label=(heading if heading_module else None) or observed_page_label(
+                page_label=(heading if heading_module else None) or opened_as or observed_page_label(
                     DiscoveredScreen(
                         screen_id=screen_id,
                         fingerprint=fp,
