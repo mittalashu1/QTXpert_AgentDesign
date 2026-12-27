@@ -6,10 +6,11 @@ import { AuthProvider } from "@/contexts/AuthContext";
 import { ThemeModeProvider } from "@/contexts/ThemeModeContext";
 import App from "@/App";
 import { announceRefusal } from "@/services/accessNotice";
+import { retryDelay, retryQuery } from "@/services/queryRetry";
 
 const queryClient = new QueryClient({
   mutationCache: new MutationCache({ onError: announceRefusal }),
-  defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } },
+  defaultOptions: { queries: { retry: retryQuery, retryDelay, refetchOnWindowFocus: false } },
 });
 
 // A data router, so that a page can hold navigation while it has unsaved edits.

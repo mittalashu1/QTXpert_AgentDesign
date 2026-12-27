@@ -37,6 +37,7 @@ import { DocumentAnalysisRun, DocumentFinding, DocumentFindingStatus, DocumentPr
 import { useSelectedProject } from "@/hooks/useSelectedProject";
 import RepositoryDocumentsPicker from "@/components/RepositoryDocumentsPicker";
 import { useRepositoryAssets } from "@/components/repositoryAssets";
+import LoadFailedAlert from "@/components/LoadFailedAlert";
 import PageHeader from "@/components/PageHeader";
 
 const EXTRACTABLE_EXTENSIONS = new Set([
@@ -402,7 +403,9 @@ export default function DocumentIntelligencePage() {
         </Tabs>
         <CardContent>
           {tab === 0 && <CoverageTable run={run} rows={coverageRows} context={changeContext || run?.additional_context || ""} />}
-          {tab === 1 && <DocumentsTable assets={projectAssets} run={run} />}
+          {tab === 1 && (uploadsQuery.isError && !projectAssets.length
+            ? <LoadFailedAlert what="Documents" onRetry={uploadsQuery.refetch} />
+            : <DocumentsTable assets={projectAssets} run={run} />)}
           {tab === 2 && <FindingsTable run={run} onReview={(finding, status) => reviewMutation.mutate({ finding, status })} />}
           {tab === 3 && <RefinementsTable run={run} onReview={(finding, status) => reviewMutation.mutate({ finding, status })} />}
         </CardContent>
