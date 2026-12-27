@@ -267,7 +267,7 @@ export default function AppLayout() {
           </IconButton>}
           <Box
             component="img"
-            src="/qtxpert-logo.svg"
+            src={mode === "dark" ? "/qtxpert-logo-light.svg" : "/qtxpert-logo.svg"}
             alt="QTXpert"
             sx={{ display: "block", width: { xs: 70, sm: 98, md: 116 }, height: "auto", maxHeight: 34, flexShrink: 0 }}
           />
