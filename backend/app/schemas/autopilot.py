@@ -1208,6 +1208,13 @@ class WebJourney(BaseModel):
     stopped_reason: Optional[str] = None
 
 
+class UnopenedLink(BaseModel):
+    address: str
+    # The control that leads there, when one was observed.
+    screen_id: Optional[str] = None
+    control_id: Optional[str] = None
+
+
 class AutopilotDiscoveryResult(BaseModel):
     job_id: str
     request_id: Optional[str] = None
@@ -1275,6 +1282,8 @@ class AutopilotDiscoveryResult(BaseModel):
     can_continue: bool = False
     visited_screen_count: int = Field(default=0, ge=0)
     unvisited_edge_count: int = Field(default=0, ge=0)
+    # Links of a website that the next pass still has to open.
+    unopened_links: List[UnopenedLink] = Field(default_factory=list)
     transaction_journey_mapping_requested: bool = False
     discovery_modules: Optional[List[str]] = None
     skip_sign_in: bool = False

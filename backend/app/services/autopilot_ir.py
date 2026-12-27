@@ -378,6 +378,7 @@ class AutopilotIRCompiler:
     )
     _SCROLL_RE = re.compile(r"^(?:scroll|swipe)\b", re.I)
     _ASSERT_RE = re.compile(r"^(?:verify|check|ensure|assert|observe|validate)\s+(.+)$", re.I)
+    _QUOTED_RE = re.compile(r"(?<!\S)[\"'\u201c\u2018](.+?)[\"'\u201d\u2019](?!\w)")
     _INPUT_RE = re.compile(r"^(?:enter|type|input|fill|provide)\b", re.I)
     _STOP_WORDS = {
         "the", "a", "an", "button", "link", "icon", "option", "menu", "screen", "page",
@@ -1376,7 +1377,12 @@ class AutopilotIRCompiler:
                     interaction=True,
                     allow_full_uat=full_uat or observed_confirmation_branch,
                     control_id=test.runtime_control_id,
-                )
+                ) or self._recorded_way(current, requested_control, transitions, test.runtime_screen_id)
+                if control is None and (quoted := self._QUOTED_RE.search(requested_control)):
+                    # "Click on 'Laptops' category in the sidebar" names its control in quotes.
+                    control = self._best_control(current, quoted.group(1), interaction=True) or self._recorded_way(
+                        current, quoted.group(1), transitions, test.runtime_screen_id,
+                    )
                 if control is None:
                     return None, f"No high-confidence safe control matched step: {raw_step}"
                 locator = self._best_locator(control, interaction=True)
@@ -1794,6 +1800,20 @@ class AutopilotIRCompiler:
         if len(candidates) > 1 and candidates[0][0] - candidates[1][0] < 0.08:
             return None
         return candidates[0][1]
+
+    def _recorded_way(
+        self, screen: DiscoveredScreen, label: str, transitions: dict, destination: Optional[str],
+    ) -> Optional[DiscoveredControl]:
+        """Of several controls with one name, the one that discovery saw leading somewhere."""
+        ways = {
+            control.control_id: transitions[(screen.screen_id, control.control_id)].to_screen_id
+            for control in screen.controls
+            if control.enabled and control.clickable and control.risk == "safe" and control.locators
+            and self._same_words(control.semantic_label, label) and (screen.screen_id, control.control_id) in transitions
+        }
+        leading = [key for key, target in ways.items() if target != screen.screen_id]
+        chosen = next((key for key in leading if ways[key] == destination), leading[0] if len(leading) == 1 else None)
+        return next((control for control in screen.controls if control.control_id == chosen), None)
 
     @staticmethod
     def _same_words(left: str, right: str) -> bool:

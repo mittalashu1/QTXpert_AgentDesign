@@ -17,7 +17,8 @@ from app.api.routes import autopilot
 from app.config import Settings
 from app.database.models.autopilot_job import AutopilotJob, job_list_options, saved_analysis_sha
 from app.schemas.autopilot import (
-    AutopilotAnalysis, AutopilotDiscoveryRequest, AutopilotJobStatus, AutopilotSuiteRequest, QTXIRStep, QTXTestIR,
+    AutopilotAnalysis, AutopilotDiscoveryRequest, AutopilotJobStatus, AutopilotSuiteRequest, AutopilotTest,
+    QTXIRStep, QTXTestIR,
 )
 from app.services import autopilot_stop, autopilot_web
 from app.services.autopilot import AutopilotPrototypeService
@@ -489,6 +490,52 @@ async def test_low_memory_restarts_the_browser_and_the_crawl_goes_on(crawl, dial
 
     assert restarts
     assert {"STORE", "Products", "Lamp 1", "Lamp 2", "Lamp 3"} <= {screen.page_label for screen in discovery.screens}
+
+
+async def test_a_later_pass_opens_the_products_of_a_category_and_same_named_controls_are_told_apart(crawl, dialog_shop, monkeypatch):
+    monkeypatch.setitem(PAGES, "/", """<title>STORE</title><div>
+        <a href="#" onclick="list(1, 'Phone')">Phones</a> <a href="#" onclick="list(2, 'Laptop')">Laptops</a>
+        <a href="#" onclick="list(4, 'Monitor')">Monitors</a></div>
+        <nav><a href="#" id=back onclick="list(3, 'Tablet')">Previous</a></nav><button id=older>Previous</button>
+        <div id=items><a href="/item?id=1"><img src=/none></a><a href="/item?id=1">Lamp 1</a></div>
+        <script>const list = (id, name) => { document.getElementById("items").innerHTML =
+            `<a href="/product?id=${id}">${name}</a><p>${name} offers</p>` }</script>""")
+    for number, name in enumerate(("Phone", "Laptop", "Tablet", "Monitor"), 1):
+        monkeypatch.setitem(PAGES, f"/product?id={number}", f"<title>STORE</title><a href=/cart>Cart</a><h2>{name} details</h2>")
+    request = AutopilotDiscoveryRequest(
+        provider="playwright", target_kind="web", target_url=dialog_shop, skip_sign_in=True, max_screens=4, max_actions=60,
+    )
+
+    discovery = await crawl.service.discover("shop", request)
+    assert discovery.can_continue and discovery.unopened_links
+    for _ in range(4):
+        if not discovery.can_continue:
+            break
+        discovery = await crawl.service.discover("shop", request, previous_discovery=discovery)
+
+    names = {screen.screen_id: screen.page_label for screen in discovery.screens}
+    ways = {(names[edge.from_screen_id], edge.control_label, names[edge.to_screen_id]) for edge in discovery.transitions}
+    assert {("Laptops", "Laptop", "Laptop details"), ("Phones", "Phone", "Phone details")} <= ways, sorted(way for way in ways if way[0] in {"STORE", "Laptops", "Phones", "Previous"})
+    assert discovery.unopened_links == []
+
+    analysis = AutopilotAnalysis(
+        job_id="shop", filename="shop", platform="web", target_kind="web", target_url=dialog_shop, app_name="Shop",
+        file_count=0, size_bytes=0, sha256="0" * 64, signing={}, tests=[AutopilotTest(
+            id="AI", suite="Functional", title="Filter", priority="high", objective="Filter",
+            steps=["Navigate to the website", "Click on 'Laptops' category in the sidebar", "Verify Laptop"], expected=["Laptop"],
+        )],
+    )
+    analysis = AutopilotPrototypeService.expand_discovered_coverage(analysis, discovery)
+    cases = AutopilotIRCompiler().compile_bundle(analysis, discovery).tests
+    runnable = [case for case in cases if case.readiness == "executable" and (case.test_id == "AI" or case.page_label == "Previous")]
+    assert {"AI"} < {case.test_id for case in runnable}, [(case.title, case.readiness_reason) for case in cases]
+    waiting = [(case.title, case.readiness_reason) for case in cases if "matched" in (case.readiness_reason or "") and case not in runnable]
+    assert not [reason for _, reason in waiting if "No high-confidence" in reason], waiting
+
+    result = await crawl.service.safe_suite(
+        "shop", AutopilotSuiteRequest(target_kind="web", target_url=dialog_shop, skip_sign_in=True), runnable, discovery=discovery,
+    )
+    assert {case.status for case in result.tests} == {"passed"}, [(case.title, case.error) for case in result.tests]
 
 
 async def test_a_server_without_memory_is_named_as_the_reason(crawl, shop, monkeypatch):

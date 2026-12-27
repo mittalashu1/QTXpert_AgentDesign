@@ -3565,6 +3565,12 @@ class AutopilotPrototypeService:
                 if control.clickable and is_observed_navigation(screen.screen_id, control)
             ]
             for control in safe_controls:
+                if (
+                    discovery.target_kind == "web" and control.semantic_label == control.class_name
+                    and not control.text and not control.content_description
+                ):
+                    # It has no name to press it by. The accessibility check reports it.
+                    continue
                 if discovery.target_kind == "web" and screen.url:
                     on_page = (urldefrag(screen.url)[0], control.control_id)
                     if on_page in tested_on_page:
