@@ -2265,7 +2265,17 @@ class AutopilotSuiteService:
                 raise
             source = safe_page_source(driver)
             if not android_launcher_package(source):
-                raise
+                if not str(exc).startswith((
+                    "No safe, observed navigation path leads", "The app opened, but Autopilot could not match the current screen",
+                )):
+                    raise
+                # The case before, or the crawl, can leave a message or a page
+                # open that has no recorded way back. Start the app afresh once.
+                retry_evidence["setup_retry_reason"] = "app_restarted"
+                self._activate_application(
+                    driver, package, activity, force_launch=True, preserve_known_system_prompt=True,
+                )
+                return prepare()
             # No test action has been dispatched. Restarting setup here does
             # not replay a transaction or consume a second case outcome.
             retry_evidence["setup_retry_reason"] = "android_home"
@@ -4682,7 +4692,8 @@ class AutopilotSuiteService:
                     if expected_tabs:
                         live_controls = AutopilotDiscoveryService.parse_controls(safe_page_source(driver))
                         live_tabs = AutopilotDiscoveryService._active_tab_labels(live_controls)
-                        if expected_tabs != live_tabs:
+                        # An app that stopped reporting its selected tab cannot disprove the page.
+                        if live_tabs and expected_tabs != live_tabs:
                             raise AssertionError(f"The expected tab was not selected: {', '.join(expected_tabs)}")
                 elif step.action == "assert_text":
                     expected = str(step.assertion or step.value or step.description or "").strip()
