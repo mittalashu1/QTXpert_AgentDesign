@@ -1445,7 +1445,8 @@ class AutopilotDiscoveryService:
         if tab:
             return tab.title()
         if (
-            is_transit(label) or cls._is_auth_entry_control(label) or _ACTION_LABEL.search(label)
+            is_transit(label) or cls._is_auth_entry_control(label)
+            or _ACTION_LABEL.search(label) and not cls._is_transaction_navigation_entry(label)
             or cls._is_observed_tab_label(label) or not 3 <= len(label) <= 40
         ):
             return None
