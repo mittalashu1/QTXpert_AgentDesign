@@ -41,6 +41,7 @@ import SaveOutlinedIcon from "@mui/icons-material/SaveOutlined";
 import { AxiosError } from "axios";
 import { executionPlansApi, executionsApi, localRunnersApi, testCasesApi, uploadsApi } from "@/services/api";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
+import LoadFailedAlert from "@/components/LoadFailedAlert";
 import PageHeader from "@/components/PageHeader";
 import RepositoryAssetPicker from "@/components/RepositoryAssetPicker";
 import ManualResultsDialog from "@/components/ManualResultsDialog";
@@ -661,11 +662,13 @@ export default function TestExecutionPage() {
             </Button>
           </Stack>
           {history.isLoading && <LinearProgress sx={{ mt: 2 }} />}
-          {!history.isLoading && completedRuns.length === 0 && <Alert severity="info" sx={{ mt: 2 }}>Complete a Test Design run before importing cases into execution.</Alert>}
+          {history.isError && !history.data && <Box sx={{ mt: 2 }}><LoadFailedAlert what="Test Design sets" onRetry={history.refetch} /></Box>}
+          {history.data && completedRuns.length === 0 && <Alert severity="info" sx={{ mt: 2 }}>Complete a Test Design run before importing cases into execution.</Alert>}
           {importPlan.isError && <Alert severity="error" sx={{ mt: 2 }}>{apiErrorMessage(importPlan.error, "The Test Design set could not be imported.")}</Alert>}
         </CardContent>
       </Card>
 
+      {plans.isError && !plans.data && <Box sx={{ mb: 2 }}><LoadFailedAlert what="Execution plans" onRetry={plans.refetch} /></Box>}
       {plans.data && plans.data.length > 0 && (
         <Card variant="outlined" sx={{ mb: 2 }}>
           <CardContent>
@@ -1040,7 +1043,8 @@ export default function TestExecutionPage() {
             </FormControl>
             {runs.isFetching && <LinearProgress sx={{ flex: 1, alignSelf: "center" }} />}
           </Stack>
-          {!runs.isLoading && !filteredExecutionRuns.length && <Alert severity="info">No execution runs match the current filter.</Alert>}
+          {runs.isError && !runs.data && <LoadFailedAlert what="Execution runs" onRetry={runs.refetch} />}
+          {runs.data && !filteredExecutionRuns.length && <Alert severity="info">No execution runs match the current filter.</Alert>}
           <Stack spacing={0.8} sx={{ maxHeight: 300, overflowY: "auto" }}>
             {filteredExecutionRuns.map((run) => <Box key={run.id} onClick={() => navigate(`/reports?run=${run.id}`)} sx={{ p: 1.1, border: "1px solid", borderColor: "divider", borderRadius: 2, cursor: "pointer", transition: "border-color .15s, background-color .15s", "&:hover": { borderColor: "primary.main", bgcolor: "action.hover" } }}>
               <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }}>

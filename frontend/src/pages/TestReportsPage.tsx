@@ -31,6 +31,7 @@ import VisibilityOutlinedIcon from "@mui/icons-material/VisibilityOutlined";
 import { apiClient } from "@/services/apiClient";
 import { dashboardApi, executionPlansApi, executionsApi, uploadsApi } from "@/services/api";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
+import LoadFailedAlert from "@/components/LoadFailedAlert";
 import PageHeader from "@/components/PageHeader";
 import DefectLogDialog, { DefectSubmission } from "@/components/DefectLogDialog";
 import type { ExecutionResult, ExecutionRun } from "@/types/domain";
@@ -398,10 +399,11 @@ export default function TestReportsPage() {
       <Grid size={{ xs: 12, lg: 3 }}>
         <Card variant="outlined" sx={{ height: "100%" }}>
           <CardContent sx={{ p: 1.5, "&:last-child": { pb: 1.5 } }}>
-            <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1.25 }}><Box><Typography variant="h6" fontWeight={800}>Test runs</Typography><Typography variant="caption" color="text.secondary">Select a run to inspect</Typography></Box><Chip size="small" label={`${runs.data?.length ?? 0} total`} /></Stack>
+            <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1.25 }}><Box><Typography variant="h6" fontWeight={800}>Test runs</Typography><Typography variant="caption" color="text.secondary">Select a run to inspect</Typography></Box>{runs.data && <Chip size="small" label={`${runs.data.length} total`} />}</Stack>
             <TextField size="small" fullWidth value={runSearch} onChange={(event) => setRunSearch(event.target.value)} placeholder="Search runs or targets" InputProps={{ startAdornment: <SearchOutlinedIcon sx={{ mr: 0.75, color: "text.secondary" }} /> }} sx={{ mb: 1 }} />
             <FormControl size="small" fullWidth sx={{ mb: 1.25 }}><InputLabel id="report-run-filter">Status</InputLabel><Select labelId="report-run-filter" label="Status" value={runFilter} onChange={(event) => setRunFilter(event.target.value as RunFilter)}><MenuItem value="all">All statuses</MenuItem><MenuItem value="running">Running</MenuItem><MenuItem value="queued">Queued</MenuItem><MenuItem value="completed">Completed</MenuItem><MenuItem value="failed">Failed</MenuItem><MenuItem value="cancelled">Cancelled</MenuItem></Select></FormControl>
-            {!runs.isLoading && !filteredRuns.length && <Alert severity="info">No runs match this filter.</Alert>}
+            {runs.isError && !runs.data && <LoadFailedAlert what="Test runs" onRetry={runs.refetch} />}
+            {runs.data && !filteredRuns.length && <Alert severity="info">{runs.data.length ? "No runs match this filter." : "No test runs in this project yet."}</Alert>}
             <Stack spacing={0.75} sx={{ maxHeight: { xs: 300, lg: "calc(100vh - 350px)" }, overflowY: "auto", pr: 0.25 }}>
               {filteredRuns.map((run) => <Box key={run.id} role="button" tabIndex={0} onClick={() => chooseRun(run)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); chooseRun(run); } }} sx={{ p: 1.1, border: "1px solid", borderColor: run.id === selectedRunId ? "primary.main" : "divider", borderRadius: 1.75, cursor: "pointer", bgcolor: run.id === selectedRunId ? "action.selected" : "background.paper", transition: "border-color .15s, background-color .15s", "&:hover": { borderColor: "primary.main" }, "&:focus-visible": { outline: "2px solid", outlineColor: "primary.main", outlineOffset: 1 } }}>
                 <Stack direction="row" spacing={0.75} alignItems="center"><Typography variant="body2" fontWeight={800} noWrap sx={{ minWidth: 0, flex: 1 }}>{run.name || "Untitled run"}</Typography><Chip size="small" label={displayStatus(run.status)} color={statusColor(run.status)} sx={{ height: 21, "& .MuiChip-label": { px: 0.75, fontSize: ".66rem" } }} /></Stack>

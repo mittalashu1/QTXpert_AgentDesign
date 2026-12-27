@@ -305,7 +305,7 @@ export default function UploadsPage({ mode = "test_data" }: UploadsPageProps) {
           </Stack>
 
           {uploadsQuery.isError && <Alert severity="error" sx={{ mt: 2 }}>Unable to load this project's repository.</Alert>}
-          {!uploadsQuery.isLoading && rows.length === 0 ? (
+          {uploadsQuery.isError && !rows.length ? null : !uploadsQuery.isLoading && rows.length === 0 ? (
             <Box sx={{ py: 7, textAlign: "center" }}>
               <FolderOutlinedIcon sx={{ fontSize: 48, color: "text.disabled", mb: 1 }} />
               <Typography fontWeight={700}>No {isDocumentRepository ? "documents or app builds" : "test data files"} in this project yet</Typography>

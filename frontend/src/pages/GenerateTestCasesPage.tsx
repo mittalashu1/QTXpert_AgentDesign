@@ -25,6 +25,7 @@ import { requirementsApi, testCasesApi } from "@/services/api";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
 import { useUnsavedChanges } from "@/hooks/useUnsavedChanges";
 import { apiErrorMessage as serverErrorMessage } from "@/services/apiError";
+import LoadFailedAlert from "@/components/LoadFailedAlert";
 import PageHeader from "@/components/PageHeader";
 import RepositoryDocumentsPicker from "@/components/RepositoryDocumentsPicker";
 import { GenerationRun, GenerationRunSummary, TestCase } from "@/types/domain";
@@ -178,7 +179,7 @@ function inputHeading(source: InputSource, files: File[], sourceUrl: string, pro
   return `${source.label} test design`;
 }
 
-function RunRail({ runs, activeId, openingId, renamingId, onSelect, onRename, onDelete, onNew }: {
+function RunRail({ runs, activeId, openingId, renamingId, onSelect, onRename, onDelete, onNew, loading, onRetry }: {
   runs: RunRailEntry[];
   activeId?: string;
   openingId?: string | null;
@@ -187,6 +188,8 @@ function RunRail({ runs, activeId, openingId, renamingId, onSelect, onRename, on
   onRename: (run: RunRailEntry, title: string) => Promise<void>;
   onDelete: (run: RunRailEntry) => Promise<void>;
   onNew: () => void;
+  loading: boolean;
+  onRetry?: () => unknown;
 }) {
   const [search, setSearch] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -273,7 +276,9 @@ function RunRail({ runs, activeId, openingId, renamingId, onSelect, onRename, on
           </Card>;
         })}
         {visibleRuns.length > displayedRuns.length && <Typography variant="caption" color="text.secondary" sx={{ px: 0.5, py: 1 }}>Showing the first {RUN_RAIL_RENDER_LIMIT} of {visibleRuns.length} runs. Use search to find older suites.</Typography>}
-        {!visibleRuns.length && <Box sx={{ p: 1 }}><Typography variant="body2" color="text.secondary">No saved test sets match this search.</Typography><Button size="small" startIcon={<AddOutlinedIcon />} onClick={onNew} sx={{ mt: .75, px: 0 }}>Create a design</Button></Box>}
+        {onRetry && <LoadFailedAlert what="Saved test sets" onRetry={onRetry} />}
+        {loading && <Typography variant="body2" color="text.secondary" sx={{ p: 1 }}>Loading saved test sets…</Typography>}
+        {!loading && !onRetry && !visibleRuns.length && <Box sx={{ p: 1 }}><Typography variant="body2" color="text.secondary">No saved test sets match this search.</Typography><Button size="small" startIcon={<AddOutlinedIcon />} onClick={onNew} sx={{ mt: .75, px: 0 }}>Create a design</Button></Box>}
       </Stack>
       <Menu anchorEl={menuAnchorEl} open={Boolean(menuAnchorEl) && Boolean(menuRun)} onClose={closeMenu}>
         <MenuItem onClick={() => { if (menuRun) beginRename(menuRun); closeMenu(); }} disabled={Boolean(menuRun && renamingId === menuRun.id)}>
@@ -671,7 +676,7 @@ export default function GenerateTestCasesPage() {
   const automationCandidateCount = draftCases.filter((testCase) => testCase.is_automation_candidate).length;
   const highRiskCount = draftCases.filter((testCase) => testCase.risk_level === "high" || ["critical", "blocker"].includes(testCase.severity)).length;
 
-  const workspace = (content: ReactNode) => <Stack direction={{ xs: "column", lg: "row" }} spacing={2} alignItems="flex-start"><RunRail runs={allRuns} activeId={run?.id} openingId={openingRunId} renamingId={renamingRunId} onSelect={selectRun} onRename={renameRun} onDelete={deleteRun} onNew={() => unsaved.guard(startNewChat)} /><Box sx={{ flex: 1, minWidth: 0, width: "100%" }}>{content}</Box>
+  const workspace = (content: ReactNode) => <Stack direction={{ xs: "column", lg: "row" }} spacing={2} alignItems="flex-start"><RunRail runs={allRuns} loading={historyQuery.isLoading} onRetry={historyQuery.isError && !historyQuery.data ? historyQuery.refetch : undefined} activeId={run?.id} openingId={openingRunId} renamingId={renamingRunId} onSelect={selectRun} onRename={renameRun} onDelete={deleteRun} onNew={() => unsaved.guard(startNewChat)} /><Box sx={{ flex: 1, minWidth: 0, width: "100%" }}>{content}</Box>
     <Dialog open={unsaved.pending} onClose={unsaved.stay} maxWidth="xs" fullWidth>
       <DialogTitle>Save your changes?</DialogTitle>
       <DialogContent><Typography>You edited test cases in this set and have not saved them. If you leave without saving, those edits are lost.</Typography></DialogContent>
