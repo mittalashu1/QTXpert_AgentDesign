@@ -121,6 +121,7 @@ export default function DocumentIntelligencePage() {
   const [changeContext, setChangeContext] = useState("");
   const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([]);
   const [message, setMessage] = useState("");
+  const [startedRunId, setStartedRunId] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -189,8 +190,9 @@ export default function DocumentIntelligencePage() {
       profile,
       additional_context: changeContext,
     }),
-    onSuccess: async () => {
+    onSuccess: async (response) => {
       setMessage("AI documentation review started.");
+      setStartedRunId(response.data.id);
       setError("");
       await queryClient.invalidateQueries({ queryKey: ["document-intelligence-latest", selectedProjectId] });
       setTab(0);
@@ -237,6 +239,13 @@ export default function DocumentIntelligencePage() {
   });
 
   const run = latestRunQuery.data;
+  // Replace the "started" notice once the review that this page started has ended.
+  // A failed review shows its own error, so its notice is only removed.
+  useEffect(() => {
+    if (!startedRunId || run?.id !== startedRunId || !["completed", "failed"].includes(run.status)) return;
+    setMessage(run.status === "completed" ? "AI documentation review finished." : "");
+    setStartedRunId("");
+  }, [run?.id, run?.status, startedRunId]);
   const running = Boolean(run && ["queued", "extracting", "analyzing"].includes(run.status));
   const scores = useMemo(() => run?.scores || {}, [run?.scores]);
   const unresolved = (run?.findings || []).filter((finding) => !["resolved", "rejected"].includes(finding.status));
@@ -450,9 +459,9 @@ function FindingsTable({ run, onReview }: { run?: DocumentAnalysisRun | null; on
   return (
     <TableContainer>
       <Table size="small">
-        <TableHead><TableRow><TableCell>ID</TableCell><TableCell>Severity</TableCell><TableCell>Area / finding</TableCell><TableCell>Testing impact</TableCell><TableCell>Recommendation</TableCell><TableCell>Confidence</TableCell><TableCell>Review</TableCell></TableRow></TableHead>
+        <TableHead><TableRow><TableCell>ID</TableCell><TableCell>Severity</TableCell><TableCell>Area / finding</TableCell><TableCell>Testing impact</TableCell><TableCell>Recommendation</TableCell><TableCell>Confidence</TableCell><TableCell>Status</TableCell><TableCell>Review</TableCell></TableRow></TableHead>
         <TableBody>
-          {findings.map((finding) => <TableRow key={finding.id} hover><TableCell>{finding.finding_key}</TableCell><TableCell><Chip size="small" color={findingColor(finding.severity)} label={finding.severity.toUpperCase()} /></TableCell><TableCell sx={{ minWidth: 240 }}><Typography variant="body2" fontWeight={700}>{finding.title}</Typography><Typography variant="caption" color="text.secondary">{pretty(finding.category)}</Typography></TableCell><TableCell sx={{ minWidth: 220 }}>{finding.testing_impact || finding.description}</TableCell><TableCell sx={{ minWidth: 240 }}>{finding.suggested_refinement || "Clarify and document the expected behaviour."}</TableCell><TableCell>{Math.round(finding.confidence * 100)}%</TableCell><TableCell><Stack direction="row" spacing={0.5}><Button size="small" onClick={() => onReview(finding, "accepted")}>Accept</Button><Button size="small" onClick={() => onReview(finding, "needs_clarification")}>Clarify</Button><Button size="small" onClick={() => onReview(finding, "resolved")}>Resolve</Button></Stack></TableCell></TableRow>)}
+          {findings.map((finding) => <TableRow key={finding.id} hover><TableCell>{finding.finding_key}</TableCell><TableCell><Chip size="small" color={findingColor(finding.severity)} label={finding.severity.toUpperCase()} /></TableCell><TableCell sx={{ minWidth: 240 }}><Typography variant="body2" fontWeight={700}>{finding.title}</Typography><Typography variant="caption" color="text.secondary">{pretty(finding.category)}</Typography></TableCell><TableCell sx={{ minWidth: 220 }}>{finding.testing_impact || finding.description}</TableCell><TableCell sx={{ minWidth: 240 }}>{finding.suggested_refinement || "Clarify and document the expected behaviour."}</TableCell><TableCell>{Math.round(finding.confidence * 100)}%</TableCell><TableCell><Chip size="small" label={pretty(finding.status)} color={finding.status === "open" ? "default" : "primary"} variant="outlined" /></TableCell><TableCell><Stack direction="row" spacing={0.5}><Button size="small" onClick={() => onReview(finding, "accepted")}>Accept</Button><Button size="small" onClick={() => onReview(finding, "needs_clarification")}>Clarify</Button><Button size="small" onClick={() => onReview(finding, "resolved")}>Resolve</Button></Stack></TableCell></TableRow>)}
         </TableBody>
       </Table>
     </TableContainer>
