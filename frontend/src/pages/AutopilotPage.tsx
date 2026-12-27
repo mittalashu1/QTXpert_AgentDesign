@@ -1084,6 +1084,10 @@ function SuiteExecutionResults({
                 {test.coverage_level && <Typography variant="caption" display="block" color="text.secondary">
                   {coverageLevelLabel[test.coverage_level]}
                 </Typography>}
+                {test.evidence?.sensitive_input_evidence_suppressed === true && !assets.some((asset) => asset.kind === "screenshot") &&
+                  <Typography variant="caption" display="block" color="text.secondary">
+                    No screenshot was kept, because the screen showed test data that was typed in.
+                  </Typography>}
                 {assets.length > 0 && <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
                   {assets.map((asset) => <Button key={asset.asset_id} size="small" variant="text"
                     onClick={() => onEvidence(asset)}>

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html
 import logging
 import re
 import time
@@ -3086,12 +3087,18 @@ class AutopilotSuiteService:
         return f"{seen} Its message: {messages[0][:200]}" if messages else seen
 
     @staticmethod
+    def _shows_typed_value(source: str, input_values: Dict[str, str]) -> bool:
+        shown = html.unescape(source).casefold()
+        return any(
+            key != "__auth_approved" and len(str(value)) >= 3 and str(value).casefold() in shown
+            for key, value in input_values.items()
+        )
+
+    @staticmethod
     def _keep_sign_in_screenshot(driver, evidence_dir: Path, input_values: Dict[str, str]) -> str | None:
         """Keep a picture of a failed sign-in, unless a typed value is readable on the screen."""
         try:
-            source = safe_page_source(driver)
-            if any(key != "__auth_approved" and len(str(value)) >= 3 and str(value) in source
-                   for key, value in input_values.items()):
+            if AutopilotSuiteService._shows_typed_value(safe_page_source(driver), input_values):
                 return "suppressed_sensitive_input"
             if driver.get_screenshot_as_file(str(evidence_dir / "failure.png")):
                 return None
@@ -4143,6 +4150,7 @@ class AutopilotSuiteService:
             for control in AutopilotDiscoveryService._credential_controls(screen)
         }
         sensitive_input_touched = sensitive_context
+        evidence_kept = False
         previous_surface_fingerprint: str | None = None
         signed_in_screen_id: str | None = None
         session_timed_out = False
@@ -4705,12 +4713,17 @@ class AutopilotSuiteService:
                     )
                 mechanism = "observed_length_limit" if length_enforced else "observed_validation_feedback"
             elif step.action == "capture_evidence":
-                if sensitive_input_touched:
-                    # Do not persist a screenshot or hierarchy after a
-                    # password/OTP has been entered; the result still records
-                    # that evidence was intentionally suppressed.
+                live_source = safe_page_source(driver) if sensitive_input_touched else ""
+                if sensitive_input_touched and (
+                    not (signed_in_screen_id or sensitive_context)
+                    or any(control.input_kind == "credential" for control in AutopilotDiscoveryService.parse_controls(live_source))
+                    or self._shows_typed_value(live_source, input_values)
+                ):
+                    # After a password/OTP has been entered, keep a picture only
+                    # of a signed-in screen that shows none of the typed values.
                     pass
                 else:
+                    evidence_kept = True
                     screenshot = evidence_dir / f"step-{index:02d}.png"
                     source_path = evidence_dir / f"step-{index:02d}.xml"
                     driver.get_screenshot_as_file(str(screenshot))
@@ -4785,7 +4798,7 @@ class AutopilotSuiteService:
                 for step in test.steps[sum(action["action"] != "sign_in_submitted" for action in actions):]
             ),
             "evidence_dir": str(evidence_dir),
-            "sensitive_input_evidence_suppressed": sensitive_input_touched,
+            "sensitive_input_evidence_suppressed": sensitive_input_touched and not evidence_kept,
             "observed_runtime_prompts": observed_runtime_prompts,
             "signed_in_screen_id": signed_in_screen_id,
             "session_timed_out": session_timed_out,

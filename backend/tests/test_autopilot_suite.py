@@ -3942,3 +3942,23 @@ def test_a_failed_sign_in_says_what_the_app_shows(monkeypatch, source, seen):
     message = service._after_sign_in(_Driver(), _navigation_discovery(), "form", "com.qtx.demo", f"<hierarchy>{source}</hierarchy>")
 
     assert seen in message
+
+
+@pytest.mark.parametrize(("page", "kept"), [
+    ('<node class="android.view.View" text="Accounts" />', True),
+    ('<node class="android.view.View" text="Signed in as QA&amp;Lead" />', False),
+    ('<node class="android.widget.EditText" hint="Password" password="true" clickable="true" enabled="true" '
+     'resource-id="com.qtx.demo:id/password" />', False),
+])
+def test_a_signed_in_case_keeps_proof_that_shows_no_typed_value(tmp_path, page, kept):
+    service = AutopilotSuiteService(Settings(), prototype=object())
+    driver = _Driver()
+    driver.page_source = f"<hierarchy>{page}</hierarchy>"
+
+    evidence = service._execute_test(
+        driver, _test_ir([QTXIRStep(action="capture_evidence", description="Capture evidence")]), tmp_path, "com.qtx.demo",
+        input_values={"__auth_approved": "1", "user": "qa&lead", "password": "Pw-12345"}, sensitive_context=True,
+    )
+
+    assert evidence["sensitive_input_evidence_suppressed"] is not kept
+    assert any(path.suffix == ".png" for path in tmp_path.iterdir()) is kept
