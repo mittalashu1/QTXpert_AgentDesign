@@ -377,6 +377,14 @@ class AutopilotIRCompiler:
         r"(?:\s+(?:at|on)?\s*\(?https?://\S+)?\.?$", re.I,
     )
     _SCROLL_RE = re.compile(r"^(?:scroll|swipe)\b", re.I)
+    _INSTALL_RE = re.compile(r"^install\b.*\b(?:apk|ipa|app|application|package|build)\b", re.I)
+    _BACKGROUND_RE = re.compile(
+        r"^(?:minimi[sz]e|background|send|put|move)\b.*\b(?:app|application)\b(?:.*\bbackground\b)?", re.I,
+    )
+    _RESTORE_RE = re.compile(
+        r"^(?:restore|resume|return|bring|reopen|re-open)\b.*\b(?:app|application|foreground)\b|"
+        r"^wait\b(?!.*\b(?:until|for the)\b)", re.I,
+    )
     _ASSERT_RE = re.compile(r"^(?:verify|check|ensure|assert|observe|validate)\s+(.+)$", re.I)
     _QUOTED_RE = re.compile(r"(?<!\S)[\"'\u201c\u2018](.+?)[\"'\u201d\u2019](?!\w)")
     _INPUT_RE = re.compile(r"^(?:enter|type|input|fill|provide)\b", re.I)
@@ -849,6 +857,12 @@ class AutopilotIRCompiler:
         elif test.id in self.EXECUTABLE_IDS:
             readiness = "executable"
             readiness_reason = "Deterministic platform-level Autopilot check."
+        elif test.id == "QT-AUTO-NET-001":
+            readiness = "discovery_required"
+            readiness_reason = "Autopilot does not switch off the network of the test device. Check this case by hand."
+        elif test.id.startswith("QT-AUTO-PERM-") and discovery and discovery.screens:
+            readiness = "discovery_required"
+            readiness_reason = "The app did not ask for this permission on any page that Autopilot opened."
         elif discovery and discovery.screens:
             resolved_steps, readiness_reason = self._resolve_semantic_steps(
                 test,
@@ -856,6 +870,8 @@ class AutopilotIRCompiler:
                 input_values=input_values,
                 full_uat=full_uat,
             )
+            if test.dependency and (readiness_reason or "").startswith("Unsupported semantic step"):
+                readiness_reason = test.dependency
             if resolved_steps:
                 readiness = "executable"
                 promoted = True
@@ -1328,6 +1344,23 @@ class AutopilotIRCompiler:
                 r"\b(?:launch|start)\s+(?:the\s+)?(?:application|app)\b", step, re.I,
             ):
                 resolved.append(QTXIRStep(action="launch_app", description=raw_step, screen_id=current.screen_id))
+                continue
+
+            if discovery.target_kind != "web" and self._INSTALL_RE.match(step):
+                # The session installs the uploaded build before the first step.
+                if not any(re.search(r"\b(?:launch|start|open)\b", item, re.I) for item in test.steps):
+                    resolved.append(QTXIRStep(action="launch_app", description=raw_step, screen_id=current.screen_id))
+                continue
+            if discovery.target_kind != "web" and self._BACKGROUND_RE.match(step):
+                resolved.append(QTXIRStep(action="background_app", description=raw_step, screen_id=current.screen_id))
+                resolved.append(QTXIRStep(
+                    action="restore_app", description="Return the application to the foreground", screen_id=current.screen_id,
+                ))
+                assertion_count += 1
+                continue
+            if discovery.target_kind != "web" and self._RESTORE_RE.match(step) and any(
+                item.action == "restore_app" for item in resolved
+            ):
                 continue
 
             if self._SCROLL_RE.match(step):

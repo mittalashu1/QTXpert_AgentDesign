@@ -59,7 +59,9 @@ from app.schemas.autopilot import (
     DiscoveredControl,
     DiscoveredScreen,
 )
-from app.services.autopilot_instructions import is_primary_tab, matches_module, saved_run_brief, scope_allows_design_case
+from app.services.autopilot_instructions import (
+    is_primary_tab, matches_module, repeated_primary_tab_name, saved_run_brief, scope_allows_design_case,
+)
 from app.services.autopilot_progress import business_context
 from app.services.appium_compat import (
     ProviderLifecycleUnavailable,
@@ -71,7 +73,9 @@ from app.services.appium_compat import (
     validate_target_surface,
 )
 from app.services.autopilot_context import default_context, get_profile, sanitize_target_url
-from app.services.autopilot_labels import input_probe_guidance, observed_journey_label, observed_page_label
+from app.services.autopilot_labels import (
+    input_probe_guidance, is_personal_label, observed_journey_label, observed_page_label, observed_personal_labels,
+)
 from app.services.autopilot_ir import OPEN_OBSERVED_WEB_PAGE, is_blocking_input_request
 from app.services.autopilot_field_probes import field_probe_value
 from app.services.autopilot_research import AutopilotResearchService
@@ -246,6 +250,11 @@ class AutopilotUploadInvalid(ValueError):
     """Raised when an Autopilot upload is empty or otherwise unusable."""
 
 
+# Plans for a first look at an app. The cases of the mapped pages take their place.
+_REPLACED_BY_APP_MAP = {
+    "QT-AUTO-PAGE-001", "QT-AUTO-FUNC-001", "QT-AUTO-FUNC-002",
+    "QT-AUTO-UI-POS-001", "QT-AUTO-UI-NEG-001", "QT-AUTO-REG-001",
+}
 _DANGEROUS_PERMISSION_HINTS = {
     "android.permission.CAMERA": ("Camera", "Validate camera permission grant/deny and recovery flows."),
     "android.permission.ACCESS_FINE_LOCATION": ("Location", "Validate precise-location permission, denial and degraded behavior."),
@@ -3011,8 +3020,32 @@ class AutopilotPrototypeService:
         tested_on_page: set[tuple[str, str]] = set()
         not_opened: set[str] = set()
 
+        # Pages behind Send money and the like. Without transactions a case can look, not go on.
+        transaction_screens: set[str] = set()
+        if discovery.target_kind in {"android", "ios"} and not discovery.full_uat_exploration:
+            entries = {
+                (screen.screen_id, control.control_id) for screen in screens for control in screen.controls
+                if AutopilotDiscoveryService._is_transaction_navigation_entry(control.semantic_label)
+            }
+            changed = True
+            while changed:
+                changed = False
+                for edge in discovery.transitions:
+                    target = screen_map.get(edge.to_screen_id)
+                    if (
+                        target and edge.action in {"tap", "scroll"} and target.screen_id not in transaction_screens
+                        and ((edge.from_screen_id, edge.control_id) in entries or edge.from_screen_id in transaction_screens)
+                        and not any(is_primary_tab(control.semantic_label) for control in target.controls)
+                    ):
+                        transaction_screens.add(target.screen_id)
+                        changed = True
+
         def is_observed_navigation(screen_id: str, control: DiscoveredControl) -> bool:
             if control.input_capable:
+                return False
+            if screen_id in transaction_screens and AutopilotDiscoveryService._is_transaction_progress_control(
+                control.semantic_label
+            ):
                 return False
             if control.risk == "safe":
                 return True
@@ -3229,6 +3262,19 @@ class AutopilotPrototypeService:
         reached_tabs = {
             AutopilotDiscoveryService._active_tab_labels(screen.controls) for screen in screens if screen.screen_id in paths
         }
+        personal_labels = observed_personal_labels(screens) if discovery.target_kind != "web" else set()
+        label_screens = Counter(
+            label for screen in screens
+            for label in {AutopilotDiscoveryService._normalize(control.semantic_label) for control in screen.controls}
+        )
+
+        def distinctiveness(control: DiscoveredControl) -> tuple[bool, int]:
+            """Prefer what is fixed on a page and not repeated on every other page."""
+            return (
+                bool(re.search(r"\d", control.semantic_label)),
+                label_screens[AutopilotDiscoveryService._normalize(control.semantic_label)],
+            )
+
         for screen_index, screen in enumerate(screens, start=1):
             if discovery.target_kind != "web" and screen.screen_id not in paths and (
                 # Nobody can bring up an expired session on demand.
@@ -3242,6 +3288,8 @@ class AutopilotPrototypeService:
             controls = [
                 control for control in screen.controls
                 if control.enabled and control.locators and not control.resource_id.startswith("android:id/")
+                # A customer's name is personal data, and is wrong for the next user.
+                and (control.input_capable or not is_personal_label(control.semantic_label, personal_labels))
                 and (
                     not analysis.scope_modules or not is_primary_tab(control.semantic_label)
                     or matches_module(analysis.scope_modules, control.semantic_label)
@@ -3260,6 +3308,8 @@ class AutopilotPrototypeService:
                 (control for control in named_controls if control.class_name != "h1"),
                 named_controls[0] if named_controls else None,
             )
+            if discovery.target_kind != "web":
+                anchor = min(named_controls, key=distinctiveness, default=None)
             if discovery.target_kind == "android":
                 anchor = next(
                     (control for control in named_controls
@@ -3284,6 +3334,7 @@ class AutopilotPrototypeService:
                     continue
                 revealed = next((item for item in viewport.controls if (
                     item.enabled and not item.input_capable and not item.scrollable
+                    and not is_personal_label(item.semantic_label, personal_labels)
                     and AutopilotDiscoveryService._normalize(item.semantic_label) not in visible_labels | {"", "view", "imageview", "button", "control"}
                     and any(locator.confidence >= 0.82 for locator in item.locators)
                 )), None)
@@ -3620,9 +3671,15 @@ class AutopilotPrototypeService:
                     target_screen = screen_map.get(AutopilotDiscoveryService.observed_back_destination(
                         discovery, screen.screen_id, control.control_id,
                     ))
+                target_controls = target_screen.controls if target_screen else []
+                if discovery.target_kind != "web":
+                    target_controls = sorted((
+                        item for item in target_controls
+                        if item.input_capable or not is_personal_label(item.semantic_label, personal_labels)
+                    ), key=distinctiveness)
                 target_anchor = next(
                     (
-                        item for item in (target_screen.controls if target_screen else [])
+                        item for item in target_controls
                     if item.enabled and item.locators and cls._is_runtime_assertion_anchor(item)
                     and (not is_back_control or AutopilotDiscoveryService._normalize(item.semantic_label) not in visible_labels)
                     and (not analysis.scope_modules or not is_primary_tab(item.semantic_label)
@@ -3852,6 +3909,8 @@ class AutopilotPrototypeService:
         # Refresh generated cases from the persisted graph so new observations can correct stale assertions.
         for test in [test for test in analysis.tests if not str(test.id).startswith("QT-RUNTIME-")]:
             key = re.sub(r"\W+", " ", test.title.lower()).strip()
+            if screens and test.id in _REPLACED_BY_APP_MAP:
+                continue
             if key and key not in seen_titles:
                 merged.append(test)
                 seen_titles.add(key)
@@ -3916,6 +3975,23 @@ class AutopilotPrototypeService:
             input_summary.append(
                 "Runtime Discovery found no sign-in form; public/read-only journeys can continue without credentials."
             )
+        doubled_labels = {
+            control.semantic_label for screen in screens for control in screen.controls
+            if repeated_primary_tab_name(control.semantic_label)
+        }
+        if doubled_labels:
+            def shown(text: str) -> str:
+                for label in doubled_labels:
+                    text = text.replace(label, label.split()[0])
+                return text
+
+            merged = [
+                test.model_copy(update={
+                    "title": shown(test.title), "objective": shown(test.objective),
+                    "expected": [shown(item) for item in test.expected],
+                })
+                for test in merged
+            ]
         merged = [
             add_test_provenance(
                 test,

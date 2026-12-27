@@ -119,6 +119,40 @@ def distinct_page_title(headings: Iterable[str], url: str, taken: Iterable[str])
     return None
 
 
+_GREETING = re.compile(r"^(?:hi|hello|hey|welcome(?: back)?|good (?:morning|afternoon|evening))\b[\s,!]*(.*)$", re.I)
+
+
+def observed_personal_labels(screens: Iterable[DiscoveredScreen]) -> set[str]:
+    """Return the names an app greets its customer with, wherever they appear."""
+    names = set()
+    for screen in screens:
+        # A picture without a name can stand between the greeting and the customer's name.
+        texts = [
+            (_clean(control.semantic_label), control.clickable) for control in screen.controls
+            if not control.input_capable and control.semantic_label != control.class_name.rsplit(".", 1)[-1]
+        ]
+        for index, (label, _) in enumerate(texts):
+            greeting = _GREETING.match(label)
+            if not greeting:
+                continue
+            # The name follows in the same text, or in the next one.
+            name = greeting.group(1) or next((text for text, taps in texts[index + 1:index + 2] if not taps), "")
+            name = name.strip(" ,!.")
+            if (
+                re.fullmatch(r"[^\W\d_][^\d_]{1,60}", name) and len(name.split()) <= 5
+                and not re.match(r"(?:to|back)\b", name, re.I)
+                and not repeated_primary_tab_name(name)
+                and not any(_normalized(name) in {_normalized(rule), *terms} for rule, terms in _JOURNEY_RULES)
+            ):
+                names.add(_normalized(name))
+    return names
+
+
+def is_personal_label(label: str, names: set[str]) -> bool:
+    shown = _normalized(label)
+    return any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", shown) for name in names)
+
+
 def observed_journey_label(screen: DiscoveredScreen, index: int = 1) -> str:
     """Return a concise journey name supported by observed UI metadata."""
 
