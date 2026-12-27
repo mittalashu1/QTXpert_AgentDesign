@@ -1,4 +1,5 @@
 """Reading a linked page for Test Design: public pages only, and never a guess."""
+import asyncio
 import socket
 
 import httpx
@@ -89,13 +90,30 @@ async def test_a_page_without_readable_text_is_refused(web):
         await read_linked_page("https://app.example/", "website")
 
 
-@pytest.mark.parametrize("address", ["127.0.0.1", "10.0.0.8", "169.254.169.254", "100.64.0.1", "::1"])
+@pytest.mark.parametrize("address", [
+    "127.0.0.1", "10.0.0.8", "169.254.169.254", "100.64.0.1", "::1",
+    "::127.0.0.1", "::ffff:127.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::",
+])
 async def test_a_private_address_is_refused(web, address):
     _, hosts, seen = web
     hosts["inside.example"] = address
     with pytest.raises(LinkedPageError, match="private network"):
         await read_linked_page("https://inside.example/", "website")
     assert not seen
+
+
+async def test_a_page_that_never_finishes_is_given_up(web, monkeypatch):
+    pages, _, _ = web
+
+    async def one_byte_at_a_time():
+        while True:
+            yield b"a"
+            await asyncio.sleep(0.01)
+
+    pages["slow.example/"] = httpx.Response(200, content=one_byte_at_a_time())
+    monkeypatch.setattr("app.services.linked_page.MAX_READ_SECONDS", 0.1)
+    with pytest.raises(LinkedPageError, match="did not answer"):
+        await read_linked_page("https://slow.example/", "website")
 
 
 async def test_a_redirect_to_a_private_address_is_refused(web):

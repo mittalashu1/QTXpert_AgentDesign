@@ -22,6 +22,10 @@ MAX_REDIRECTS = 5
 # Less text than this is a loading screen or an empty shell, not a requirement.
 MIN_PAGE_CHARS = 120
 _TIMEOUT = httpx.Timeout(15.0, connect=6.0)
+# The limits above apply to each piece of data. This one applies to the whole link.
+MAX_READ_SECONDS = 40
+# IPv6 ranges that carry an IPv4 address, which may be a private one.
+_IPV4_IN_IPV6 = tuple(ipaddress.ip_network(value) for value in ("::/96", "64:ff9b::/96", "2002::/16"))
 _HEADERS = {"User-Agent": "QTXpert/1.0 (requirement import)", "Accept": "text/html,application/json,text/plain;q=0.9"}
 _ISSUE_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_]+-\d+$")
 _SIGN_IN_PATH = re.compile(r"/(?:log-?in|sign-?in|sso|saml2?|oauth2?)(?:[/.?]|$)", re.IGNORECASE)
@@ -96,6 +100,10 @@ def _html_text(markup: str) -> tuple[str, str, bool]:
     return _tidy(parser.title), _tidy("".join(parser.parts)), parser.asks_for_password
 
 
+def _is_public(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return address.is_global and not address.is_multicast and not any(address in network for network in _IPV4_IN_IPV6)
+
+
 async def _public_address(url: str) -> tuple[httpx.URL, str]:
     """Return the address to connect to and its host name, or refuse the link."""
     try:
@@ -113,7 +121,7 @@ async def _public_address(url: str) -> tuple[httpx.URL, str]:
     except (OSError, UnicodeError) as exc:
         raise LinkedPageError(f"The address {host} could not be found. Check the link for a typing mistake.") from exc
     addresses = [ipaddress.ip_address(item[4][0]) for item in found]
-    if not addresses or any(not address.is_global or address.is_multicast for address in addresses):
+    if not addresses or not all(_is_public(address) for address in addresses):
         raise LinkedPageError(f"{host} is inside a private network, so QTXpert cannot open it.")
     # Connect to the address that was checked, so that a second lookup cannot lead elsewhere.
     return httpx.URL(url).copy_with(host=str(addresses[0]), fragment=None), host
@@ -220,7 +228,7 @@ async def read_linked_page(url: str, kind: str) -> LinkedPage:
     """Return the text of a public page, or raise `LinkedPageError`."""
     url = url.strip()
     try:
-        async with _client() as client:
+        async with asyncio.timeout(MAX_READ_SECONDS), _client() as client:
             api_url = {"jira": _jira_api_url, "confluence": _confluence_api_url}.get(kind, lambda _: None)(url)
             if api_url:
                 status, content_type, body, encoding, _ = await _get(client, api_url)
@@ -234,7 +242,7 @@ async def read_linked_page(url: str, kind: str) -> LinkedPage:
                         if page:
                             return page
             status, content_type, body, encoding, final_url = await _get(client, url)
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, TimeoutError) as exc:
         raise LinkedPageError(
             f"This {_NAMES[kind]} did not answer. Check the link and try again. {_UPLOAD_INSTEAD[kind]}"
         ) from exc
