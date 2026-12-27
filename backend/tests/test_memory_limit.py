@@ -13,6 +13,7 @@ from app.services.memory_limit import memory_used_share
 
 @pytest.mark.parametrize("files, expected", [
     ({"memory.max": "1000\n", "memory.stat": "anon 700\nfile 250\nshmem 50\n"}, 0.75),
+    ({"memory.max": "1000\n", "memory.stat": "anon 700\nshmem 50\nkernel 90\nslab_reclaimable 40\n"}, 0.8),
     ({"memory.max": "max\n", "memory.stat": "anon 700\nshmem 50\n"}, None),
     ({"memory/memory.limit_in_bytes": "1000\n", "memory/memory.stat": "cache 9\ntotal_rss 400\ntotal_shmem 100\n"}, 0.5),
     ({"memory/memory.limit_in_bytes": str(2**63 - 4096), "memory/memory.stat": "total_rss 4\ntotal_shmem 1\n"}, None),

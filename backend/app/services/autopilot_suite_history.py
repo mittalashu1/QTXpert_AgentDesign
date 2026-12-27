@@ -25,6 +25,8 @@ def queued_suite_iteration(job_id: str, run_id: str, request: AutopilotSuiteRequ
             "provider": request.provider,
             "device_name": request.device_name,
             "execution_mode": request.execution_mode,
+            # Lets a run continue after a server restart. Secrets are not part of it.
+            "request": request.model_dump(mode="json"),
             "selection": AutopilotSuiteSelection.model_validate(request.model_dump()).model_dump(mode="json"),
         },
     )

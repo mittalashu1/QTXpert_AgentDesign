@@ -87,13 +87,14 @@ _BROWSER_ARGUMENTS = [
     "Translate,MediaRouter,OptimizationHints",
 ]
 # The system ends the whole server at its limit, for every user. End the crawl first.
-_MEMORY_LIMIT_SHARE = 0.92
+_MEMORY_LIMIT_SHARE = 0.9
 _CRAWL_LOW_MEMORY = (
     "Discovery paused because the server was low on memory. The pages found so far were saved."
 )
 # Above this share a fresh browser is started, before a page has to be interrupted.
 _BROWSER_RESTART_SHARE = 0.8
 _TRANSACTION_START_SHARE = 0.6
+_MEMORY_LOOK_SECONDS = 0.1
 _MAX_BROWSER_RESTARTS = 12
 _NOT_OPENED_LOW_MEMORY = (
     "QTXpert's server was low on memory, so the website could not be opened. "
@@ -110,6 +111,10 @@ _PAGE_NOT_LOADED = "The page did not finish loading in time, twice, so this case
 _TOO_SLOW = (
     "QTXpert's server was short of memory and too slow for this step, so this case was not checked. "
     "This is not a fault in the website."
+)
+_MAYBE_SENT = (
+    "The QTXpert server restarted while this transaction was being sent, so it was not sent a second time. "
+    "Check in the website whether it arrived."
 )
 # After this many cases in a row that the server had no room for, the run rests
 # with its browser closed. After this many rests without a checked case, it ends.
@@ -140,7 +145,7 @@ async def _finish_by(work: Coroutine[Any, Any, None], deadline: float) -> Option
     stop_seen: Optional[float] = None
     try:
         while True:
-            done, _ = await asyncio.wait({task}, timeout=0.25)
+            done, _ = await asyncio.wait({task}, timeout=_MEMORY_LOOK_SECONDS)
             if done:
                 await task
                 return None
@@ -189,7 +194,7 @@ class _CaseGuard:
                 self.reason = "The page stopped responding, so this case was not checked."
             if self.reason is not None:
                 break
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(_MEMORY_LOOK_SECONDS)
         while self.context is None:
             await asyncio.sleep(0.05)
         await _close_quietly(self.context.close())
@@ -1449,6 +1454,7 @@ class AutopilotWebService:
         on_case_progress: Callable[[int], None] | None = None,
         on_rest: Callable[[bool], None] | None = None,
         on_results: Callable[[AutopilotSuiteResult], Awaitable[AutopilotSuiteResult | None]] | None = None,
+        earlier: AutopilotSuiteResult | None = None,
     ) -> AutopilotSuiteResult:
         """Execute non-mutating web checks and retain per-case evidence."""
         job = await self.prototype.load_job(job_id)
@@ -1490,9 +1496,21 @@ class AutopilotWebService:
         paused: Optional[str] = None
         videos = 0
         looked_at: _LookedAtPage | None = None
-        saved_count, saved_at = 0, time.perf_counter()
+        if earlier is not None:
+            # The server restarted during this run. Its finished cases are not repeated.
+            planned = {test.test_id for test in tests}
+            results.extend(result for result in earlier.tests if result.test_id in planned)
+            started_at = datetime.fromisoformat(earlier.started_at)
+            started -= earlier.duration_seconds
+        finished_before = {result.test_id for result in results}
+        saved_count, saved_at = len(results), time.perf_counter()
+        if on_case_progress is not None and results:
+            on_case_progress(len(results))
 
-        def summary() -> AutopilotSuiteResult:
+        def summary(sending: QTXTestIR | None = None) -> AutopilotSuiteResult:
+            return summary_of(self._with_transaction_on_its_way(results, sending))
+
+        def summary_of(results: list[AutopilotSuiteTestResult]) -> AutopilotSuiteResult:
             passed = sum(item.status == "passed" for item in results)
             failed = sum(item.status == "failed" for item in results)
             return AutopilotSuiteResult(
@@ -1528,7 +1546,9 @@ class AutopilotWebService:
 
         evidence_root = self.prototype._job_dir(job_id) / "evidence" / "web-suite" / uuid4().hex
         async with self._playwright_context() as (manager, browser):
-            pending = deque(tests if sign_in_observed else _looks_together(tests))
+            pending = deque(
+                test for test in (tests if sign_in_observed else _looks_together(tests)) if test.test_id not in finished_before
+            )
             retried: set[str] = set()
 
             async def fresh_browser() -> None:
@@ -1546,10 +1566,15 @@ class AutopilotWebService:
                 if on_results is not None and len(results) > saved_count and (
                     time.perf_counter() - saved_at >= _SAVE_RESULTS_SECONDS
                 ):
+                    if (memory_used_share() or 0) >= _BROWSER_RESTART_SHARE:
+                        # Saving needs memory as well, and nothing interrupts it.
+                        await fresh_browser()
                     saved = await on_results(summary())
                     if saved is not None and len(saved.tests) == len(results):
                         # The saved results point to stored evidence.
                         results = list(saved.tests)
+                    saved = None
+                    release_unused_memory()
                     saved_count, saved_at = len(results), time.perf_counter()
                 test = pending.popleft()
                 # A transaction cannot be tried twice, so it starts with more room.
@@ -1558,6 +1583,9 @@ class AutopilotWebService:
                     (memory_used_share() or 0) >= (_TRANSACTION_START_SHARE if sends else _BROWSER_RESTART_SHARE)
                 ):
                     await fresh_browser()
+                if sends and on_results is not None:
+                    # If the server is lost now, nobody can tell whether the transaction was sent.
+                    await on_results(summary(sending=test))
                 if stop_requested() or (sign_in_unavailable and not request.skip_sign_in):
                     break
                 test_started = time.perf_counter()
@@ -2167,6 +2195,17 @@ class AutopilotWebService:
         ]
         if broken:
             raise AssertionError(f"{len(broken)} of {len(responses)} addresses did not open: " + ", ".join(broken[:5]))
+
+    @staticmethod
+    def _with_transaction_on_its_way(
+        results: list[AutopilotSuiteTestResult], test: QTXTestIR | None,
+    ) -> list[AutopilotSuiteTestResult]:
+        if test is None:
+            return results
+        return [*results, AutopilotSuiteTestResult(
+            test_id=test.test_id, title=test.title, status="blocked", bucket=test.bucket, readiness=test.readiness,
+            error=_MAYBE_SENT, journey=test.journey, page_label=test.page_label, page_url=test.page_url,
+        )]
 
     @staticmethod
     async def _confirmation_appeared(page: Any, expected: str, messages: list[str]) -> bool:

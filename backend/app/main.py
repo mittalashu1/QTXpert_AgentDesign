@@ -28,6 +28,7 @@ from app.config import get_settings
 from app.database.session import AsyncSessionLocal
 from app.services.data_retention import cleanup_generated_data
 from app.services.autopilot_recovery import recover_interrupted_autopilot_jobs
+from app.services.autopilot_resume import resume_lost_web_runs
 from app.services.autopilot import AutopilotPrototypeService
 from app.services.cost_catalog import refresh_cost_catalog_if_due
 
@@ -96,6 +97,12 @@ def create_app() -> FastAPI:
         from app.services.object_storage import close_object_storage
 
         await close_object_storage()
+
+    @app.on_event("startup")
+    async def continue_lost_web_runs() -> None:
+        app.state.autopilot_resume = (
+            asyncio.create_task(resume_lost_web_runs(settings_obj)) if settings_obj.AUTOPILOT_RESUME_WEB_RUNS else None
+        )
 
     @app.on_event("startup")
     async def recover_autopilot_after_restart() -> None:

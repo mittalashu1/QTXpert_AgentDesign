@@ -19,7 +19,9 @@ def _number(path: Path) -> Optional[int]:
 def _usage(path: Path, names: tuple[str, ...]) -> Optional[int]:
     try:
         rows = dict(line.split() for line in path.read_text().splitlines())
-        return sum(int(rows[name]) for name in names)
+        # The system's own memory for open files, connections and processes counts too.
+        kernel = max(0, int(rows.get("kernel", 0)) - int(rows.get("slab_reclaimable", 0)))
+        return sum(int(rows[name]) for name in names) + kernel
     except (OSError, ValueError, KeyError):
         return None
 

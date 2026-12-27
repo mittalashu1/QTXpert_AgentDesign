@@ -465,14 +465,14 @@ def test_an_alert_after_a_click_fails_a_case_only_when_it_reports_a_fault(messag
 
 
 async def test_low_memory_restarts_the_browser_and_the_crawl_goes_on(crawl, dialog_shop, monkeypatch):
-    # The memory fills up after a while, until the browser is replaced.
+    # The memory fills up after about two seconds, until the browser is replaced.
     looks = 0
     restarts = []
 
     def used_share():
         nonlocal looks
         looks += 1
-        return 0.95 if looks > 8 else 0.1
+        return 0.95 if looks * autopilot_web._MEMORY_LOOK_SECONDS > 2 else 0.1
 
     monkeypatch.setattr(autopilot_web, "memory_used_share", used_share)
     restart = autopilot_web.AutopilotWebService._restart_browser
