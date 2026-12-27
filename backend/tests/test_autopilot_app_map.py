@@ -327,12 +327,25 @@ def _view(label, clickable=False, kind="View"):
 
 # The layout of a real banking app: tiles whose captions are not clickable, a card
 # with a balance, the customer's name on every tab, and tabs without a selected state.
+# The tap belongs to a nameless icon. Its caption is a separate node that ignores taps.
+def _tile(name, column):
+    left = 20 + column * 180
+    icon = (
+        f'<node package="com.qtx.demo" class="android.widget.ImageView" clickable="true" enabled="true" '
+        f'bounds="[{left},508][{left + 130},638]" />'
+    )
+    return icon, _view(name).replace(" />", f' bounds="[{left + 20},654][{left + 110},686]" />')
+
+
+_TILES = "<node>" + "".join(
+    part for parts in zip(_tile("Send Money", 0), _tile("Utilities", 1)) for part in parts
+) + "</node>"
 _BAR = "".join(_view(f"{name}&#10;{name}", True, "ImageView") for name in ("Home", "Cards", "Loans"))
 _HEADER = _view("", True) + _view("Hi") + _view("", True, "ImageView") + _view("Sample Customer")
 BANK = {
     "home": _source(
         _HEADER, _view("PayDay Card&#10;**** 4321&#10;Available Balance&#10;AED 1,250.00", True),
-        _view("Send Money"), _view("Utilities"), _view("Explore our products"), _BAR,
+        _TILES, _view("Explore our products"), _BAR,
     ),
     "cards": _source(_HEADER, _view("Recent Transactions"), _view("Download", True), _view("Freeze card", True), _BAR),
     "loans": _source(_HEADER, _view("No active loans"), _BAR),
@@ -367,8 +380,11 @@ class _BankDriver:
             def click(self):
                 label = next((name for name in (
                     "Home", "Cards", "Loans", "PayDay Card", "Send Money", "Utilities", "Download", "Freeze card", "Continue",
+                    "Which areas have water?",
                 ) if name in value), value)
                 driver.taps.append(label)
+                if value in {"Send Money", "Utilities"}:
+                    return
                 target = label.lower()
                 if target in BANK:
                     driver.path = [target] if target in {"home", "cards", "loans"} else [*driver.path, target]
@@ -444,6 +460,19 @@ def test_a_crawl_opens_the_pages_behind_the_tabs_and_changes_nothing(tmp_path, m
     assert driver.typed == []
 
 
+def test_the_answer_to_a_question_keeps_the_name_of_its_page(tmp_path, monkeypatch):
+    question = "Which areas have water?"
+    monkeypatch.setitem(BANK, "utilities", _source(_view("Choose a provider"), _view(question, True)))
+    monkeypatch.setitem(BANK, question.lower(), _source(
+        _view(question, True), _view("Open Utilities and choose a provider"), _view("Was this helpful"), _view("Related topics"),
+    ))
+
+    _, result = _bank_crawl(tmp_path, monkeypatch)
+
+    names = [screen.page_label for screen in result["screens"]]
+    assert question not in names and names.count("Utilities") == 2
+
+
 def test_the_cases_of_a_deep_page_run_and_hold_no_personal_data(tmp_path, monkeypatch):
     _, result = _bank_crawl(tmp_path, monkeypatch)
     plan, cases = _bank_cases(tmp_path, result)
@@ -475,6 +504,7 @@ def test_a_mapped_app_keeps_no_case_that_can_never_run_without_saying_why(tmp_pa
     ([("Delete card", True), ("Log out", True), ("Share", True), ("Block card", True)], set()),
     ([("Card settings", True), ("Statements", True)], {"Card settings", "Statements"}),
     # A few rows stand for a long list, and a row of numbers says nothing.
+    ([(f"What is plan {name}?", True) for name in "ABCDE"], {"What is plan A?", "What is plan B?", "What is plan C?"}),
     ([(f"Shop {name} 12 Dec AED 5", True) for name in "ABCDEF"] + [("1234 5678", True)], {"Shop A", "Shop B", "Shop C"}),
 ])
 def test_only_tiles_and_rows_that_open_a_page_are_tapped(nodes, opened):
@@ -483,11 +513,62 @@ def test_only_tiles_and_rows_that_open_a_page_are_tapped(nodes, opened):
     assert {control.semantic_label for control in controls if control.risk == "safe" and control.clickable} == opened
 
 
+def test_a_tile_is_tapped_on_its_icon_and_a_row_on_its_container():
+    row = (
+        '<node class="android.view.ViewGroup" clickable="true" enabled="true"><node class="android.widget.TextView" '
+        'text="{0}" enabled="true" /><node class="android.widget.TextView" text="{1}" enabled="true" /></node>'
+    )
+    source = _source(_TILES, row.format("Card settings", "Limits and usage"), row.format("Log out", "End this session"))
+    controls = {
+        control.semantic_label: control for control in AutopilotDiscoveryService.parse_controls(source)
+        if control.clickable and control.risk == "safe"
+    }
+
+    assert set(controls) == {"Send Money", "Utilities", "Card settings"}
+    icon = '[@class="android.widget.ImageView" and @clickable="true"]'
+    assert controls["Send Money"].locators[0].value == f'//*[@content-desc="Send Money"]/preceding-sibling::*{icon}[2]'
+    assert controls["Utilities"].locators[0].value == f'//*[@content-desc="Utilities"]/preceding-sibling::*{icon}[1]'
+    assert controls["Card settings"].locators[0].value == (
+        '//*[@class="android.view.ViewGroup" and @clickable="true" and .//*[@text="Card settings"]]'
+    )
+
+
+def test_a_page_that_can_be_tapped_as_a_whole_is_not_a_row():
+    page = (
+        '<node class="android.view.View" clickable="true" enabled="true"><node class="android.widget.ScrollView" '
+        'scrollable="true" enabled="true"><node class="android.widget.TextView" text="Card settings" enabled="true" />'
+        '</node></node>'
+    )
+
+    assert not any(
+        control.risk == "safe" for control in AutopilotDiscoveryService.parse_controls(_source(page))
+    )
+
+
+def test_a_map_whose_captions_led_nowhere_is_looked_at_again():
+    saved = _crawl("home")
+    captions = [
+        control.model_copy(update={"risk": "safe", "clickable": True})
+        for control in AutopilotDiscoveryService.parse_controls(BANK["home"])
+        if control.semantic_label in {"Send Money", "Utilities"} and control.class_name.endswith("View")
+        and not control.clickable
+    ]
+    edges = [DiscoveredTransition(
+        from_screen_id="screen-001", to_screen_id="screen-001", control_id=control.control_id,
+        control_label=control.semantic_label,
+    ) for control in captions]
+    saved = saved.model_copy(update={
+        "screens": [saved.screens[0].model_copy(update={"controls": captions})], "transitions": edges,
+    })
+
+    assert len(captions) == 2 and _app_map_for_run(saved, _run_request()).can_continue
+
+
 def test_a_map_from_before_goes_on_with_the_pages_it_left_out():
     saved = _crawl("home")
     before = [control.model_copy(update={"risk": "review", "clickable": control.semantic_label.startswith("Pay")})
               for control in AutopilotDiscoveryService.parse_controls(BANK["home"])
-              if control.semantic_label in {"PayDay Card", "Send Money", "Utilities"}]
+              if control.semantic_label in {"PayDay Card", "Send Money", "Utilities"} and control.risk == "safe"]
     saved = saved.model_copy(update={"screens": [saved.screens[0].model_copy(update={"controls": before})]})
 
     updated = _app_map_for_run(saved, _run_request())
@@ -503,3 +584,39 @@ def test_an_older_plan_shows_whole_sentences():
     }).tests[0]
 
     assert test.expected == ["The app starts."]
+
+
+def test_the_tabs_and_the_questions_of_an_app_are_tested_once(tmp_path, monkeypatch):
+    answer = "Which areas have water? The whole country, " + "and every island that has a harbour, " * 4
+    monkeypatch.setitem(BANK, "utilities", _source(
+        _view("Choose a provider"), _view(answer), *(_view(f"Which areas have {name}?", True) for name in ("gas", "water", "power")),
+    ))
+    _, result = _bank_crawl(tmp_path, monkeypatch)
+    plan, _ = _bank_cases(tmp_path, result)
+
+    taps = [test.title for test in plan if "activate" in test.title]
+    for tab in ("Home", "Cards", "Loans"):
+        assert sum(f"activate {tab} on" in title for title in taps) == 1
+    assert sum("activate Which areas" in title for title in taps) == 1
+    assert all(len(test.title) < 160 for test in plan)
+
+
+@pytest.mark.parametrize(("start", "target", "expected"), [
+    ("PayDay Card", "Cards", ["Back", "Cards Cards"]),
+    ("Cards", "Send Money", ["Home Home", "Send Money"]),
+    ("Loans", "Home", ["Home Home"]),
+])
+def test_a_case_walks_from_page_to_page_without_a_new_sign_in(tmp_path, monkeypatch, start, target, expected):
+    _, result = _bank_crawl(tmp_path, monkeypatch)
+    discovery = _crawl("home").model_copy(update={"screens": result["screens"], "transitions": result["transitions"]})
+    screens = {screen.page_label: screen for screen in discovery.screens}
+    _, cases = _bank_cases(tmp_path, result)
+    case = next(test for test in cases if test.title.endswith(f"Open and inspect {target}"))
+    driver = _BankDriver()
+    driver.path = ["home", start.lower()] if start == "PayDay Card" else [start.lower()]
+    service = AutopilotSuiteService(Settings(), prototype=object())
+
+    navigation = service._restore_signed_in_entry(driver, case, discovery, "com.qtx.demo")
+
+    assert navigation is not None and [hop["control"] for hop in navigation] == expected
+    assert driver.path[-1] == target.lower() and navigation[-1]["to_screen"] == screens[target].screen_id

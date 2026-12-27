@@ -1232,6 +1232,7 @@ class AutopilotDiscoveryService:
             (node.get("package"), node.get("class"), node.get("text"))
             for node in root.iter() if node.get("clickable") == "true" and node.get("package") and node.get("text")
         )
+        tiles = cls._tile_captions(root)
         for index, node in enumerate(root.iter()):
             attrs = {str(k): str(v) for k, v in node.attrib.items()}
             class_name = attrs.get("class", "")
@@ -1282,6 +1283,10 @@ class AutopilotDiscoveryService:
             # Do not create a text XPath from a value in an input widget.
             locator_attrs = {**attrs, "text": ""} if input_capable else attrs
             locators = cls._locators(locator_attrs)
+            caption = tiles.get(node)
+            if caption:
+                label, tile_locator = caption
+                locators = [DiscoveryLocator(strategy="xpath", value=tile_locator, confidence=0.93)]
             risk, reason = cls._risk(label, attrs)
             package = attrs.get("package", "")
             visible_text = attrs.get("text", "")
@@ -1333,7 +1338,7 @@ class AutopilotDiscoveryService:
                     semantic_label=label or f"Control {index + 1}",
                     class_name=class_name,
                     # Input values are never returned as discovery metadata.
-                    text="" if input_capable else attrs.get("text", "")[:300],
+                    text="" if input_capable else caption[0] if caption else attrs.get("text", "")[:300],
                     content_description=attrs.get("content-desc", "")[:300],
                     resource_id=attrs.get("resource-id", "")[:500],
                     bounds=attrs.get("bounds", "")[:100],
@@ -1356,6 +1361,106 @@ class AutopilotDiscoveryService:
         return cls.mark_page_entries(controls)
 
     @classmethod
+    def _tile_captions(cls, root: ET.Element) -> dict[ET.Element, tuple[str, str]]:
+        """Name tappable tiles and rows that have no label by the caption in or under them.
+
+        Android apps often put the tap on an icon or a container and the words on a
+        separate node that ignores taps. Returns the caption and a locator for each tile.
+        """
+        nodes = list(root.iter())
+        parents = {child: parent for parent in nodes for child in parent}
+
+        def words(node: ET.Element) -> str:
+            return (node.get("content-desc") or node.get("text") or "").strip()
+
+        def is_input(node: ET.Element) -> bool:
+            return node.get("class", "") in _INPUT_CLASSES
+
+        def box(node: ET.Element) -> Optional[tuple[int, int, int, int]]:
+            found = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", node.get("bounds", ""))
+            return tuple(map(int, found.groups())) if found else None
+
+        if any(is_input(node) and "search" not in cls._semantic_label(dict(node.attrib)).casefold() for node in nodes):
+            return {}
+        counts = Counter(words(node) for node in nodes if words(node))
+
+        def is_caption(node: ET.Element) -> bool:
+            text = words(node)
+            return (
+                node.get("clickable") != "true" and not is_input(node) and counts[text] == 1 and len(text) <= 80
+                and '"' not in text and not _CHANGING_VALUE.search(text) and len(re.findall(r"[^\W\d_]", text)) >= 3
+                and not cls._is_auth_entry_control(text)
+            )
+
+        def caption_path(node: ET.Element) -> str:
+            attribute = "content-desc" if (node.get("content-desc") or "").strip() else "text"
+            return f'@{attribute}="{node.get(attribute)}"'
+
+        captions: dict[ET.Element, tuple[str, str]] = {}
+        used: set[ET.Element] = set()
+        data_rows = 0
+        for tile in nodes:
+            tile_class = tile.get("class", "")
+            if (
+                tile.get("clickable") != "true" or tile.get("enabled", "true") != "true"
+                or words(tile) or tile.get("resource-id") or tile.get("hint")
+                or not re.fullmatch(r"[A-Za-z0-9_.$]+", tile_class) or tile_class.startswith("XCUIElementType")
+                or is_input(tile) or _SWITCH_CLASS.search(tile_class)
+            ):
+                continue
+            inside = [node for node in tile.iter() if node is not tile]
+            kind = f'@class="{tile_class}" and @clickable="true"'
+            if any(words(node) for node in inside):
+                # A row holds its own words. A page or a list that can be tapped is not a row.
+                if any(
+                    node.get("clickable") == "true" or node.get("scrollable") == "true"
+                    or is_input(node) or node.get("class", "") in _SCROLLABLE_CLASSES
+                    or _SWITCH_CLASS.search(node.get("class", "")) for node in inside
+                ):
+                    continue
+                caption = next((node for node in inside if words(node)), None)
+                if caption is None or not is_caption(caption):
+                    continue
+                if any(_CHANGING_VALUE.search(words(node)) for node in inside):
+                    data_rows += 1
+                    if data_rows > 3:
+                        continue
+                captions[tile] = (
+                    re.sub(r"\s+", " ", words(caption)), f"//*[{kind} and .//*[{caption_path(caption)}]]",
+                )
+                used.add(caption)
+                continue
+            area = box(tile)
+            siblings = list(parents.get(tile, []))
+            if area is None or not siblings:
+                continue
+            left, top, right, bottom = area
+            below = []
+            for sibling in siblings:
+                place = box(sibling)
+                if (
+                    place and sibling not in used and is_caption(sibling)
+                    and left <= (place[0] + place[2]) / 2 <= right
+                    and top < place[1] <= bottom + (bottom - top) / 2
+                ):
+                    below.append((place[1], sibling))
+            if not below:
+                continue
+            caption = min(below, key=lambda item: item[0])[1]
+            at, own = siblings.index(caption), siblings.index(tile)
+            between = siblings[own:at] if own < at else siblings[at + 1:own + 1]
+            position = sum(
+                node.get("class") == tile_class and node.get("clickable") == "true" for node in between
+            )
+            axis = "preceding" if own < at else "following"
+            captions[tile] = (
+                re.sub(r"\s+", " ", words(caption)),
+                f"//*[{caption_path(caption)}]/{axis}-sibling::*[{kind}][{position}]",
+            )
+            used.add(caption)
+        return captions
+
+    @classmethod
     def mark_page_entries(cls, controls: list[DiscoveredControl]) -> list[DiscoveredControl]:
         """Let a crawl open the tiles and rows that lead to a page, and nothing that acts by itself.
 
@@ -1369,6 +1474,7 @@ class AutopilotDiscoveryService:
             cls._navigation_label(control.semantic_label) for control in controls
             if cls._is_transaction_navigation_entry(control.semantic_label)
         }
+        tappable = {cls._navigation_label(control.semantic_label) for control in controls if control.clickable}
         marked: list[DiscoveredControl] = []
         rows = 0
         openers: set[str] = set()
@@ -1384,7 +1490,10 @@ class AutopilotDiscoveryService:
                 continue
             if label in modules:
                 # One "Payments" on its own can be a heading or the button of a bill.
-                if len(modules) >= 2 and label not in _TRANSACTION_VERBS and control.locators:
+                if (
+                    len(modules) >= 2 and label not in _TRANSACTION_VERBS and control.locators
+                    and (control.clickable or label not in tappable)
+                ):
                     # Flutter reports clickable=false on the caption of a tile.
                     control = control.model_copy(update={"risk": "safe", "risk_reason": None, "clickable": True})
                 marked.append(control)
@@ -1398,7 +1507,7 @@ class AutopilotDiscoveryService:
                 marked.append(control)
                 continue
             update: dict[str, Any] = {"risk": "safe", "risk_reason": None}
-            if name != described.strip():
+            if name != described.strip() or name.endswith(("?", "\u061f")):
                 # Rows of data look alike, so a few of them stand for the list.
                 if '"' in name or name in openers or rows >= 3:
                     marked.append(control)
@@ -1428,6 +1537,22 @@ class AutopilotDiscoveryService:
         added = sum(
             new.risk != old.risk
             for before, after in zip(discovery.screens, screens) for old, new in zip(before.controls, after.controls)
+        )
+        # A caption that ignored the tap may belong to a tile that an older crawl left out.
+        led_nowhere = {
+            (edge.from_screen_id, edge.control_id) for edge in discovery.transitions
+            if edge.action == "tap" and edge.from_screen_id == edge.to_screen_id
+        }
+        added += sum(
+            (screen.screen_id, control.control_id) in led_nowhere
+            and cls._is_transaction_navigation_entry(control.semantic_label)
+            and not control.class_name.endswith(("Button", "ImageView"))
+            and not any(
+                other.control_id != control.control_id and other.clickable
+                and cls._navigation_label(other.semantic_label) == cls._navigation_label(control.semantic_label)
+                for other in screen.controls
+            )
+            for screen in screens for control in screen.controls
         )
         if not added:
             return discovery
@@ -3229,6 +3354,9 @@ class AutopilotDiscoveryService:
             opened_as = self._page_name_from(trigger_control) if not active_tabs and (
                 source_screen is not None and fp != source_screen.fingerprint
             ) else None
+            if opened_as and opened_as.endswith(("?", "\u061f")):
+                # The answer to a question belongs to the page that lists it.
+                opened_as = source_screen.page_label
             screen_number = next_screen_number
             screen_id = duplicate_screen_id or known_screen_id(package_name, activity_name, controls) or f"screen-{screen_number:03d}"
             if duplicate:

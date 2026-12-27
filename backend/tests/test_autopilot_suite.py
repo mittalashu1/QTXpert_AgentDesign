@@ -666,6 +666,65 @@ async def test_timed_out_suite_keeps_completed_cases(tmp_path, monkeypatch):
     assert events[0].is_set()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("progress", [True, False])
+async def test_a_slow_case_ends_its_phone_session_and_not_the_run(tmp_path, monkeypatch, progress):
+    apk = tmp_path / "demo.apk"
+    apk.write_bytes(b"synthetic test APK")
+    first = _test_ir([QTXIRStep(action="inspect_ui", description="Inspect the first screen")])
+    cases = [first.model_copy(update={"test_id": f"case-{number}"}) for number in range(4)]
+
+    async def value(result):
+        return result
+
+    async def close():
+        return None
+
+    prototype = SimpleNamespace(
+        load_job=lambda _id: value({"apk_path": str(apk), "target_kind": "android"}),
+        load_analysis=lambda _id: value(SimpleNamespace(package_name="com.qtx.demo", main_activity=".MainActivity")),
+        _stop_device_farm_session=lambda *_args: value(None),
+        _looks_like_connector_problem=lambda _exc: False,
+    )
+    service = AutopilotSuiteService(Settings(), prototype)
+    monkeypatch.setattr(
+        "app.services.autopilot_suite.AutopilotIRCompiler.compile_bundle",
+        lambda *_args, **_kwargs: SimpleNamespace(tests=cases),
+    )
+    monkeypatch.setattr(
+        "app.services.autopilot_suite.LocalAutopilotTransport.open",
+        lambda *_args: value(SimpleNamespace(close=close, interruption=None)),
+    )
+    sessions = []
+
+    def run(*args, on_case_complete, started_cases, **_kwargs):
+        ids = [test.test_id for test in args[4]]
+        sessions.append(ids)
+        if len(sessions) == 1:
+            # The first case passes, the second never comes back.
+            for test_id in ids[:2] if progress else ids[:1]:
+                started_cases.append(test_id)
+            if progress:
+                on_case_complete(AutopilotSuiteTestResult(test_id=ids[0], title="First", status="passed", evidence={}))
+            raise TimeoutError()
+        return [AutopilotSuiteTestResult(test_id=test_id, title=test_id, status="passed", evidence={}) for test_id in ids]
+
+    monkeypatch.setattr(service, "_run_sync", run)
+
+    result = await service.run(
+        "slow", AutopilotSuiteRequest(provider="local_runner", run_all_eligible=True), None, local_target=object(),
+    )
+
+    statuses = {item.test_id: item.status for item in result.tests}
+    if progress:
+        assert sessions == [["case-0", "case-1", "case-2", "case-3"], ["case-2", "case-3"]]
+        assert statuses == {"case-0": "passed", "case-1": "blocked", "case-2": "passed", "case-3": "passed"}
+        assert result.remaining_count == 0
+    else:
+        # A phone that finishes nothing is not asked again and again.
+        assert len(sessions) == 1 and set(statuses.values()) == {"blocked"}
+
+
 def test_suite_runner_supports_only_explicit_ir_allowlist():
     service = AutopilotSuiteService(Settings(), prototype=object())
     safe = _test_ir([
