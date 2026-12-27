@@ -1,6 +1,5 @@
 import { ChangeEvent, ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AxiosError } from "axios";
 import {
   Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Card,
   CardContent, Chip, Dialog, DialogActions, DialogContent, DialogTitle, Divider,
@@ -24,9 +23,11 @@ import Grid from "@mui/material/Grid2";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { requirementsApi, testCasesApi } from "@/services/api";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
+import { useUnsavedChanges } from "@/hooks/useUnsavedChanges";
+import { apiErrorMessage as serverErrorMessage } from "@/services/apiError";
 import PageHeader from "@/components/PageHeader";
 import RepositoryDocumentsPicker from "@/components/RepositoryDocumentsPicker";
-import { EXPORT_FORMATS, GenerationRun, GenerationRunSummary, TestCase } from "@/types/domain";
+import { GenerationRun, GenerationRunSummary, TestCase } from "@/types/domain";
 
 const ACTIVE_STATUSES = ["pending", "normalizing", "analyzing", "generating_scenarios", "generating_test_cases", "risk_analysis"];
 const PROGRESS: Record<string, number> = { pending: 5, normalizing: 15, analyzing: 35, generating_scenarios: 55, generating_test_cases: 75, risk_analysis: 90, completed: 100, failed: 100 };
@@ -35,6 +36,7 @@ const FILE_EXTENSIONS = ".pdf,.docx,.txt,.md,.json,.csv";
 // intentionally small; mobile packages use the larger Autopilot allowance.
 const DOCUMENT_MAX_UPLOAD_MB = 25;
 const MOBILE_PACKAGE_MAX_UPLOAD_MB = 300;
+const EXPORT_EXTENSIONS: Record<string, string> = { excel: "xlsx" };
 const LOCAL_CHAT_STORAGE_KEY = "qtxpert-saved-chats";
 const RUN_RAIL_RENDER_LIMIT = 100;
 const MAX_TITLE_WORDS = 20;
@@ -43,8 +45,7 @@ type InputSource = { id: string; label: string; description: string; kind: Sourc
 type RunRailEntry = GenerationRun | GenerationRunSummary;
 
 function apiErrorMessage(reason: unknown, fallback: string): string {
-  const detail = (reason as AxiosError<{ detail?: string }>)?.response?.data?.detail;
-  return detail || (reason instanceof Error ? reason.message : fallback);
+  return serverErrorMessage(reason, reason instanceof Error ? reason.message : fallback);
 }
 
 const SOURCES: InputSource[] = [
@@ -326,7 +327,11 @@ export default function GenerateTestCasesPage() {
   const [result, setResult] = useState<GenerationRun | null>(null);
   const [draftCases, setDraftCases] = useState<TestCase[]>([]);
   const [saved, setSaved] = useState(false);
+  const unsaved = useUnsavedChanges();
   const [localPreview, setLocalPreview] = useState(false);
+  // The run in the address that was already opened. The address updates after the page
+  // state, so without this a run that was just closed or replaced would open again.
+  const handledRunId = useRef<string | null>(null);
   const [openingRunId, setOpeningRunId] = useState<string | null>(null);
   const [renamingRunId, setRenamingRunId] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -348,8 +353,9 @@ export default function GenerateTestCasesPage() {
   const run = liveRun ?? result;
   const isActive = Boolean(run && ACTIVE_STATUSES.includes(run.status));
   useEffect(() => {
-    if (liveRun?.test_cases?.length) { setDraftCases(liveRun.test_cases); setLocalPreview(false); }
-  }, [liveRun]);
+    // A refreshed copy of the run, for example after a rename, must not replace open edits.
+    if (liveRun?.test_cases?.length && !unsaved.isDirty()) { setDraftCases(liveRun.test_cases); setLocalPreview(false); }
+  }, [liveRun, unsaved.isDirty]);
   useEffect(() => {
     if (!liveRun || liveRun.id !== result?.id || ACTIVE_STATUSES.includes(liveRun.status)) return;
     void queryClient.invalidateQueries({
@@ -403,6 +409,8 @@ export default function GenerateTestCasesPage() {
   const exportMutation = useMutation({
     mutationFn: async (format: string) => {
       if (!run?.id) throw new Error("Generate a suite before exporting.");
+      const savedFirst = unsaved.isDirty() && !localPreview;
+      if (savedFirst) await saveMutation.mutateAsync();
       let blob: Blob;
       if (localPreview) {
         if (format === "json") blob = new Blob([JSON.stringify(draftCases, null, 2)], { type: "application/json" });
@@ -415,11 +423,11 @@ export default function GenerateTestCasesPage() {
         const response = await testCasesApi.export(run.id, format);
         blob = new Blob([response.data]);
       }
-      const info = EXPORT_FORMATS.find((item) => item.value === format);
-      const extension = localPreview && format === "excel" ? "csv" : (info?.value ?? format);
-      const url = window.URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = `qtxpert-${run.id.slice(0, 8)}-${extension}`; link.click(); window.URL.revokeObjectURL(url);
+      const extension = localPreview && format === "excel" ? "csv" : (EXPORT_EXTENSIONS[format] ?? format);
+      const url = window.URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = `qtxpert-${run.id.slice(0, 8)}.${extension}`; link.click(); window.URL.revokeObjectURL(url);
+      return savedFirst;
     },
-    onSuccess: (_, format) => setMessage(`Downloaded ${format.toUpperCase()} test cases.`),
+    onSuccess: (savedFirst, format) => setMessage(`${savedFirst ? "Saved your edits and downloaded" : "Downloaded"} ${format.toUpperCase()} test cases.`),
     onError: (reason) => setError(apiErrorMessage(reason, "Export failed.")),
   });
   const allowedExtensions = (source.accept ?? FILE_EXTENSIONS).split(",").map((extension) => extension.trim().toLowerCase());
@@ -467,6 +475,7 @@ export default function GenerateTestCasesPage() {
     return snapshot;
   };
   const exitRunView = () => {
+    unsaved.setDirty(false);
     setSearchParams({}, { replace: true });
     setResult(null);
     setDraftCases([]);
@@ -489,6 +498,7 @@ export default function GenerateTestCasesPage() {
   };
   const openRun = async (historyRun: RunRailEntry) => {
     setError(null);
+    unsaved.setDirty(false);
     setSearchParams({ run: historyRun.id }, { replace: true });
     if ("test_cases" in historyRun) {
       setResult(historyRun); setDraftCases(historyRun.test_cases ?? []); setLocalPreview(historyRun.id.startsWith("local-")); setSaved(historyRun.id.startsWith("local-"));
@@ -514,9 +524,14 @@ export default function GenerateTestCasesPage() {
     }
   };
   useEffect(() => {
-    if (!focusedRunId || run?.id === focusedRunId || openingRunId === focusedRunId) return;
+    if (handledRunId.current === focusedRunId) return;
+    if (!focusedRunId || run?.id === focusedRunId || openingRunId === focusedRunId) {
+      handledRunId.current = focusedRunId;
+      return;
+    }
     const target = allRuns.find((item) => item.id === focusedRunId);
     if (target) {
+      handledRunId.current = focusedRunId;
       void openRun(target);
       return;
     }
@@ -573,6 +588,7 @@ export default function GenerateTestCasesPage() {
       return testCasesApi.updateRun(run.id, draftCases).then((response) => response.data);
     },
     onSuccess: (updatedRun) => {
+      unsaved.setDirty(false);
       setResult(updatedRun);
       setDraftCases(updatedRun.test_cases ?? draftCases);
       setSaved(true);
@@ -588,7 +604,22 @@ export default function GenerateTestCasesPage() {
   const saveSuite = () => { if (run) saveMutation.mutate(); };
   const updateCase = (index: number, next: TestCase) => {
     setSaved(false);
+    unsaved.setDirty(true);
     setDraftCases((current) => current.map((item, idx) => idx === index ? next : item));
+  };
+
+  const selectRun = (historyRun: RunRailEntry) => {
+    if (historyRun.id === run?.id && unsaved.isDirty()) return;
+    unsaved.guard(() => { void openRun(historyRun); });
+  };
+  const saveAndLeave = async () => {
+    try {
+      await saveMutation.mutateAsync();
+      unsaved.leave();
+    } catch {
+      // The error is already on the page; stay so the edits are not lost.
+      unsaved.stay();
+    }
   };
 
   const testTypeOptions = useMemo(
@@ -618,11 +649,21 @@ export default function GenerateTestCasesPage() {
   const automationCandidateCount = draftCases.filter((testCase) => testCase.is_automation_candidate).length;
   const highRiskCount = draftCases.filter((testCase) => testCase.risk_level === "high" || ["critical", "blocker"].includes(testCase.severity)).length;
 
-  const workspace = (content: ReactNode) => <Stack direction={{ xs: "column", lg: "row" }} spacing={2} alignItems="flex-start"><RunRail runs={allRuns} activeId={run?.id} openingId={openingRunId} renamingId={renamingRunId} onSelect={openRun} onRename={renameRun} onDelete={deleteRun} onNew={startNewChat} /><Box sx={{ flex: 1, minWidth: 0, width: "100%" }}>{content}</Box></Stack>;
+  const workspace = (content: ReactNode) => <Stack direction={{ xs: "column", lg: "row" }} spacing={2} alignItems="flex-start"><RunRail runs={allRuns} activeId={run?.id} openingId={openingRunId} renamingId={renamingRunId} onSelect={selectRun} onRename={renameRun} onDelete={deleteRun} onNew={() => unsaved.guard(startNewChat)} /><Box sx={{ flex: 1, minWidth: 0, width: "100%" }}>{content}</Box>
+    <Dialog open={unsaved.pending} onClose={unsaved.stay} maxWidth="xs" fullWidth>
+      <DialogTitle>Save your changes?</DialogTitle>
+      <DialogContent><Typography>You edited test cases in this set and have not saved them. If you leave without saving, those edits are lost.</Typography></DialogContent>
+      <DialogActions>
+        <Button onClick={unsaved.stay} disabled={saveMutation.isPending}>Keep editing</Button>
+        <Button color="error" onClick={unsaved.leave} disabled={saveMutation.isPending}>Discard changes</Button>
+        <Button variant="contained" onClick={() => void saveAndLeave()} disabled={saveMutation.isPending}>{saveMutation.isPending ? "Saving…" : "Save and continue"}</Button>
+      </DialogActions>
+    </Dialog>
+  </Stack>;
 
   if (run) return workspace(<Stack spacing={2}>
     <Box>
-      <Button size="small" startIcon={<ArrowBackOutlinedIcon />} onClick={exitRunView} sx={{ mb: 1, px: 0, textTransform: "none" }}>Back to test design</Button>
+      <Button size="small" startIcon={<ArrowBackOutlinedIcon />} onClick={() => unsaved.guard(exitRunView)} sx={{ mb: 1, px: 0, textTransform: "none" }}>Back to test design</Button>
       <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ xs: "flex-start", md: "center" }} spacing={1.5}>
         <Box sx={{ minWidth: 0 }}>
           <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
@@ -634,7 +675,7 @@ export default function GenerateTestCasesPage() {
           {run.source_document_analysis_id && <Chip size="small" label="Document Intelligence baseline" variant="outlined" clickable onClick={() => navigate("/documents")} sx={{ mt: 1 }} />}
         </Box>
         <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
-          <Button startIcon={<RefreshOutlinedIcon />} onClick={() => setResult(null)}>Edit inputs</Button>
+          <Button startIcon={<RefreshOutlinedIcon />} onClick={() => unsaved.guard(() => setResult(null))}>Edit inputs</Button>
           {run.status === "completed" && !localPreview && <Button variant="outlined" onClick={() => navigate(`/execution?design=${encodeURIComponent(run.id)}`)}>Open in Test Execution</Button>}
           <Button startIcon={<SaveOutlinedIcon />} variant={saved ? "outlined" : "contained"} onClick={saveSuite} disabled={saveMutation.isPending || (run.status !== "completed" && !localPreview)}>{saveMutation.isPending ? "Saving…" : saved ? "Saved" : "Save suite"}</Button>
         </Stack>
@@ -644,7 +685,7 @@ export default function GenerateTestCasesPage() {
     {isActive && <Alert severity="info">{draftCases.length ? `${draftCases.length} real test cases are ready to review below. Additional coverage is still generating.` : "Analyzing your inputs. The first completed test-case batch will appear here automatically."}</Alert>}
     {run.error_message && <Alert severity={run.status === "failed" ? "error" : "warning"}>{run.error_message}</Alert>}
     {(run.status === "completed" || localPreview) && <>
-      <Card variant="outlined"><CardContent><Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ xs: "flex-start", md: "center" }} spacing={1}><Box><Typography variant="h6">Review cases</Typography><Typography variant="body2" color="text.secondary">Edit grouped cases, export a copy, then save the design set.</Typography></Box><Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>{["excel", "csv", "json"].map((format) => <Button key={format} size="small" variant="outlined" startIcon={<DownloadOutlinedIcon />} onClick={() => exportMutation.mutate(format)} disabled={exportMutation.isPending}>{format === "excel" ? "Excel" : format.toUpperCase()}</Button>)}</Stack></Stack></CardContent></Card>
+      <Card variant="outlined"><CardContent><Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ xs: "flex-start", md: "center" }} spacing={1}><Box><Typography variant="h6">Review cases</Typography><Typography variant="body2" color="text.secondary">Edit grouped cases, then save the design set. Downloading saves your edits first.</Typography></Box><Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>{["excel", "csv", "json"].map((format) => <Button key={format} size="small" variant="outlined" startIcon={<DownloadOutlinedIcon />} onClick={() => exportMutation.mutate(format)} disabled={exportMutation.isPending}>{format === "excel" ? "Excel" : format.toUpperCase()}</Button>)}</Stack></Stack></CardContent></Card>
       <Grid container spacing={1.25}>
         {[["Total cases", draftCases.length, "Generated scenarios"], ["Automation candidates", automationCandidateCount, "Ready for execution review"], ["High-risk cases", highRiskCount, "Critical or blocker severity"], ["Coverage groups", testTypeOptions.length, "Functional areas represented"]].map(([label, value, helper]) => <Grid key={String(label)} size={{ xs: 6, sm: 3 }}><Card variant="outlined" sx={{ height: "100%" }}><CardContent sx={{ p: 1.5, "&:last-child": { pb: 1.5 } }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography variant="h5" sx={{ fontWeight: 800, mt: 0.35 }}>{value}</Typography><Typography variant="caption" color="text.secondary">{helper}</Typography></CardContent></Card></Grid>)}
       </Grid>

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useProjects } from "@/hooks/useProjects";
+import { requestLeave } from "@/services/leaveRequest";
 import { forgetProjectId, storedProjectId, storeProjectId } from "@/services/selectedProject";
 
 const PROJECT_EVENT = "qtxpert-project-changed";
@@ -39,13 +40,15 @@ export function useSelectedProject() {
 
   const selectProject = (projectId: string) => {
     if (!projectId || projectId === storedProjectId()) return;
-    storeProjectId(projectId);
-    // Local Test Design drafts are intentionally not shared across projects.
-    window.localStorage.removeItem("qtxpert-saved-chats");
-    window.dispatchEvent(new Event(PROJECT_EVENT));
-    // A project switch is a workspace switch. Reloading guarantees that every
-    // module, pending query and non-query local state is rebuilt for the new project.
-    window.location.reload();
+    requestLeave(() => {
+      storeProjectId(projectId);
+      // Local Test Design drafts are intentionally not shared across projects.
+      window.localStorage.removeItem("qtxpert-saved-chats");
+      window.dispatchEvent(new Event(PROJECT_EVENT));
+      // A project switch is a workspace switch. Reloading guarantees that every
+      // module, pending query and non-query local state is rebuilt for the new project.
+      window.location.reload();
+    });
   };
 
   const selectedProject = projects?.find((project) => project.id === selectedProjectId) ?? null;
