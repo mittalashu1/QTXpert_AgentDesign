@@ -15,7 +15,7 @@ const FAQ = [
   },
   {
     q: "What export formats are supported?",
-    a: "JSON, CSV, Excel, Markdown, and ready-to-import payloads for TestRail, Zephyr, Xray, and Azure DevOps Test Plans.",
+    a: "Excel, CSV and JSON. Open a design set in Test Design and use the download buttons above the cases. Most test management tools can import the Excel or CSV file.",
   },
   {
     q: "How are automation candidates identified?",
