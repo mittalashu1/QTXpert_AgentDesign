@@ -27,12 +27,17 @@ import { useThemeMode } from "@/contexts/ThemeModeContext";
 import ProjectSelector from "@/components/ProjectSelector";
 import { autopilotActivityApi, dashboardApi } from "@/services/api";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
+import { requestLeave } from "@/services/leaveRequest";
 import type { DashboardSummary } from "@/types/domain";
 import { qtxpertColors, qtxpertEffects } from "@/theme/theme";
 import { DesignModuleTheme, designTokens, isDesignModulePath } from "@/theme/designTheme";
 
-const drawerWidth = 224;
+const drawerWidth = 248;
 const compactDrawerWidth = 60;
+// The rail widens under the pointer, so a row must keep its height and place or
+// a click lands on the item above. Labels stay on one line for the same reason.
+const navRowHeight = 44;
+const navLabelProps = { fontWeight: 600, fontSize: 14, noWrap: true };
 const workspaceToolbarHeight = { xs: 96, sm: 56 };
 const COST_ADMIN_EMAIL = "admin@qtxpert.com";
 const navigation = [
@@ -210,6 +215,7 @@ export default function AppLayout() {
   };
 
   const navSx = {
+    height: navRowHeight,
     borderRadius: 1.5,
     mb: 0.5,
     position: "relative",
@@ -385,7 +391,7 @@ export default function AppLayout() {
             <MenuItem onClick={() => { setProfileAnchorEl(null); navigate("/profile"); }}>Profile</MenuItem>
             {user?.role === "admin" && <MenuItem onClick={() => { setProfileAnchorEl(null); navigate("/administration/users"); }}>Administration</MenuItem>}
             <Divider />
-            <MenuItem onClick={() => { setProfileAnchorEl(null); logout(); navigate("/login"); }}>Sign out</MenuItem>
+            <MenuItem onClick={() => { setProfileAnchorEl(null); requestLeave(() => { logout(); navigate("/login"); }); }}>Sign out</MenuItem>
           </Menu>
         </Toolbar>
       </AppBar>
@@ -432,34 +438,34 @@ export default function AppLayout() {
                 title={!navExpanded ? item.label : undefined} onClick={() => setMobileNavOpen(false)}
                 sx={{ ...navSx, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
                 <ListItemIcon sx={{ minWidth: navExpanded ? 38 : "auto", color: "text.secondary", justifyContent: "center" }}>{item.icon}</ListItemIcon>
-                {navExpanded && <ListItemText primary={item.label} primaryTypographyProps={{ fontWeight: 600, fontSize: 14 }} />}
+                {navExpanded && <ListItemText primary={item.label} primaryTypographyProps={navLabelProps} />}
               </ListItemButton>
             ))}
-            <ListItemButton onClick={() => setTestDataOpen((open) => !open)} title={!navExpanded ? "Repositories" : undefined} sx={{ borderRadius: 1.5, mb: 0.5, bgcolor: location.pathname.startsWith("/test-data") ? (isDesignModule ? designColors.primarySoft : "action.selected") : undefined, color: location.pathname.startsWith("/test-data") ? (isDesignModule ? designColors.primary : "primary.main") : undefined, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
+            {/* Before Repositories: that group opens with the rail and moves what follows it. */}
+            {canViewCosts &&
+              <ListItemButton component={NavLink} to="/cost-center" title={!navExpanded ? "Cost Center" : undefined}
+                onClick={() => setMobileNavOpen(false)} sx={{ ...navSx, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
+                <ListItemIcon sx={{ minWidth: navExpanded ? 38 : "auto", color: "text.secondary", justifyContent: "center" }}><AccountBalanceWalletOutlinedIcon /></ListItemIcon>
+                {navExpanded && <ListItemText primary="Cost Center" primaryTypographyProps={navLabelProps} />}
+              </ListItemButton>
+            }
+            <ListItemButton onClick={() => setTestDataOpen((open) => !open)} title={!navExpanded ? "Repositories" : undefined} sx={{ height: navRowHeight, borderRadius: 1.5, mb: 0.5, bgcolor: location.pathname.startsWith("/test-data") ? (isDesignModule ? designColors.primarySoft : "action.selected") : undefined, color: location.pathname.startsWith("/test-data") ? (isDesignModule ? designColors.primary : "primary.main") : undefined, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
               <ListItemIcon sx={{ minWidth: navExpanded ? 38 : "auto", color: "text.secondary", justifyContent: "center" }}><StorageOutlinedIcon /></ListItemIcon>
-              {navExpanded && <ListItemText primary="Repositories" primaryTypographyProps={{ fontWeight: 600, fontSize: 14 }} />}
+              {navExpanded && <ListItemText primary="Repositories" primaryTypographyProps={navLabelProps} />}
               {navExpanded && (testDataOpen ? <ExpandLessIcon fontSize="small" /> : <ExpandMoreIcon fontSize="small" />)}
             </ListItemButton>
             <Collapse in={testDataOpen && navExpanded} timeout="auto" unmountOnExit>
               <List disablePadding>
                 <ListItemButton component={NavLink} to="/test-data/uploads" onClick={() => setMobileNavOpen(false)} sx={{ ...navSx, pl: 4.6 }}>
                   <ListItemIcon sx={{ minWidth: 34, color: "text.secondary" }}><CloudUploadOutlinedIcon fontSize="small" /></ListItemIcon>
-                  <ListItemText primary="Test data" primaryTypographyProps={{ fontWeight: 600, fontSize: 14 }} />
+                  <ListItemText primary="Test data" primaryTypographyProps={navLabelProps} />
                 </ListItemButton>
                 <ListItemButton component={NavLink} to="/test-data/documents" onClick={() => setMobileNavOpen(false)} sx={{ ...navSx, pl: 4.6 }}>
                   <ListItemIcon sx={{ minWidth: 34, color: "text.secondary" }}><DescriptionOutlinedIcon fontSize="small" /></ListItemIcon>
-                  <ListItemText primary="Documents" primaryTypographyProps={{ fontWeight: 600, fontSize: 14 }} />
+                  <ListItemText primary="Documents" primaryTypographyProps={navLabelProps} />
                 </ListItemButton>
               </List>
             </Collapse>
-            {canViewCosts && <>
-              <Divider sx={{ my: 1.25 }} />
-              <ListItemButton component={NavLink} to="/cost-center" title={!navExpanded ? "Cost Center" : undefined}
-                onClick={() => setMobileNavOpen(false)} sx={{ ...navSx, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
-                <ListItemIcon sx={{ minWidth: navExpanded ? 38 : "auto", color: "text.secondary", justifyContent: "center" }}><AccountBalanceWalletOutlinedIcon /></ListItemIcon>
-                {navExpanded && <ListItemText primary="Cost Center" primaryTypographyProps={{ fontWeight: 600, fontSize: 14 }} />}
-              </ListItemButton>
-            </>}
           </List>
         </Box>
       </Drawer>

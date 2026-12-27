@@ -2,6 +2,9 @@ import { useState } from "react";
 import { Alert, Avatar, Button, Card, CardContent, Chip, Stack, TextField, Typography } from "@mui/material";
 import { useAuth } from "@/contexts/AuthContext";
 import { authApi } from "@/services/api";
+import { apiErrorMessage } from "@/services/apiError";
+
+const MIN_PASSWORD_LENGTH = 12;
 
 export default function ProfilePage() {
   const { user } = useAuth();
@@ -37,10 +40,10 @@ export default function ProfilePage() {
           <Stack spacing={2}>
             {message && <Alert severity={message.startsWith("Password changed") ? "success" : "error"}>{message}</Alert>}
             <TextField label="Current password" type="password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} />
-            <TextField label="New password" type="password" helperText="At least 12 characters" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
-            <Button variant="contained" onClick={async () => {
+            <TextField label="New password" type="password" helperText={`At least ${MIN_PASSWORD_LENGTH} characters`} error={newPassword.length > 0 && newPassword.length < MIN_PASSWORD_LENGTH} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+            <Button variant="contained" disabled={!currentPassword || newPassword.length < MIN_PASSWORD_LENGTH} onClick={async () => {
               try { await authApi.changePassword(currentPassword, newPassword); setCurrentPassword(""); setNewPassword(""); setMessage("Password changed. Please sign in again."); }
-              catch (e) { setMessage((e as { response?: { data?: { detail?: string } } }).response?.data?.detail || "Unable to change password."); }
+              catch (e) { setMessage(apiErrorMessage(e, "Unable to change password.")); }
             }}>Change password</Button>
           </Stack>
         </CardContent>
