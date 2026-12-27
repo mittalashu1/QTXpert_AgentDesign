@@ -329,6 +329,9 @@ export default function GenerateTestCasesPage() {
   const [saved, setSaved] = useState(false);
   const unsaved = useUnsavedChanges();
   const [localPreview, setLocalPreview] = useState(false);
+  // The run in the address that was already opened. The address updates after the page
+  // state, so without this a run that was just closed or replaced would open again.
+  const handledRunId = useRef<string | null>(null);
   const [openingRunId, setOpeningRunId] = useState<string | null>(null);
   const [renamingRunId, setRenamingRunId] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -521,9 +524,14 @@ export default function GenerateTestCasesPage() {
     }
   };
   useEffect(() => {
-    if (!focusedRunId || run?.id === focusedRunId || openingRunId === focusedRunId) return;
+    if (handledRunId.current === focusedRunId) return;
+    if (!focusedRunId || run?.id === focusedRunId || openingRunId === focusedRunId) {
+      handledRunId.current = focusedRunId;
+      return;
+    }
     const target = allRuns.find((item) => item.id === focusedRunId);
     if (target) {
+      handledRunId.current = focusedRunId;
       void openRun(target);
       return;
     }
