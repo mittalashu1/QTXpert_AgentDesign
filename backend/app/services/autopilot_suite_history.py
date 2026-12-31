@@ -137,7 +137,8 @@ async def latest_case_outcomes(
     iteration = AutopilotSuiteIteration
     if current_case_ids.difference(outcomes):
         query = (
-            select(iteration.result["tests"])
+            # The whole result: Postgres reads one field only from fully valid text.
+            select(iteration.result)
             .where(iteration.job_id == latest.job_id, iteration.status.in_([
                 "completed", "failed", "stopped", "waiting_for_input",
             ]))
@@ -145,8 +146,8 @@ async def latest_case_outcomes(
         )
         rows = await db.stream_scalars(query.execution_options(yield_per=10))
         try:
-            async for tests in rows:
-                for case in tests or []:
+            async for result in rows:
+                for case in (result or {}).get("tests") or []:
                     case_id = case.get("test_id")
                     if case_id in current_case_ids and case_id not in outcomes:
                         outcomes[case_id] = AutopilotSuiteTestResult.model_validate(case)

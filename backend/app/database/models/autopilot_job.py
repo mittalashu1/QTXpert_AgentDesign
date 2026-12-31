@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, false
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, cast, false, func
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, column_property, defer, mapped_column, undefer
 
@@ -101,8 +101,20 @@ class AutopilotJob(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
 
 
+def saved_analysis_text(analysis, field: str):
+    """SQL for one plain text field of a saved analysis.
+
+    Reading the field as JSON makes Postgres check the whole document. One null
+    character or half an emoji from a tested app then fails the query for every
+    job in the list, so match the field in the stored text instead.
+    """
+    return func.substring(cast(analysis, Text), f'"{field}"\\s*:\\s*"([^"\\\\]*)"')
+
+
 # The hash of the analysed file, readable without loading the whole analysis.
-AutopilotJob.analysis_sha256 = column_property(AutopilotJob.__table__.c.analysis["sha256"].as_string(), deferred=True)
+AutopilotJob.analysis_sha256 = column_property(
+    saved_analysis_text(AutopilotJob.__table__.c.analysis, "sha256"), deferred=True,
+)
 
 
 def saved_analysis_sha(job: object) -> Optional[str]:

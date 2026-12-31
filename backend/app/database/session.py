@@ -6,7 +6,9 @@ while rolling back or closing must not replace the original HTTP/database
 error with an unhandled exception from FastAPI's dependency finalizer.
 """
 import asyncio
+import json
 import logging
+import re
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
@@ -51,6 +53,24 @@ class Base(DeclarativeBase):
     """Declarative base shared by all ORM models."""
 
 
+_JSON_ESCAPE = re.compile(
+    r"\\\\|\\ud[89ab][0-9a-f]{2}\\ud[c-f][0-9a-f]{2}|(\\u0000|\\ud[89a-f][0-9a-f]{2})"
+)
+
+
+def dump_json(value: object) -> str:
+    """Write JSON that Postgres can also read field by field.
+
+    Postgres stores a null character or half an emoji in a JSON column, but
+    then refuses every query that reads one field of that document. Text from
+    a tested app can hold both, so they become the replacement character.
+    """
+    text = json.dumps(value)
+    if "\\u0000" not in text and "\\ud" not in text:
+        return text
+    return _JSON_ESCAPE.sub(lambda match: "\\ufffd" if match.group(1) else match.group(0), text)
+
+
 def _build_engine() -> AsyncEngine:
     return create_async_engine(
         settings.POSTGRES_URL,
@@ -64,6 +84,7 @@ def _build_engine() -> AsyncEngine:
             "command_timeout": settings.DB_COMMAND_TIMEOUT_SECONDS,
         },
         pool_pre_ping=True,
+        json_serializer=dump_json,
         future=True,
     )
 
