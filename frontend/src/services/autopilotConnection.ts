@@ -11,8 +11,14 @@ function wait(milliseconds: number) {
   return new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
 }
 
-export async function readAutopilotWithRetry<T>(read: () => Promise<T>, onRetry?: () => void): Promise<T> {
-  const delays = [1000, 2500, 5000];
+const READ_DELAYS = [1000, 2500, 5000];
+// A server that restarts needs about a minute. Nothing was started yet, so
+// the reads before a run can wait for it.
+export const START_READ_DELAYS = [...READ_DELAYS, 10_000, 20_000, 30_000];
+
+export async function readAutopilotWithRetry<T>(
+  read: () => Promise<T>, onRetry?: () => void, delays: number[] = READ_DELAYS,
+): Promise<T> {
   for (const delay of delays) {
     try {
       return await read();

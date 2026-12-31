@@ -25,7 +25,7 @@ import { apiClient } from "@/services/apiClient";
 import { autopilotActivityApi, autopilotDefectsApi, documentIntelligenceApi, localRunnersApi, uploadsApi } from "@/services/api";
 import { startAutopilotAnalysis } from "@/services/autopilotStart";
 import {
-  AutopilotRequestUnconfirmed, isTemporaryAutopilotError, readAutopilotWithRetry, startAutopilotOperation,
+  AutopilotRequestUnconfirmed, isTemporaryAutopilotError, readAutopilotWithRetry, START_READ_DELAYS, startAutopilotOperation,
 } from "@/services/autopilotConnection";
 import type { UploadProgress } from "@/services/uploadRequest";
 import { AutopilotActivity, DocumentContext } from "@/types/domain";
@@ -1027,6 +1027,7 @@ function SuiteExecutionResults({
           {result.selected_count} cases selected · {Math.round(result.duration_seconds)} seconds
           {result.execution_counts && Object.keys(result.execution_counts).length > 0 && <>
             <br />{result.execution_counts.reused_sign_in_cases || 0} cases reused sign-in · {result.execution_counts.application_resets || 0} app resets
+            {(result.execution_counts.phone_sessions || 0) > 0 && ` · ${result.execution_counts.phone_sessions} phone sessions`}
           </>}
         </FieldHint>
       </Stack>
@@ -2833,8 +2834,8 @@ export default function AutopilotPage() {
       const [jobResponse, discoveryResponse] = await Promise.all([
         readAutopilotWithRetry(() => apiClient.get<AnalysisJob>(`/autopilot/jobs/${jobId}`, {
           params: { project_id: executingProjectId }, timeout: 15000,
-        }), reconnecting),
-        readAutopilotWithRetry(() => apiClient.get<Discovery | null>(`/autopilot/${jobId}/discovery`, { timeout: 15000 }), reconnecting),
+        }), reconnecting, START_READ_DELAYS),
+        readAutopilotWithRetry(() => apiClient.get<Discovery | null>(`/autopilot/${jobId}/discovery`, { timeout: 15000 }), reconnecting, START_READ_DELAYS),
       ]);
       if (activeProjectId.current !== executingProjectId) return;
       clearReconnecting("execution");
@@ -2844,8 +2845,12 @@ export default function AutopilotPage() {
       const latestDiscoveryReady = discoveryVerifiedForExecution(latestDiscovery);
       const phase = latestJob.phase || latestJob.analysis?.phase || "context_ready";
       const previousSuite = phase === "blocked" && selectedTarget.provider === "local_runner" && latestDiscoveryReady
-        ? (await apiClient.get<SuiteResult | null>(`/autopilot/${jobId}/suite`, { timeout: 15000 })).data
+        ? (await readAutopilotWithRetry(
+          () => apiClient.get<SuiteResult | null>(`/autopilot/${jobId}/suite`, { timeout: 15000 }), reconnecting, START_READ_DELAYS,
+        )).data
         : null;
+      if (activeProjectId.current !== executingProjectId) return;
+      clearReconnecting("execution");
       const retryingLocalSuite = previousSuite?.provider === "local_runner"
         && previousSuite.status === "blocked"
         && (Boolean(options.testIds?.length) || previousSuite.executed_count === 0);

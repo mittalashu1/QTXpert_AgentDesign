@@ -1511,6 +1511,68 @@ def test_a_page_without_a_way_back_restarts_the_app_once(monkeypatch, reason, re
     assert start.call_count == int(restarts)
 
 
+def _faq_page(screen_id, *labels, name="FAQs"):
+    return _observed_screen(screen_id, [
+        DiscoveredControl(
+            control_id=f"{screen_id}-{index}", semantic_label=label, content_description=label,
+            class_name="android.view.View", clickable=True, enabled=True, risk="safe",
+            locators=[DiscoveryLocator(strategy="accessibility_id", value=label, confidence=0.95)],
+        ) for index, label in enumerate(labels)
+    ]).model_copy(update={"page_label": name, "package_name": "com.qtx.demo"})
+
+
+def _faq_source(*labels):
+    nodes = "".join(
+        f'<node package="com.qtx.demo" class="android.view.View" content-desc="{label}" clickable="true" '
+        f'enabled="true" bounds="[0,{index * 90}][700,{index * 90 + 80}]" />' for index, label in enumerate(labels)
+    )
+    return f"<hierarchy>{nodes}</hierarchy>"
+
+
+def test_a_page_that_was_saved_twice_is_still_recognised(monkeypatch):
+    service = AutopilotSuiteService(Settings(), prototype=object())
+    questions = ["What is a credit card?", "How do I pay?", "Who can apply?", "Where is my card?"]
+    first = _faq_page("screen-010", *questions, "Answer about cards")
+    second = _faq_page("screen-012", *questions, "Answer about payments")
+    other = _faq_page("screen-020", "Pay a bill", "Top up", name="Payments")
+    discovery = _navigation_discovery().model_copy(update={"screens": [first, second, other], "transitions": []})
+    driver = _Driver()
+    # The page is scrolled, and none of the answers is open.
+    driver.page_source = _faq_source(*questions[1:])
+    found = service._identify_discovered_screen(driver, discovery, "com.qtx.demo")
+    assert found is not None and found.page_label == "FAQs"
+
+    monkeypatch.setattr(service, "_step_locator_available", lambda *_args: True)
+    for screen in (first, second):
+        case = _test_ir([QTXIRStep(
+            action="assert_visible", description="Verify", target="How do I pay?", screen_id=screen.screen_id,
+            locator_strategy="accessibility_id", locator_value="How do I pay?", locator_confidence=0.95,
+        )])
+        assert service._prepare_test_screen(driver, case, discovery, "com.qtx.demo") == []
+
+
+def test_pages_with_one_name_and_other_content_are_not_copies():
+    left = _faq_page("screen-001", "Red shoe", "Price 10", "Add red shoe", name="Details")
+    right = _faq_page("screen-002", "Blue hat", "Price 20", "Add blue hat", name="Details")
+
+    assert not AutopilotSuiteService._saved_twice(left, right)
+
+
+@pytest.mark.parametrize("credential", [True, False])
+def test_a_page_that_the_map_cannot_place_is_kept_as_evidence(tmp_path, credential):
+    driver = _Driver()
+    driver.page_source = _faq_source("Something new") if not credential else (
+        '<hierarchy><node package="com.qtx.demo" class="android.widget.EditText" text="" content-desc="Password" '
+        'password="true" enabled="true" clickable="true" bounds="[0,0][700,80]" /></hierarchy>'
+    )
+    driver.get_screenshot_as_file = lambda path: bool(open(path, "wb").write(b"png"))
+
+    status = AutopilotSuiteService._keep_unplaced_page(driver, tmp_path, {})
+
+    assert status == ("suppressed_sensitive_input" if credential else None)
+    assert sorted(item.name for item in tmp_path.iterdir()) == ([] if credential else ["failure.png", "failure.xml"])
+
+
 def test_repair_live_route_does_not_back_out_after_an_unchanged_tap(monkeypatch):
     service = AutopilotSuiteService(Settings(), prototype=object())
     discovery = _navigation_discovery()
