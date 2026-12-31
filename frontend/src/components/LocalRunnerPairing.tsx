@@ -61,6 +61,9 @@ export default function LocalRunnerPairing({ projectId, projectName }: { project
             <Button size="small" onClick={() => void copy()} sx={{ alignSelf: "flex-start" }}>Copy pairing command</Button>
             {copyStatus && <Typography role="status" variant="body2">{copyStatus}</Typography>}
             <Typography variant="body2">
+              If this laptop already runs another project, add <code>--profile NAME</code> before <code>pair</code> and before <code>run</code>.
+            </Typography>
+            <Typography variant="body2">
               Then run <code>{LOCAL_RUNNER_START_COMMAND}</code> and refresh the Android device list.
             </Typography>
           </> : enrollment.isError && <Alert severity="error">Could not create a pairing command. Try again.</Alert>}

@@ -32,6 +32,7 @@ from app.schemas.autopilot import (
     QTXTestIR,
     RuntimePromptObservation,
 )
+from app.services.android_security import android_security_findings
 from app.services.autopilot import AutopilotPrototypeService
 from app.services.autopilot_stop import check_stop_requested, stop_requested as operator_stop_requested
 from app.services.appium_compat import (
@@ -1228,6 +1229,7 @@ class AutopilotSuiteService:
             "debuggable": analysis.debuggable,
             "permissions": sorted(set(analysis.permissions or [])),
             "components": list(analysis.manifest_components or []),
+            "security_settings": analysis.security_settings,
         }
         if analysis.target_kind != "android":
             status = "blocked"
@@ -1246,7 +1248,10 @@ class AutopilotSuiteService:
             if analysis.debuggable:
                 findings.append("android:debuggable is true")
             if test.test_id != "QT-AUTO-SEC-DEBUG":
+                findings.extend(android_security_findings(analysis.security_settings))
                 for component in metadata["components"]:
+                    if component.get("name") == analysis.main_activity:
+                        continue  # The home screen must be able to open the app.
                     exported = component.get("exported")
                     exported = exported is True or str(exported).casefold() == "true"
                     if exported and not component.get("permission"):

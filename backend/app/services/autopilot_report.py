@@ -23,6 +23,7 @@ from app.schemas.autopilot import (
     AutopilotSuiteResult,
     AutopilotTestAuditReport,
 )
+from app.services.android_security import android_security_findings
 from app.services.autopilot_scope import requested_journey_names
 
 
@@ -334,10 +335,15 @@ def _nonfunctional_checks(analysis: AutopilotAnalysis, discovery: Optional[Autop
     platform = str(analysis.target_kind or analysis.platform or "android")
     platform_label = {"android": "Android", "ios": "iOS", "web": "Web"}.get(platform, platform.title())
     artifact_label = "APK manifest" if platform == "android" else "IPA metadata" if platform == "ios" else "website surface"
-    security_status = "fail" if platform == "android" and analysis.debuggable is True else "pending"
+    weak_settings = android_security_findings(analysis.security_settings) if platform == "android" else []
+    security_status = (
+        "fail" if platform == "android" and analysis.debuggable is True else "warning" if weak_settings else "pending"
+    )
     security_summary = (
         "The APK is marked debuggable; this is a release blocker unless an approved exception exists."
         if analysis.debuggable is True
+        else f"{'. '.join(weak_settings)}. Dynamic security testing has not been done."
+        if weak_settings
         else f"{artifact_label} was inventoried; dynamic penetration, encryption and secret-storage verification are not proven by static analysis."
     )
     footprint_evidence = (
@@ -372,8 +378,8 @@ def _nonfunctional_checks(analysis: AutopilotAnalysis, discovery: Optional[Autop
             title="Security guardrails and package posture",
             status=security_status,
             summary=security_summary,
-            dependency="Dynamic security evidence is required." if security_status == "pending" else None,
-            evidence=[f"Static {artifact_label} inspection"] + (["Debuggable flag is true"] if analysis.debuggable is True else []),
+            dependency="Dynamic security evidence is required." if security_status != "fail" else None,
+            evidence=[f"Static {artifact_label} inspection"] + (["Debuggable flag is true"] if analysis.debuggable is True else []) + weak_settings,
             recommendation="Run approved dynamic security testing and verify TLS, key storage, logging redaction and least-privilege permissions.",
         ),
     ]
@@ -475,6 +481,19 @@ def build_test_audit_report(
                 impact="critical",
                 evidence="APK manifest reports android:debuggable=true.",
                 mitigation="Produce a signed release artifact with debuggable disabled or record an approved exception.",
+            )
+        )
+    weak_settings = android_security_findings(analysis.security_settings)
+    if weak_settings:
+        risks.append(
+            AutopilotReportRisk(
+                risk_id="R-AUTO-008",
+                title="Weak Android security settings",
+                severity="high",
+                likelihood="medium",
+                impact="high",
+                evidence=". ".join(weak_settings) + ".",
+                mitigation="Allow only https, trust only the system certificates in release builds, and limit what Android backs up.",
             )
         )
     if metrics.executed_test_cases is None:

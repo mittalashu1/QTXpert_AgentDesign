@@ -1463,6 +1463,7 @@ async def _refresh_mobile_analysis_identity(
     if metadata.get("manifest_metadata_complete") and not analysis.manifest_metadata_complete:
         updates["manifest_metadata_complete"] = True
         updates["manifest_components"] = metadata.get("manifest_components", [])
+        updates["security_settings"] = metadata.get("security_settings")
         # A previously stored large-APK analysis may have only launch
         # identity. Replace those manifest-derived fields with facts from the
         # bounded parser while keeping all generated tests and provenance.

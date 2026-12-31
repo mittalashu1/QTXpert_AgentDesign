@@ -30,6 +30,12 @@ import PageHeader from "@/components/PageHeader";
 import RepositoryDocumentsPicker from "@/components/RepositoryDocumentsPicker";
 import { GenerationRun, GenerationRunSummary, TestCase } from "@/types/domain";
 
+/** Shown only when the source had numbered requirements to check against. */
+function requirementCoverageText(run: Pick<GenerationRun, "risk_analysis">): string {
+  const coverage = run.risk_analysis?.requirement_coverage as { total: number; covered: string[] } | undefined;
+  return coverage?.total ? `, ${coverage.covered.length} of ${coverage.total} requirements covered` : "";
+}
+
 const ACTIVE_STATUSES = ["pending", "normalizing", "analyzing", "generating_scenarios", "generating_test_cases", "risk_analysis"];
 const PROGRESS: Record<string, number> = { pending: 5, normalizing: 15, analyzing: 35, generating_scenarios: 55, generating_test_cases: 75, risk_analysis: 90, completed: 100, failed: 100 };
 const FILE_EXTENSIONS = ".pdf,.docx,.txt,.md,.json,.csv";
@@ -698,7 +704,7 @@ export default function GenerateTestCasesPage() {
             <Chip size="small" label={run.status.replaceAll("_", " ")} color={run.status === "completed" ? "success" : run.status === "failed" ? "error" : "info"} variant="outlined" />
           </Stack>
           <Typography variant="h5" sx={{ mt: .25, fontWeight: 800, overflow: "hidden", textOverflow: "ellipsis", display: "-webkit-box", WebkitBoxOrient: "vertical", WebkitLineClamp: 2 }}>{runTitle(run)}</Typography>
-          <Typography color="text.secondary" sx={{ mt: .35 }}>{run.status === "completed" ? `${draftCases.length} editable test cases` : draftCases.length ? `${draftCases.length} cases ready · more generating` : `Working: ${run.status.replaceAll("_", " ")}`}</Typography>
+          <Typography color="text.secondary" sx={{ mt: .35 }}>{run.status === "completed" ? `${draftCases.length} editable test cases${requirementCoverageText(run)}` : draftCases.length ? `${draftCases.length} cases ready · more generating` : `Working: ${run.status.replaceAll("_", " ")}`}</Typography>
           {run.source_document_analysis_id && <Chip size="small" label="Document Intelligence baseline" variant="outlined" clickable onClick={() => navigate("/documents")} sx={{ mt: 1 }} />}
         </Box>
         <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>

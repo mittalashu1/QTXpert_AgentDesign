@@ -35,6 +35,7 @@ from xml.etree import ElementTree
 LOG = logging.getLogger("qtxpert.local_runner")
 DEFAULT_APPIUM_URL = "http://127.0.0.1:4723"
 ANDROID_SERIAL_ENV = "QTXPERT_ANDROID_SERIAL"
+RUNNER_PROFILE_ENV = "QTXPERT_RUNNER_PROFILE"
 LEASE_HEARTBEAT_SECONDS = 25
 MAX_APK_BYTES = 1024 * 1024 * 1024
 APK_CHUNK_BYTES = 1024 * 1024
@@ -78,9 +79,18 @@ def _windows_protect(data: bytes, *, decrypt: bool) -> bytes:
         ctypes.windll.kernel32.LocalFree(output.pbData)
 
 
+def runner_profile() -> str:
+    """Name of the saved identity to use when one laptop serves several projects."""
+    profile = os.environ.get(RUNNER_PROFILE_ENV, "").strip().lower()
+    if profile and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", profile):
+        raise ValueError("Use letters, numbers, hyphens or underscores for --profile (40 characters at most)")
+    return profile
+
+
 def credential_path() -> Path:
     root = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-    return root / "QTXpert" / "local-runner.dpapi"
+    profile = runner_profile()
+    return root / "QTXpert" / (f"local-runner-{profile}.dpapi" if profile else "local-runner.dpapi")
 
 
 def save_credentials(credentials: dict[str, str]) -> Path:
@@ -213,9 +223,15 @@ def inspect_local_stack(appium_url: str = DEFAULT_APPIUM_URL) -> dict[str, Any]:
     return result
 
 
-def pair(api_url: str, enrollment_token: str, name: str, appium_url: str) -> Path:
+def pair(api_url: str, enrollment_token: str, name: str, appium_url: str, *, replace: bool = False) -> Path:
     import httpx
 
+    if not replace and credential_path().is_file():
+        # Checked before the one-time token is spent.
+        raise RuntimeError(
+            "This laptop is already paired with a project. To keep that pairing and add this project, run the "
+            "same command with --profile NAME before pair. To replace it, add --replace after pair."
+        )
     api_url = normalize_api_url(api_url)
     stack = inspect_local_stack(appium_url)
     if not stack["ready"]:
@@ -821,12 +837,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="QTXpert Windows Android runner (outbound HTTPS only)")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--device-serial", help="Use only this ADB device")
+    parser.add_argument("--profile", help="Saved identity to use, so one laptop can serve several projects")
     subparsers = parser.add_subparsers(dest="command", required=True)
     pair_parser = subparsers.add_parser("pair", help="Pair this Windows machine with a one-time QTXpert token")
     pair_parser.add_argument("--api-url", required=True, help="QTXpert API origin or /api/v1 URL")
     pair_parser.add_argument("--token", required=True, help="One-time token created in QTXpert Test Execution")
     pair_parser.add_argument("--name", default=f"{platform.node()} Android runner")
     pair_parser.add_argument("--appium-url", default=DEFAULT_APPIUM_URL)
+    pair_parser.add_argument("--replace", action="store_true", help="Replace the project saved under this profile")
     subparsers.add_parser("doctor", help="Check local Appium, Python client, and ADB device state")
     run_parser = subparsers.add_parser("run", help="Poll QTXpert and execute queued Android runs")
     run_parser.add_argument("--once", action="store_true", help="Claim at most one run and exit")
@@ -839,6 +857,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.device_serial:
         os.environ[ANDROID_SERIAL_ENV] = args.device_serial
+    if args.profile:
+        os.environ[RUNNER_PROFILE_ENV] = args.profile
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
@@ -849,7 +869,7 @@ def main() -> int:
             print(json.dumps(result, indent=2))
             return 0 if result["ready"] else 2
         if args.command == "pair":
-            saved = pair(args.api_url, args.token, args.name, args.appium_url)
+            saved = pair(args.api_url, args.token, args.name, args.appium_url, replace=args.replace)
             LOG.info("Pairing complete. Runner token is DPAPI-protected for this Windows user at %s", saved)
             return 0
         return run_agent(once=args.once, poll_seconds=args.poll_seconds, autopilot_apk=args.autopilot_apk)

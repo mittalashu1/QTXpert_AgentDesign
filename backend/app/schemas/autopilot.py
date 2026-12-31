@@ -474,6 +474,8 @@ class AutopilotAnalysis(BaseModel):
     # can run for large APKs too.
     manifest_metadata_complete: bool = False
     manifest_components: List[Dict[str, Any]] = Field(default_factory=list)
+    # Network and backup settings; None for analyses saved before they were read.
+    security_settings: Optional[Dict[str, Any]] = None
     file_count: int = 0
     size_bytes: int = 0
     sha256: str

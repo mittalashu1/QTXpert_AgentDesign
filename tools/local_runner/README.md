@@ -45,6 +45,12 @@ If both an emulator and a USB phone are attached, insert `--device-serial SERIAL
 before `pair` so QTXpert registers only the phone. Find the serial with
 `adb -d get-serialno`.
 
+To serve more than one project from the same laptop, give each extra project a
+profile name. Insert `--profile NAME` before `pair`, and use the same option
+before `run`. Without it, pairing a second project stops with a message instead
+of replacing the first one; add `--replace` after `pair` when you do want to
+replace it.
+
 Start the outbound worker in a terminal:
 
 ```powershell
@@ -56,6 +62,8 @@ To start the installed stack and runner in the background:
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools/local_runner/start.ps1
 ```
+
+Add `-Profile NAME` to start the runner of a project paired under that name.
 
 For a physical phone, connect one USB Android device, unlock it, allow USB debugging,
 and start with `-UsbDevice`. This selects the phone for the runner even if an
@@ -89,7 +97,8 @@ runner.
 
 ## Safety and boundaries
 
-- A runner is scoped to one QTXpert project; pair one runner per project.
+- A runner is scoped to one QTXpert project; pair one runner per project,
+  each under its own `--profile`.
 - Only `local_runner` mobile execution plans are leased to this agent.
 - APK bytes are streamed to a temporary directory, SHA-256 verified against
   repository metadata, and deleted after the run.
