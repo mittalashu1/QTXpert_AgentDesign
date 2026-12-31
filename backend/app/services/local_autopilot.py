@@ -23,6 +23,7 @@ from app.services.autopilot_input_store import _fernet
 BOOT_TIMEOUT = 400
 COMMAND_TIMEOUT = 150
 LEASE_IDLE_SECONDS = 250
+ANSWER_POLL_SECONDS = (0.15, 0.15, 0.25, 0.45)
 APK_SERIAL = re.compile(r"^[A-Za-z0-9._:-]{1,120}$")
 PACKAGE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$")
 
@@ -194,8 +195,11 @@ class LocalAutopilotTransport:
                     if attempt == 2:
                         raise LocalDeviceUnavailable("Database connectivity interrupted the Android command.") from None
                     await asyncio.sleep(0.5 * (attempt + 1))
+            polls = 0
             while True:
-                await asyncio.sleep(0.45)
+                # Most commands finish quickly; slow ones are checked less often.
+                await asyncio.sleep(ANSWER_POLL_SECONDS[min(polls, len(ANSWER_POLL_SECONDS) - 1)])
+                polls += 1
                 try:
                     response = await self._answer(command_id)
                 except (SQLAlchemyError, OSError, asyncio.TimeoutError):
