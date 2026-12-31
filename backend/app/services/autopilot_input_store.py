@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.database.models.autopilot_input import AutopilotInputRecord
-from app.database.models.autopilot_job import AutopilotJob
+from app.database.models.autopilot_job import AutopilotJob, saved_analysis_text
 from app.schemas.autopilot import (
     MAX_AUTOPILOT_INPUT_SUBMISSIONS,
     AutopilotInputDecision,
@@ -74,7 +74,7 @@ def _stored_value_scope(surface_key: str, reuse_for_job: Optional[AutopilotJob])
         package = str(analysis.get("package_name") or "")
         if not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+", package):
             return same_surface
-        same_app = AutopilotJob.analysis["package_name"].as_string() == package
+        same_app = saved_analysis_text(AutopilotJob.analysis, "package_name") == package
 
     app_jobs = select(AutopilotJob.job_id).where(
         AutopilotJob.owner_id == reuse_for_job.owner_id,

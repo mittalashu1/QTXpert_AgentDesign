@@ -1,5 +1,6 @@
 """Website discovery against awkward sites, with a real Chromium."""
 import asyncio
+import json
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -15,7 +16,8 @@ from sqlalchemy import select, update
 
 from app.api.routes import autopilot
 from app.config import Settings
-from app.database.models.autopilot_job import AutopilotJob, job_list_options, saved_analysis_sha
+from app.database.models.autopilot_job import AutopilotJob, job_list_options, saved_analysis_sha, saved_analysis_text
+from app.database.session import dump_json
 from app.schemas.autopilot import (
     AutopilotAnalysis, AutopilotDiscoveryRequest, AutopilotJobStatus, AutopilotSuiteRequest, AutopilotTest,
     QTXIRStep, QTXTestIR,
@@ -414,6 +416,35 @@ async def test_past_runs_are_listed_without_their_documents(world):
         opened = await db.scalar(query)
         assert opened is listed
         assert (opened.analysis["tests"], opened.discovery) == ([1], {"screens": []})
+
+
+async def test_one_unreadable_character_does_not_hide_the_past_runs(world):
+    # A tested app can show a null character or half an emoji.
+    odd = {"summary": "x\x00y \ud83d", "package_name": "com.shop.app", "sha256": "b" * 64}
+    async with world.sessions() as db:
+        jobs = [
+            AutopilotJob(
+                job_id=str(uuid4()), owner_id=world.user.id, project_id=world.project.id, filename="shop.apk",
+                analysis=analysis,
+            )
+            for analysis in (odd, None, {"sha256": "c" * 64})
+        ]
+        db.add_all(jobs)
+        await db.commit()
+        ids = [job.job_id for job in jobs]
+    async with world.sessions() as db:
+        query = select(AutopilotJob).where(AutopilotJob.job_id.in_(ids)).options(*job_list_options())
+        listed = {job.job_id: saved_analysis_sha(job) for job in await db.scalars(query)}
+        assert [listed[job_id] for job_id in ids] == ["b" * 64, None, "c" * 64]
+        same_app = saved_analysis_text(AutopilotJob.analysis, "package_name") == "com.shop.app"
+        found = await db.scalars(select(AutopilotJob.job_id).where(AutopilotJob.job_id.in_(ids), same_app))
+        assert list(found) == ids[:1]
+
+
+def test_saved_json_keeps_everything_that_postgres_can_read():
+    kept = {"text": 'A "quoted" \\u0000 path, \U0001f600 and \u0627'}
+    assert json.loads(dump_json(kept)) == kept
+    assert json.loads(dump_json({"text": "a\x00b\ud83d"})) == {"text": "a\ufffdb\ufffd"}
 
 
 async def test_a_run_reports_and_saves_its_cases_and_loads_a_page_once_for_those_that_only_look(crawl, dialog_shop, monkeypatch):
