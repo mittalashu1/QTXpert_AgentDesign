@@ -11,6 +11,7 @@ def with_execution_evidence(suite: AutopilotSuiteResult) -> AutopilotSuiteResult
         "sign_in_replays": 0,
         "reused_sign_in_cases": 0,
         "application_resets": 0,
+        "phone_sessions": 0,
     }
     cases = []
     for case in suite.tests:
@@ -25,6 +26,7 @@ def with_execution_evidence(suite: AutopilotSuiteResult) -> AutopilotSuiteResult
         counts["sign_in_replays"] += bool(replayed_sign_in)
         counts["reused_sign_in_cases"] += bool(evidence.get("authenticated_session_reused"))
         counts["application_resets"] += bool(evidence.get("application_reset"))
+        counts["phone_sessions"] += bool(evidence.get("phone_session_started"))
 
         submitted = any(action.get("transaction_submission_attempted") for action in actions)
         confirmed = False

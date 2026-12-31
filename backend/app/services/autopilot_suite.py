@@ -58,6 +58,12 @@ _LOGGER = logging.getLogger("qtxpert")
 _SIGN_IN_ATTEMPTS = 2
 
 
+# The phone shows a page that the saved map cannot place, or cannot leave.
+_LOST_ON_THE_MAP = (
+    "No safe, observed navigation path leads", "The app opened, but Autopilot could not match the current screen",
+)
+
+
 class SignInNotReached(ProviderLifecycleUnavailable):
     """The sign-in was sent, and the app did not open the screen that follows it."""
 
@@ -1719,7 +1725,8 @@ class AutopilotSuiteService:
                 evidence_dir = evidence_root / self._safe_name(test.test_id)
                 evidence_dir.mkdir(parents=True, exist_ok=True)
                 evidence: Dict[str, Any] = {}
-                setup_retry_evidence: dict[str, str] = {}
+                # The first case of a session, so that a run can count its phone sessions.
+                setup_retry_evidence: dict[str, Any] = {"phone_session_started": True} if test_index == 0 else {}
                 case_actions: list[dict[str, Any]] = []
                 setup_prompt_choices: list[dict[str, str]] = []
                 video_requested = self._is_video_case(test)
@@ -2089,6 +2096,10 @@ class AutopilotSuiteService:
                         screenshot_status = self._keep_sign_in_screenshot(driver, evidence_dir, input_values)
                         if screenshot_status:
                             evidence["screenshot_status"] = screenshot_status
+                    elif driver is not None and blocked_reason.startswith(_LOST_ON_THE_MAP):
+                        screenshot_status = self._keep_unplaced_page(driver, evidence_dir, input_values)
+                        if screenshot_status:
+                            evidence["screenshot_status"] = screenshot_status
                     status = "blocked"
                     error = blocked_reason
                     dependency = blocked_reason
@@ -2252,7 +2263,7 @@ class AutopilotSuiteService:
     def _prepare_local_case_with_retry(
         self, driver, package: str, activity: str | None,
         prepare: Callable[[], tuple[QTXTestIR, list[dict[str, str]]]],
-        retry_evidence: dict[str, str], stop_requested: Event | None,
+        retry_evidence: dict[str, Any], stop_requested: Event | None,
     ) -> tuple[QTXTestIR, list[dict[str, str]]]:
         """Retry navigation setup once if Android Home interrupted the case."""
         try:
@@ -2265,9 +2276,7 @@ class AutopilotSuiteService:
                 raise
             source = safe_page_source(driver)
             if not android_launcher_package(source):
-                if not str(exc).startswith((
-                    "No safe, observed navigation path leads", "The app opened, but Autopilot could not match the current screen",
-                )):
+                if not str(exc).startswith(_LOST_ON_THE_MAP):
                     raise
                 # The case before, or the crawl, can leave a message or a page
                 # open that has no recorded way back. Start the app afresh once.
@@ -2679,6 +2688,26 @@ class AutopilotSuiteService:
         return tokens
 
     @classmethod
+    def _saved_twice(cls, left, right) -> bool:
+        """Whether the crawl saved one page twice, for example with another question open."""
+        from app.services.autopilot_discovery import AutopilotDiscoveryService
+
+        name = cls._normalize_screen_text(left.page_label)
+        if not name or name != cls._normalize_screen_text(right.page_label):
+            return False
+        if (left.package_name or "", left.activity_name or "") != (right.package_name or "", right.activity_name or ""):
+            return False
+        if AutopilotDiscoveryService._active_tab_labels(left.controls) != AutopilotDiscoveryService._active_tab_labels(right.controls):
+            return False
+        if sorted(item.input_kind for item in left.controls if item.input_kind) != sorted(
+            item.input_kind for item in right.controls if item.input_kind
+        ):
+            return False
+        left_tokens, right_tokens = cls._screen_tokens(left), cls._screen_tokens(right)
+        smaller = min(len(left_tokens), len(right_tokens))
+        return bool(smaller) and len(left_tokens & right_tokens) / smaller >= 0.5
+
+    @classmethod
     def _screens_equivalent(cls, left, right) -> bool:
         """Return whether two provider states are the same replay surface.
 
@@ -2754,19 +2783,28 @@ class AutopilotSuiteService:
                 and cls._normalize_screen_text(screen.package_name) != current_package
             )
         ]
+        screen_tokens = {screen.screen_id: cls._screen_tokens(screen) for screen in eligible_screens}
         token_owners: dict[str, set[str]] = {}
-        for screen in eligible_screens:
-            for token in cls._screen_tokens(screen):
-                token_owners.setdefault(token, set()).add(screen.screen_id)
+        for screen_id, tokens in screen_tokens.items():
+            for token in tokens:
+                token_owners.setdefault(token, set()).add(screen_id)
+        # Two saved copies of one page do not compete with each other.
+        copies = {
+            screen.screen_id: {screen.screen_id} | {
+                other.screen_id for other in eligible_screens
+                if other is not screen and cls._saved_twice(screen, other)
+            }
+            for screen in eligible_screens
+        }
 
         ranked: list[tuple[int, float, int, object]] = []
         for screen in eligible_screens:
-            tokens = cls._screen_tokens(screen)
+            tokens = screen_tokens[screen.screen_id]
             if not tokens:
                 continue
             matches = sum(token in haystack for token in tokens)
             unique_matches = sum(
-                token in haystack and token_owners.get(token) == {screen.screen_id}
+                token in haystack and token_owners[token] <= copies[screen.screen_id]
                 for token in tokens
             )
             ranked.append((unique_matches, matches / len(tokens), matches, screen))
@@ -2775,6 +2813,7 @@ class AutopilotSuiteService:
             return None
 
         unique_matches, score, matches, best = ranked[0]
+        ranked = [ranked[0], *(item for item in ranked[1:] if item[3].screen_id not in copies[best.screen_id])]
         runner_up_unique_matches = ranked[1][0] if len(ranked) > 1 else 0
         package_matches = bool(
             current_package
@@ -3133,6 +3172,24 @@ class AutopilotSuiteService:
         except Exception:
             pass
         return "capture_unavailable"
+
+    @classmethod
+    def _keep_unplaced_page(cls, driver, evidence_dir: Path, input_values: Dict[str, str]) -> str | None:
+        """Keep the page that the saved map could not place, unless it shows sign-in data."""
+        from app.services.autopilot_discovery import AutopilotDiscoveryService
+
+        try:
+            source = safe_page_source(driver)
+            if any(control.input_kind == "credential" for control in AutopilotDiscoveryService.parse_controls(source)):
+                return "suppressed_sensitive_input"
+            status = cls._keep_sign_in_screenshot(driver, evidence_dir, input_values)
+            if status is None:
+                (evidence_dir / "failure.xml").write_text(
+                    AutopilotDiscoveryService._redact_page_source(source), encoding="utf-8",
+                )
+            return status
+        except Exception:
+            return "capture_unavailable"
 
     @staticmethod
     def _screen_setup_count(test: QTXTestIR) -> int:
@@ -3615,6 +3672,11 @@ class AutopilotSuiteService:
                     f"The observed equivalent screen {self._screen_reference(current)} was restored, but its "
                     "saved control locator is not visible. No test action was taken."
                 )
+            return []
+        if (
+            has_locator and self._saved_twice(current, target)
+            and self._step_locator_available(driver, entry_step, locator_map)
+        ):
             return []
 
         # A hosted mobile session may expose a sparse launch hierarchy before
