@@ -63,7 +63,7 @@ class LedgerExpectation(BaseModel):
 class AuthoredStep(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    action: Literal["navigate", "tap", "fill", "back", "assert_text", "assert_visible", "capture_reference"]
+    action: Literal["navigate", "tap", "fill", "back", "scroll", "assert_text", "assert_visible", "capture_reference"]
     locator: str | None = Field(default=None, min_length=1, max_length=700)
     strategy: Literal["css", "accessibility_id", "id", "xpath"] | None = None
     value: str | None = Field(default=None, min_length=1, max_length=1000)
@@ -97,6 +97,8 @@ class AuthoredAutomation(BaseModel):
         for step in self.steps:
             if step.action == "navigate" and self.target_kind != "web":
                 raise ValueError("A navigate step requires a web target.")
+            if step.action == "scroll" and self.target_kind == "web":
+                raise ValueError("A scroll step requires a mobile target.")
             if step.strategy and (step.strategy == "css") != (self.target_kind == "web"):
                 raise ValueError("The locator strategy must match the target platform.")
         captures = [step for step in self.steps if step.action == "capture_reference"]

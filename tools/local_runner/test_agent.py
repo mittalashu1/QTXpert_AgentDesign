@@ -382,6 +382,8 @@ class LocalRunnerProtocolTests(unittest.TestCase):
                 self.assertEqual(lifecycle_calls, [] if keep_app_state else [
                     call.terminate_app("com.example.app"), call.activate_app("com.example.app"),
                 ])
+                cleared = call.execute_script("mobile: clearApp", {"appId": "com.example.app"})
+                self.assertEqual(driver.method_calls.count(cleared), 0 if keep_app_state else 1)
 
     def test_fill_values_do_not_leak_into_error_report(self):
         self.assertEqual(_case_error(RuntimeError("request contained private-value"), ["fill id :: password :: private-value"]), "request contained [redacted input]")

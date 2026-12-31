@@ -2019,6 +2019,7 @@ class AutopilotSuiteService:
                         if is_local_android and package and not has_prompt_step:
                             case_to_execute, setup_navigation = self._prepare_local_case_with_retry(
                                 driver, package, activity_hint, prepare_navigation, setup_retry_evidence, stop_requested,
+                                first_run_only=not keep_app_state and self._starts_from_first_screen(test, discovery),
                             )
                         else:
                             case_to_execute, setup_navigation = prepare_navigation()
@@ -2265,12 +2266,49 @@ class AutopilotSuiteService:
         _LOGGER.info("autopilot_stage=reopen_from_android_launcher outcome=ready")
         return safe_page_source(driver)
 
+    @classmethod
+    def _starts_from_first_screen(cls, test: QTXTestIR, discovery: AutopilotDiscoveryResult | None) -> bool:
+        """Whether a first start of the app leads to the case's page without signing in."""
+        from app.services.autopilot_discovery import AutopilotDiscoveryService
+
+        if discovery is None or discovery.authenticated_surface_observed:
+            return False  # Clearing the data would end a sign-in that other cases share.
+        first = AutopilotDiscoveryService.select_entry_screen(discovery.screens)
+        target = next((step.screen_id for step in test.steps if step.screen_id), None)
+        return bool(
+            first is not None and target
+            and cls._safe_discovery_path(discovery, first.screen_id, target) is not None
+        )
+
     def _prepare_local_case_with_retry(
         self, driver, package: str, activity: str | None,
         prepare: Callable[[], tuple[QTXTestIR, list[dict[str, str]]]],
         retry_evidence: dict[str, Any], stop_requested: Event | None,
+        first_run_only: bool = False,
     ) -> tuple[QTXTestIR, list[dict[str, str]]]:
-        """Retry navigation setup once if Android Home interrupted the case."""
+        """Retry navigation setup if Android Home or a finished first run is in the way.
+
+        With ``first_run_only``, the page is on the saved route from the first screen
+        and the run started without app data, so clearing it again is allowed.
+        """
+        def prepare_again() -> tuple[QTXTestIR, list[dict[str, str]]]:
+            try:
+                return prepare()
+            except ProviderLifecycleUnavailable as again:
+                # An earlier case finished the welcome pages, and the app no
+                # longer shows them. Only a first start brings them back.
+                if (
+                    not first_run_only or not str(again).startswith(_LOST_ON_THE_MAP)
+                    or operator_stop_requested() or (stop_requested is not None and stop_requested.is_set())
+                ):
+                    raise
+                retry_evidence["setup_retry_reason"] = "app_data_cleared"
+                self._reset_prompt_case_state(driver, package, "android", allow_launch_after_revoke_failure=True)
+                self._activate_application(
+                    driver, package, activity, force_launch=True, preserve_known_system_prompt=True,
+                )
+                return prepare()
+
         try:
             return prepare()
         except ProviderLifecycleUnavailable as exc:
@@ -2289,12 +2327,12 @@ class AutopilotSuiteService:
                 self._activate_application(
                     driver, package, activity, force_launch=True, preserve_known_system_prompt=True,
                 )
-                return prepare()
+                return prepare_again()
             # No test action has been dispatched. Restarting setup here does
             # not replay a transaction or consume a second case outcome.
             retry_evidence["setup_retry_reason"] = "android_home"
             self._recover_local_app_foreground(driver, package, activity, source)
-            return prepare()
+            return prepare_again()
 
     @staticmethod
     def _reset_device_farm_prompt_state(

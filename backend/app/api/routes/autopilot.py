@@ -105,6 +105,7 @@ from app.services.autopilot import (
 from app.services.autopilot_discovery import AutopilotDiscoveryService
 from app.services.autopilot_web import _CRAWL_LOW_MEMORY, _CRAWL_TIME_LIMIT, AutopilotWebService
 from app.services.autopilot_context import default_context, get_profile, list_profiles
+from app.services.autopilot_handoff import prepared_steps
 from app.services.autopilot_ir import (
     AutopilotIRCompiler,
     bound_input_metadata,
@@ -4875,6 +4876,26 @@ def _autopilot_safe_case_metadata(
         return {"autopilot_job_id": job_id, "autopilot_test_id": test.id}
 
 
+async def _prepared_steps_for_cases(
+    service: AutopilotPrototypeService, db: AsyncSession, job: dict, job_id: str, user: User,
+    analysis: AutopilotAnalysis, selected_ids: set[str],
+) -> dict[str, dict]:
+    """Prepared steps for the approved cases whose controls Autopilot saw on the device."""
+    target_kind = str(job.get("target_kind") or "android")
+    if target_kind == "web":
+        return {}
+    record = await _safe_job_record(db, job_id, user.id)
+    discovery = _record_discovery(record, job)
+    if discovery is None:
+        return {}
+    setup = await _setup_with_input_metadata(db, record, job_id, analysis, discovery)
+    bundle = AutopilotIRCompiler().compile_bundle(analysis, discovery, setup)
+    prepared = {
+        test.test_id: prepared_steps(test, target_kind) for test in bundle.tests if test.test_id in selected_ids
+    }
+    return {test_id: automation for test_id, automation in prepared.items() if automation is not None}
+
+
 @router.post("/{job_id}/cases/approve", response_model=AutopilotCaseLibraryResult)
 async def approve_autopilot_cases(
     job_id: str,
@@ -4972,6 +4993,7 @@ async def approve_autopilot_cases(
     existing_by_key = {row.test_case_key: row for row in existing_rows}
     persisted_ids = []
     skipped_ids: list[str] = []
+    automation_by_id = await _prepared_steps_for_cases(service, db, job, job_id, user, analysis, selected_ids)
     reviews = dict(job.get("case_reviews") or {})
     for test_id in selected_ids:
         test = candidates[test_id]
@@ -4999,12 +5021,15 @@ async def approve_autopilot_cases(
                 post_conditions=post_conditions,
                 is_automation_candidate=bool(test.autonomous_candidate or test.autonomous),
                 automation_type="qtx-ir" if test.autonomous_candidate or test.autonomous else None,
+                automation=automation_by_id.get(test_id),
                 risk_level=RiskLevel(test.risk_level),
             )
             db.add(row)
             await db.flush()
             existing_by_key[key] = row
         else:
+            if row.automation is None:
+                row.automation = automation_by_id.get(test_id)
             skipped_ids.append(test_id)
         persisted_ids.append(row.id)
 

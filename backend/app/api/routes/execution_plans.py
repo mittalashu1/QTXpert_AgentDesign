@@ -181,7 +181,7 @@ def _unsupported_step(case: ExecutionPlanCase) -> str | None:
     for raw in case.steps or []:
         step = str(raw).strip()
         lower = step.lower()
-        if lower in {"launch", "launch app", "open app", "start app", "install and launch application", "back", "press back", "navigate back"}:
+        if lower in {"launch", "launch app", "launch application", "open app", "start app", "install and launch application", "back", "press back", "navigate back"}:
             continue
         if lower.startswith(_SUPPORTED_STEP_PREFIXES):
             # The compiler will provide the precise syntax error (for example,

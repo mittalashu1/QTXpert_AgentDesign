@@ -351,7 +351,7 @@ def compile_mobile_steps(steps: list[str]) -> list[tuple[str, str | None, str | 
     for raw in steps:
         step = str(raw).strip()
         lower = step.lower()
-        if lower in {"launch", "launch app", "open app", "start app", "install and launch application"}:
+        if lower in {"launch", "launch app", "launch application", "open app", "start app", "install and launch application"}:
             continue
         if lower in {"back", "press back", "navigate back"}:
             compiled.append(("back", None, None))
@@ -444,6 +444,22 @@ def _native_text_visible(source: str, expected: str) -> bool:
     )
 
 
+def _clear_app_data(driver, package: str, grant_permissions: bool) -> None:
+    """Give the next independent case a first start, as the first case had.
+
+    Without it, a case that begins on a welcome page fails after another case
+    finished the setup. A device that refuses keeps the earlier behaviour.
+    """
+    try:
+        driver.execute_script("mobile: clearApp", {"appId": package})
+        if grant_permissions:
+            driver.execute_script("mobile: changePermissions", {
+                "permissions": "all", "action": "grant", "appPackage": package,
+            })
+    except Exception as exc:
+        LOG.info("The app data was not fully reset between tests (%s)", type(exc).__name__)
+
+
 def execute_android_job(app_path: Path, job: dict[str, Any], appium_url: str, stop: threading.Event | None = None) -> dict[str, Any]:
     from appium import webdriver
     from appium.options.android import UiAutomator2Options
@@ -495,6 +511,8 @@ def execute_android_job(app_path: Path, job: dict[str, Any], appium_url: str, st
         "appium:uiautomator2ServerLaunchTimeout": 120_000,
         "appium:adbExecTimeout": 120_000,
         "appium:appWaitDuration": 120_000,
+        # An opening screen may hand over to the real first screen at once.
+        "appium:appWaitActivity": "*",
     }
     if job.get("platform_version"):
         capabilities["appium:platformVersion"] = str(job["platform_version"])
@@ -540,6 +558,7 @@ def execute_android_job(app_path: Path, job: dict[str, Any], appium_url: str, st
                     if not target_package:
                         raise ValueError("Appium did not identify the APK package needed to start this case independently.")
                     driver.terminate_app(target_package)
+                    _clear_app_data(driver, target_package, bool(job.get("auto_grant_permissions", True)))
                     if stop is not None and stop.is_set():
                         raise RuntimeError("Execution lease was revoked or lost; no further device actions are allowed")
                     driver.activate_app(target_package)
@@ -555,6 +574,14 @@ def execute_android_job(app_path: Path, job: dict[str, Any], appium_url: str, st
                     current_action = step["action"]
                     if current_action == "back":
                         driver.back()
+                        continue
+                    if current_action == "scroll":
+                        size = driver.get_window_size()
+                        driver.execute_script("mobile: scrollGesture", {
+                            "left": size["width"] // 10, "top": size["height"] // 5,
+                            "width": size["width"] * 8 // 10, "height": size["height"] * 3 // 5,
+                            "direction": "down", "percent": 0.75,
+                        })
                         continue
                     if current_action == "assert_text":
                         WebDriverWait(driver, 10).until(

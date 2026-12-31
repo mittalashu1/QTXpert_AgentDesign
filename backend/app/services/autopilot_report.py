@@ -7,6 +7,7 @@ claim, which keeps the release recommendation safe for regulated applications.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Iterable, Optional
 from uuid import UUID
@@ -30,6 +31,11 @@ from app.services.autopilot_scope import requested_journey_names
 def _contains(context: str, *terms: str) -> bool:
     value = context.lower()
     return any(term.lower() in value for term in terms)
+
+
+def _names_regulator(context: str) -> bool:
+    # Whole words only: "sca" is also inside "scan" and "scale".
+    return bool(re.search(r"\b(?:cbuae|sca)\b", context, re.IGNORECASE))
 
 
 def _unique(values: Iterable[str]) -> list[str]:
@@ -231,7 +237,7 @@ def _last_run_at(
 
 
 def _application_overview(analysis: AutopilotAnalysis, context: str) -> AutopilotApplicationOverview:
-    regulators = [name for name in ("CBUAE", "SCA") if _contains(context, name)]
+    regulators = [name for name in ("CBUAE", "SCA") if re.search(rf"\b{name}\b", context, re.IGNORECASE)]
     features: list[str] = []
     feature_terms = (
         ("UAE PASS authentication", ("uae pass", "uaepass")),
@@ -271,14 +277,48 @@ def _application_overview(analysis: AutopilotAnalysis, context: str) -> Autopilo
     )
 
 
-def _functional_checks(analysis: AutopilotAnalysis, context: str, has_runtime: bool) -> list[AutopilotReportCheck]:
+def _journey_checks(
+    analysis: AutopilotAnalysis, suite: Optional[AutopilotSuiteResult],
+) -> list[AutopilotReportCheck]:
+    """One line for each part of this app that the suite tested, worst result first."""
+    if suite is None:
+        return []
+    known = {test.id: test.journey for test in analysis.tests}
+    results: dict[str, list[str]] = {}
+    for test in suite.tests:
+        journey = test.journey or known.get(test.test_id) or test.bucket.replace("_", " ").capitalize()
+        results.setdefault(journey, []).append(test.status)
     checks: list[AutopilotReportCheck] = []
+    for index, (journey, statuses) in enumerate(results.items(), start=1):
+        counts = {name: statuses.count(name) for name in ("passed", "failed", "blocked", "skipped")}
+        status = (
+            "fail" if counts["failed"] else "warning" if counts["blocked"]
+            else "pass" if counts["passed"] else "not_assessed"
+        )
+        checks.append(AutopilotReportCheck(
+            key=f"journey_{index}", title=journey, status=status,
+            summary=", ".join(f"{count} {name}" for name, count in counts.items() if count) + ".",
+            evidence=["Autopilot test results"],
+            recommendation=None if status == "pass" else "Review the results that did not pass, then run them again.",
+        ))
+    order = {"fail": 0, "warning": 1, "not_assessed": 2, "pass": 3}
+    return sorted(checks, key=lambda check: order[check.status])
+
+
+def _functional_checks(
+    analysis: AutopilotAnalysis, context: str, has_runtime: bool, suite: Optional[AutopilotSuiteResult] = None,
+) -> list[AutopilotReportCheck]:
+    checks: list[AutopilotReportCheck] = _journey_checks(analysis, suite) if has_runtime else []
     areas = (
         ("onboarding", "Onboarding, UAE PASS and digital KYC", ("uae pass", "uaepass", "kyc", "onboarding")),
         ("portfolio", "Portfolio engine and risk profiling", ("portfolio", "risk profiling", "saver", "flex", "growth")),
         ("credit_card", "Investnation Credit Card integration", ("credit card", "credit limit")),
     )
-    for key, title, terms in areas:
+    # These areas belong to one product. Leave them out for every other app.
+    areas = tuple(area for area in areas if _contains(context, *area[2]))
+    if not has_runtime and not areas:
+        areas = (("core_journeys", "Core journeys", ()),)
+    for key, title, _terms in areas:
         if not has_runtime:
             checks.append(
                 AutopilotReportCheck(
@@ -292,21 +332,14 @@ def _functional_checks(analysis: AutopilotAnalysis, context: str, has_runtime: b
                 )
             )
             continue
-        described = _contains(context, *terms)
-        status = "warning" if described else "not_assessed"
-        summary = (
-            "The journey is in scope, but the latest runtime evidence did not prove it end to end."
-            if described
-            else "This journey is not described in the supplied context and cannot be inferred reliably from an APK alone."
-        )
         checks.append(
             AutopilotReportCheck(
                 key=key,
                 title=title,
-                status=status,
-                summary=summary,
-                evidence=["Business context supplied by the user"] if described else ["No supporting business context"],
-                recommendation="Provide non-production credentials, test data and backend/oracle assertions before release sign-off." if described else "Confirm whether this capability is in scope.",
+                status="warning",
+                summary="The journey is in scope, but the latest runtime evidence did not prove it end to end.",
+                evidence=["Business context supplied by the user"],
+                recommendation="Provide non-production credentials, test data and backend/oracle assertions before release sign-off.",
             )
         )
     return checks
@@ -386,6 +419,7 @@ def _nonfunctional_checks(analysis: AutopilotAnalysis, discovery: Optional[Autop
 
 
 def _compliance_checks(context: str, has_runtime: bool) -> list[AutopilotReportCheck]:
+    logging_title = f"{'CBUAE/SCA audit' if _names_regulator(context) else 'Audit'} logging and traceability"
     if not has_runtime:
         return [
             AutopilotReportCheck(
@@ -398,18 +432,18 @@ def _compliance_checks(context: str, has_runtime: bool) -> list[AutopilotReportC
                 recommendation="Will populate after the Autopilot run.",
             )
             for key, title in (
-                ("regulatory_logging", "CBUAE/SCA audit logging and traceability"),
+                ("regulatory_logging", logging_title),
                 ("data_residency", "Data residency and cross-border processing"),
             )
         ]
 
-    in_scope = _contains(context, "cbuae", "sca", "regulatory", "data residency")
+    in_scope = _names_regulator(context) or _contains(context, "regulatory", "data residency")
     status = "pending" if in_scope else "not_assessed"
     evidence = ["Regulatory scope is named in the supplied context"] if in_scope else ["No regulatory scope supplied"]
     return [
         AutopilotReportCheck(
             key="regulatory_logging",
-            title="CBUAE/SCA audit logging and traceability",
+            title=logging_title,
             status=status,
             summary="The APK cannot prove immutable audit logs, retention, clock synchronization, privileged-access review or regulator-ready traceability.",
             dependency="Backend audit logs and residency evidence are required." if status == "pending" else None,
@@ -423,7 +457,7 @@ def _compliance_checks(context: str, has_runtime: bool) -> list[AutopilotReportC
             summary="Data residency, processing locations, subprocessors and transfer controls require infrastructure and legal evidence outside the APK.",
             dependency="Backend audit logs and residency evidence are required." if status == "pending" else None,
             evidence=evidence,
-            recommendation="Document UAE residency requirements, hosting regions, cross-border transfer controls and deletion/retention behavior.",
+            recommendation="Document data residency requirements, hosting regions, cross-border transfer controls and deletion/retention behavior.",
         ),
     ]
 
@@ -464,7 +498,7 @@ def build_test_audit_report(
     # its pre-run placeholder state in that situation.
     has_runtime = bool(metrics.executed_test_cases) or bool(executions)
     last_run_at = _last_run_at(suite, executions)
-    functional = _functional_checks(analysis, context, has_runtime)
+    functional = _functional_checks(analysis, context, has_runtime, suite)
     nonfunctional = _nonfunctional_checks(analysis, discovery, has_runtime)
     compliance = _compliance_checks(context, has_runtime)
     reported_issues = _reported_issues(context) if has_runtime else []
@@ -546,7 +580,7 @@ def build_test_audit_report(
                 mitigation="Restore the test target or provide approved test data; do not count blocked cases as passes.",
             )
         )
-    if _contains(context, "cbuae", "sca", "data residency"):
+    if _names_regulator(context) or _contains(context, "data residency"):
         risks.append(
             AutopilotReportRisk(
                 risk_id="R-AUTO-005",
@@ -555,7 +589,7 @@ def build_test_audit_report(
                 likelihood="medium",
                 impact="critical",
                 status="pending_validation",
-                evidence="CBUAE/SCA scope is supplied, but audit-log and residency evidence are outside APK analysis.",
+                evidence="Regulatory scope is supplied, but audit-log and residency evidence are outside APK analysis.",
                 mitigation="Complete the compliance evidence pack and obtain Compliance/Legal sign-off before production release.",
             )
         )
