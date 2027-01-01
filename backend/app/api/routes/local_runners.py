@@ -1,4 +1,7 @@
-"""Outbound-only protocol for project-scoped local Android device runners.
+"""Outbound-only protocol for the laptops that run Android tests.
+
+A laptop belongs to one user and serves every project that user owns,
+including projects created after it was connected.
 
 The runner initiates every request over HTTPS. Appium is never exposed to the
 internet; the API sends bounded execution manifests and the runner downloads
@@ -22,7 +25,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -46,14 +49,20 @@ from app.services.upload_repository import UploadRepositoryService
 router = APIRouter(prefix="/local-runners", tags=["local-device-runners"])
 logger = logging.getLogger(__name__)
 LEASE_SECONDS = 90
+# Long enough to install Python on a new laptop before the code is used.
+ENROLLMENT_LIFETIME = timedelta(minutes=20)
 MAX_ATTEMPTS = 3
 SCREENSHOT_LIMIT = 5 * 1024 * 1024
 PAGE_SOURCE_LIMIT = 2 * 1024 * 1024
 
 
 class RunnerEnrollmentRequest(BaseModel):
-    project_id: UUID
     name: str = Field(default="Windows Android runner", min_length=1, max_length=120)
+
+
+class RunnerIdentity(BaseModel):
+    runner_id: UUID
+    runner_token: str = Field(min_length=32, max_length=200)
 
 
 class RunnerPairRequest(BaseModel):
@@ -62,6 +71,8 @@ class RunnerPairRequest(BaseModel):
     os_name: str = Field(default="Windows", min_length=1, max_length=40)
     platforms: list[str] = Field(default_factory=lambda: ["android"], min_length=1, max_length=3)
     device_names: list[str] = Field(default_factory=list, max_length=20)
+    # Earlier pairings saved on the same laptop, which this one makes redundant.
+    replaces: list[RunnerIdentity] = Field(default_factory=list, max_length=20)
 
 
 class RunnerCaseResult(BaseModel):
@@ -98,15 +109,6 @@ def _derived_lease_token(runner_secret: str, run_id: UUID, attempt: int) -> str:
     return hmac.new(runner_secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
-async def _owned_project(db: AsyncSession, project_id: UUID, owner_id: UUID) -> Project:
-    project = await db.scalar(
-        select(Project).where(Project.id == project_id, Project.owner_id == owner_id)
-    )
-    if project is None:
-        raise HTTPException(status_code=404, detail="Project not found")
-    return project
-
-
 async def _authenticate_runner(
     db: AsyncSession,
     runner_id: UUID,
@@ -122,12 +124,10 @@ async def _authenticate_runner(
     query = (
         select(LocalDeviceRunner)
         .join(User, User.id == LocalDeviceRunner.owner_id)
-        .join(Project, Project.id == LocalDeviceRunner.project_id)
         .where(
             LocalDeviceRunner.id == runner_id,
             LocalDeviceRunner.status == "active",
             User.is_active.is_(True),
-            Project.owner_id == LocalDeviceRunner.owner_id,
         )
     )
     runner = await db.scalar(query.with_for_update(of=LocalDeviceRunner) if lock else query)
@@ -171,25 +171,28 @@ async def create_enrollment(
     db: Annotated[AsyncSession, Depends(get_db_session)],
     user: Annotated[User, Depends(get_current_user)],
 ):
-    await _owned_project(db, payload.project_id, user.id)
+    now = datetime.now(timezone.utc)
+    await db.execute(delete(LocalDeviceRunner).where(
+        LocalDeviceRunner.owner_id == user.id,
+        LocalDeviceRunner.status == "pending",
+        LocalDeviceRunner.enrollment_expires_at <= now,
+    ))
     token = f"qtxenroll_{secrets.token_urlsafe(32)}"
     runner = LocalDeviceRunner(
         owner_id=user.id,
-        project_id=payload.project_id,
         name=payload.name.strip(),
         status="pending",
         capabilities={"platforms": ["android"]},
         enrollment_token_hash=_digest(token),
-        enrollment_expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+        enrollment_expires_at=now + ENROLLMENT_LIFETIME,
     )
     db.add(runner)
     await db.commit()
     return {
         "runner_id": str(runner.id),
-        "project_id": str(runner.project_id),
         "enrollment_token": token,
-        "expires_in_seconds": 600,
-        "message": "Use this one-time token to pair the Windows runner. It is shown only once.",
+        "expires_in_seconds": int(ENROLLMENT_LIFETIME.total_seconds()),
+        "message": "Use this one-time token to connect the laptop. It is shown only once.",
     }
 
 
@@ -231,10 +234,17 @@ async def pair_runner(
         user_id=runner.owner_id, action="pair_runner", resource_type="local-runners", resource_id=str(runner.id),
         detail={"name": runner.name}, ip_address=client_ip(request),
     ))
+    for earlier in payload.replaces:
+        try:
+            replaced, _ = await _authenticate_runner(
+                db, earlier.runner_id, f"Bearer {earlier.runner_token}", lock=True,
+            )
+        except HTTPException:
+            continue  # Already disconnected in QTXpert.
+        await _disconnect(db, replaced)
     await db.commit()
     return {
         "runner_id": str(runner.id),
-        "project_id": str(runner.project_id),
         "runner_token": runner_token,
         "status": "active",
         "message": "Pairing succeeded. Store the token in Windows DPAPI-protected local storage; it cannot be recovered from QTXpert.",
@@ -243,14 +253,13 @@ async def pair_runner(
 
 @router.get("")
 async def list_runners(
-    project_id: UUID,
     db: Annotated[AsyncSession, Depends(get_db_session)],
     user: Annotated[User, Depends(get_current_user)],
 ):
-    await _owned_project(db, project_id, user.id)
+    """The user's connected laptops. Each one serves all of the user's projects."""
     rows = await db.scalars(
         select(LocalDeviceRunner)
-        .where(LocalDeviceRunner.project_id == project_id, LocalDeviceRunner.owner_id == user.id)
+        .where(LocalDeviceRunner.owner_id == user.id, LocalDeviceRunner.status == "active")
         .order_by(LocalDeviceRunner.created_at.desc())
     )
     now = datetime.now(timezone.utc)
@@ -258,7 +267,7 @@ async def list_runners(
         {
             "id": str(row.id),
             "name": row.name,
-            "status": "online" if row.status == "active" and row.last_seen_at and row.last_seen_at > now - timedelta(seconds=75) else row.status,
+            "status": "online" if row.last_seen_at and row.last_seen_at > now - timedelta(seconds=75) else row.status,
             "platforms": row.capabilities.get("platforms", []),
             "devices": row.capabilities.get("devices", []),
             "autopilot_android": bool(row.capabilities.get("autopilot_android")),
@@ -280,6 +289,13 @@ async def revoke_runner(
     )
     if runner is None:
         raise HTTPException(status_code=404, detail="Runner not found")
+    await _disconnect(db, runner)
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+async def _disconnect(db: AsyncSession, runner: LocalDeviceRunner) -> None:
+    """End a locked runner's access and hand back or close the work it held."""
     runner.status = "revoked"
     runner.runner_token_hash = None
     runner.enrollment_token_hash = None
@@ -293,7 +309,6 @@ async def revoke_runner(
         select(ExecutionRun)
         .options(selectinload(ExecutionRun.results))
         .where(
-            ExecutionRun.project_id == runner.project_id,
             ExecutionRun.provider == "local_runner",
             ExecutionRun.status.in_([ExecutionStatus.QUEUED, ExecutionStatus.RUNNING]),
             ExecutionRun.target_metadata["selected_runner_id"].as_string() == str(runner.id),
@@ -321,8 +336,6 @@ async def revoke_runner(
         if run and run.status == ExecutionStatus.RUNNING:
             run.status = ExecutionStatus.QUEUED
             run.started_at = None
-    await db.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/{runner_id}/heartbeat")
@@ -368,8 +381,9 @@ async def claim_job(
     statement = (
         select(LocalRunnerJob)
         .join(ExecutionRun, ExecutionRun.id == LocalRunnerJob.execution_run_id)
+        .join(Project, Project.id == ExecutionRun.project_id)
         .where(
-            ExecutionRun.project_id == runner.project_id,
+            Project.owner_id == runner.owner_id,
             ExecutionRun.provider == "local_runner",
             or_(
                 ExecutionRun.target_metadata["selected_runner_id"].as_string().is_(None),
@@ -380,7 +394,7 @@ async def claim_job(
             claimable,
         )
         .order_by(ExecutionRun.created_at.asc())
-        .with_for_update(skip_locked=True)
+        .with_for_update(skip_locked=True, of=(LocalRunnerJob, ExecutionRun))
         .limit(1)
     )
     job = await db.scalar(statement)
@@ -592,7 +606,6 @@ async def claim_autopilot_session(
     asset = await db.scalar(select(UploadedAsset).where(
         UploadedAsset.id == reservation.asset_id,
         UploadedAsset.owner_id == runner.owner_id,
-        UploadedAsset.project_id == runner.project_id,
         UploadedAsset.extension == "apk",
         UploadedAsset.status == "ready",
     ))
@@ -700,9 +713,9 @@ async def download_autopilot_artifact(
     authorization: Annotated[str | None, Header()] = None,
 ):
     runner, reservation = await _claimed_autopilot_session(db, runner_id, session_id, authorization, x_qtxpert_worker)
-    owner_id, project_id = runner.owner_id, runner.project_id
+    owner_id = runner.owner_id
     asset = await db.scalar(select(UploadedAsset.id).where(
-        UploadedAsset.id == reservation.asset_id, UploadedAsset.project_id == project_id,
+        UploadedAsset.id == reservation.asset_id,
         UploadedAsset.owner_id == owner_id, UploadedAsset.extension == "apk", UploadedAsset.status == "ready",
     ))
     if asset is None:

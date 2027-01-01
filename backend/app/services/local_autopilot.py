@@ -1,4 +1,4 @@
-"""Appium transport for an isolated APK on a project-paired Android runner."""
+"""Appium transport for an isolated APK on its owner's connected laptop."""
 from __future__ import annotations
 
 import asyncio
@@ -80,7 +80,6 @@ class LocalAutopilotTransport:
                 select(LocalDeviceRunner).where(
                     LocalDeviceRunner.id == target.runner_id,
                     LocalDeviceRunner.owner_id == target.owner_id,
-                    LocalDeviceRunner.project_id == target.project_id,
                     LocalDeviceRunner.status == "active",
                 ).with_for_update()
             )

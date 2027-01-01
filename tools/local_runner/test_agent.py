@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, call, patch
 
 import httpx
 
-from agent import compile_mobile_steps, normalize_api_url, inspect_local_stack, _download_artifact, execute_android_job, _case_error, _post_report, _prepare_autopilot_apk, _validate_startup_ui, credential_path, pair
+from agent import compile_mobile_steps, normalize_api_url, inspect_local_stack, _download_artifact, execute_android_job, _case_error, _post_report, _prepare_autopilot_apk, _validate_startup_ui, credential_path, pair, load_credentials, run_agent, save_credentials
 from autopilot_android import AndroidSession, run_session
 
 
@@ -26,22 +26,66 @@ class LocalRunnerProtocolTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     credential_path()
 
-    def test_pairing_never_silently_replaces_another_project(self):
+    def test_pairing_never_silently_replaces_another_connection(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"LOCALAPPDATA": folder}), \
                 patch("agent.inspect_local_stack", return_value={"ready": False}) as stack:
             os.environ.pop("QTXPERT_RUNNER_PROFILE", None)
             path = credential_path()
             path.parent.mkdir(parents=True)
             path.write_bytes(b"first project")
-            with self.assertRaisesRegex(RuntimeError, "--profile NAME"):
+            with self.assertRaisesRegex(RuntimeError, "--replace"):
                 pair("https://design.example", "token", "name", "http://127.0.0.1:4723")
             stack.assert_not_called()
             self.assertEqual(path.read_bytes(), b"first project")
-            with self.assertRaisesRegex(RuntimeError, "not ready"):
-                pair("https://design.example", "token", "name", "http://127.0.0.1:4723", replace=True)
+
+    def test_connecting_without_a_phone_replaces_every_pairing_with_that_site(self):
+        sent = []
+
+        def answer(request):
+            sent.append(json.loads(request.content))
+            return httpx.Response(201, json={"runner_id": "new", "runner_token": "new-token"})
+
+        def identity(site, name):
+            return {"api_url": f"https://{site}/api/v1", "runner_id": name, "runner_token": f"{name}-token"}
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"LOCALAPPDATA": folder}), \
+                patch("agent._windows_protect", side_effect=lambda data, decrypt: data), \
+                patch("agent.inspect_local_stack", return_value={"ready": False, "devices": []}), \
+                patch("agent._http_client", side_effect=lambda: httpx.Client(transport=httpx.MockTransport(answer))):
+            for profile, saved in (("bank", identity("design.example", "bank")), ("copy", identity("other.example", "copy")),
+                                   ("", identity("design.example", "first"))):
+                os.environ["QTXPERT_RUNNER_PROFILE"] = profile
+                save_credentials(saved)
+            pair("https://design.example", "token", "name", "http://127.0.0.1:4723", replace=True)
+            self.assertEqual(load_credentials()["runner_id"], "new")
             os.environ["QTXPERT_RUNNER_PROFILE"] = "bank"
-            with self.assertRaisesRegex(RuntimeError, "not ready"):
-                pair("https://design.example", "token", "name", "http://127.0.0.1:4723")
+            self.assertFalse(credential_path().exists())
+            os.environ["QTXPERT_RUNNER_PROFILE"] = "copy"
+            self.assertEqual(load_credentials()["runner_id"], "copy")
+        self.assertEqual(sent[0]["device_names"], [])
+        self.assertEqual(sorted(item["runner_id"] for item in sent[0]["replaces"]), ["bank", "first"])
+
+    def test_running_agent_restarts_appium_and_follows_a_new_connection(self):
+        seen = []
+
+        def answer(request):
+            seen.append((request.url.path.split("/")[4], request.headers["authorization"]))
+            if "/old/" in request.url.path:
+                return httpx.Response(401)
+            if request.url.path.endswith("/autopilot/claim"):
+                raise KeyboardInterrupt
+            return httpx.Response(200, json={})
+
+        identities = [{"api_url": "https://design.example/api/v1", "runner_id": name, "runner_token": name} for name in ("old", "new")]
+        stack = {"ready": False, "appium_python": True, "adb": True, "appium_server": False, "devices": []}
+        with patch.dict(os.environ, {"QTXPERT_APPIUM_COMMAND": '["node", "main.js"]'}), \
+                patch("agent.load_credentials", side_effect=identities), patch("agent.REJECTED_RETRY_SECONDS", 0), \
+                patch("agent.inspect_local_stack", return_value=stack), patch("agent.subprocess.Popen") as appium, \
+                patch("agent._http_client", side_effect=lambda: httpx.Client(transport=httpx.MockTransport(answer))):
+            self.assertEqual(run_agent(), 0)
+        appium.assert_called_once()
+        self.assertEqual(appium.call_args.args[0], ["node", "main.js"])
+        self.assertEqual(seen, [("old", "Bearer old"), ("new", "Bearer new"), ("new", "Bearer new")])
 
     def test_adb_formats_detect_only_online_devices(self):
         output = ("List of devices attached\n"

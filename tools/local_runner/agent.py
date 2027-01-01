@@ -1,8 +1,8 @@
 """Windows outbound runner for QTXpert Android execution jobs.
 
-No inbound firewall rule or public Appium endpoint is required. Pair once with
-an expiring code from QTXpert, then run this process while the PC, emulator,
-ADB and loopback-only Appium server are available.
+No inbound firewall rule or public Appium endpoint is required. Connect the
+laptop once with an expiring code from QTXpert; it then serves every project of
+that QTXpert user. connect.ps1 does this, and starts the runner at sign-in.
 """
 from __future__ import annotations
 
@@ -36,6 +36,10 @@ LOG = logging.getLogger("qtxpert.local_runner")
 DEFAULT_APPIUM_URL = "http://127.0.0.1:4723"
 ANDROID_SERIAL_ENV = "QTXPERT_ANDROID_SERIAL"
 RUNNER_PROFILE_ENV = "QTXPERT_RUNNER_PROFILE"
+ENROLLMENT_CODE_ENV = "QTXPERT_CODE"
+APPIUM_COMMAND_ENV = "QTXPERT_APPIUM_COMMAND"
+APPIUM_RESTART_SECONDS = 90
+REJECTED_RETRY_SECONDS = 60
 LEASE_HEARTBEAT_SECONDS = 25
 MAX_APK_BYTES = 1024 * 1024 * 1024
 APK_CHUNK_BYTES = 1024 * 1024
@@ -80,7 +84,7 @@ def _windows_protect(data: bytes, *, decrypt: bool) -> bytes:
 
 
 def runner_profile() -> str:
-    """Name of the saved identity to use when one laptop serves several projects."""
+    """Name of the saved identity to use when one laptop serves several QTXpert sites."""
     profile = os.environ.get(RUNNER_PROFILE_ENV, "").strip().lower()
     if profile and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", profile):
         raise ValueError("Use letters, numbers, hyphens or underscores for --profile (40 characters at most)")
@@ -103,10 +107,23 @@ def save_credentials(credentials: dict[str, str]) -> Path:
     return path
 
 
-def load_credentials() -> dict[str, str]:
-    path = credential_path()
+def _identities_for(api_url: str) -> dict[Path, dict[str, str]]:
+    """Every identity this laptop saved for one QTXpert site, by file."""
+    found = {}
+    for path in credential_path().parent.glob("local-runner*.dpapi"):
+        try:
+            saved = load_credentials(path)
+        except (OSError, RuntimeError):
+            continue
+        if saved["api_url"] == api_url:
+            found[path] = saved
+    return found
+
+
+def load_credentials(path: Path | None = None) -> dict[str, str]:
+    path = path or credential_path()
     if not path.is_file():
-        raise RuntimeError("This computer is not paired. Run the pair command shown in QTXpert Test Execution.")
+        raise RuntimeError("This laptop is not connected. Press Connect local phone in QTXpert Autopilot.")
     try:
         values = json.loads(_windows_protect(path.read_bytes(), decrypt=True))
     except Exception as exc:
@@ -229,19 +246,22 @@ def pair(api_url: str, enrollment_token: str, name: str, appium_url: str, *, rep
     if not replace and credential_path().is_file():
         # Checked before the one-time token is spent.
         raise RuntimeError(
-            "This laptop is already paired with a project. To keep that pairing and add this project, run the "
-            "same command with --profile NAME before pair. To replace it, add --replace after pair."
+            "This laptop is already connected to QTXpert and serves all of that user's projects. "
+            "To connect it again, for example for another user, add --replace after pair."
         )
     api_url = normalize_api_url(api_url)
+    # The phone can be plugged in later; the running agent reports it then.
     stack = inspect_local_stack(appium_url)
-    if not stack["ready"]:
-        raise RuntimeError(f"Local Android stack is not ready: {json.dumps(stack)}")
+    earlier = _identities_for(api_url)
     payload = {
         "enrollment_token": enrollment_token.strip(),
         "name": name.strip(),
         "os_name": "Windows",
         "platforms": ["android"],
         "device_names": stack["devices"],
+        "replaces": [
+            {key: saved[key] for key in ("runner_id", "runner_token")} for saved in list(earlier.values())[:20]
+        ],
     }
     with _http_client() as client:
         response = client.post(f"{api_url}/local-runners/pair", json=payload)
@@ -254,7 +274,19 @@ def pair(api_url: str, enrollment_token: str, name: str, appium_url: str, *, rep
         "runner_token": response_data["runner_token"],
         "appium_url": appium_url.rstrip("/"),
     })
+    for redundant in earlier:
+        if redundant != path:
+            redundant.unlink(missing_ok=True)
     return path
+
+
+def _start_appium() -> None:
+    """Start Appium again with the command that start.ps1 prepared."""
+    command = json.loads(os.environ[APPIUM_COMMAND_ENV])
+    subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
 
 
 def _download_artifact(client: httpx.Client, credentials: dict[str, str], job: dict[str, Any], lease: str, destination: Path) -> None:
@@ -788,14 +820,13 @@ def run_agent(*, once: bool = False, poll_seconds: int = 5, autopilot_apk: Path 
     if not stack["ready"] and (once or not (stack["appium_python"] and stack["adb"])):
         LOG.error("Local Android setup is not ready: %s", json.dumps(stack))
         return 2
-    claim_url = f"{credentials['api_url']}/local-runners/{credentials['runner_id']}/jobs/claim"
-    heartbeat_url = f"{credentials['api_url']}/local-runners/{credentials['runner_id']}/heartbeat"
-    autopilot_url = f"{credentials['api_url']}/local-runners/{credentials['runner_id']}/autopilot"
+    runner_url = f"{credentials['api_url']}/local-runners/{credentials['runner_id']}"
     prepare_apk = partial(_prepare_autopilot_apk, local_apk=autopilot_apk)
     worker_id = str(uuid4())
     headers = {**_headers(credentials), "X-QTXpert-Worker": worker_id}
     refresh_devices_at = time.monotonic() + 15
     next_heartbeat_at = 0.0
+    next_appium_start_at = 0.0
     stop = threading.Event()
     with _http_client() as client:
         try:
@@ -805,16 +836,20 @@ def run_agent(*, once: bool = False, poll_seconds: int = 5, autopilot_apk: Path 
                     if now >= refresh_devices_at:
                         stack = inspect_local_stack(appium_url)
                         refresh_devices_at = now + 15
+                    if not stack["appium_server"] and os.environ.get(APPIUM_COMMAND_ENV) and now >= next_appium_start_at:
+                        LOG.info("Starting Appium")
+                        _start_appium()
+                        next_appium_start_at = now + APPIUM_RESTART_SECONDS
                     # A separate heartbeat keeps an idle project visible while
                     # another pairing has an active session on the same phone.
                     if now >= next_heartbeat_at:
-                        client.post(heartbeat_url, headers=_headers(credentials)).raise_for_status()
+                        client.post(f"{runner_url}/heartbeat", headers=_headers(credentials)).raise_for_status()
                         if not next_heartbeat_at:
                             LOG.info("Runner online; device(s): %s", ", ".join(stack["devices"]))
                         next_heartbeat_at = now + LEASE_HEARTBEAT_SECONDS
                     with _android_stack_slot(appium_url) as available:
                         if available:
-                            discovery = client.post(f"{autopilot_url}/claim", headers=headers, json={
+                            discovery = client.post(f"{runner_url}/autopilot/claim", headers=headers, json={
                                 "worker_id": worker_id, "devices": stack["devices"] if stack["ready"] else [],
                             })
                             if discovery.status_code == 200:
@@ -825,7 +860,7 @@ def run_agent(*, once: bool = False, poll_seconds: int = 5, autopilot_apk: Path 
 
                                 try:
                                     run_session(
-                                        client, autopilot_url, headers, discovery.json(), appium_url,
+                                        client, f"{runner_url}/autopilot", headers, discovery.json(), appium_url,
                                         lambda: inspect_local_stack(appium_url)["devices"], prepare_apk,
                                         adb=_adb_executable(),
                                     )
@@ -840,7 +875,7 @@ def run_agent(*, once: bool = False, poll_seconds: int = 5, autopilot_apk: Path 
                             if discovery.status_code != 404:
                                 discovery.raise_for_status()
                             if stack["ready"]:
-                                response = client.post(claim_url, headers=_headers(credentials))
+                                response = client.post(f"{runner_url}/jobs/claim", headers=_headers(credentials))
                                 response.raise_for_status()
                                 if response.status_code != 204:
                                     job = response.json()
@@ -850,6 +885,16 @@ def run_agent(*, once: bool = False, poll_seconds: int = 5, autopilot_apk: Path 
                         return 0
                     stop.wait(poll_seconds)
                 except httpx.HTTPError as exc:
+                    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 401:
+                        LOG.error("QTXpert no longer accepts this laptop. Press Connect local phone in QTXpert to connect it again.")
+                        if once:
+                            return 4
+                        stop.wait(REJECTED_RETRY_SECONDS)
+                        # Connecting the laptop again saves a new identity.
+                        credentials = load_credentials()
+                        runner_url = f"{credentials['api_url']}/local-runners/{credentials['runner_id']}"
+                        headers.update(_headers(credentials))
+                        continue
                     LOG.warning("QTXpert connection unavailable (%s); retrying", type(exc).__name__)
                     if once:
                         return 3
@@ -864,14 +909,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="QTXpert Windows Android runner (outbound HTTPS only)")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--device-serial", help="Use only this ADB device")
-    parser.add_argument("--profile", help="Saved identity to use, so one laptop can serve several projects")
+    parser.add_argument("--profile", help="Saved identity to use, so one laptop can serve several QTXpert sites")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    pair_parser = subparsers.add_parser("pair", help="Pair this Windows machine with a one-time QTXpert token")
+    pair_parser = subparsers.add_parser("pair", help="Connect this Windows laptop with a one-time QTXpert code")
     pair_parser.add_argument("--api-url", required=True, help="QTXpert API origin or /api/v1 URL")
-    pair_parser.add_argument("--token", required=True, help="One-time token created in QTXpert Test Execution")
+    pair_parser.add_argument("--token", default=os.environ.get(ENROLLMENT_CODE_ENV),
+                             help=f"One-time code created in QTXpert. {ENROLLMENT_CODE_ENV} keeps it out of the process list")
     pair_parser.add_argument("--name", default=f"{platform.node()} Android runner")
     pair_parser.add_argument("--appium-url", default=DEFAULT_APPIUM_URL)
-    pair_parser.add_argument("--replace", action="store_true", help="Replace the project saved under this profile")
+    pair_parser.add_argument("--replace", action="store_true", help="Replace the connection saved on this laptop")
     subparsers.add_parser("doctor", help="Check local Appium, Python client, and ADB device state")
     run_parser = subparsers.add_parser("run", help="Poll QTXpert and execute queued Android runs")
     run_parser.add_argument("--once", action="store_true", help="Claim at most one run and exit")
@@ -896,6 +942,8 @@ def main() -> int:
             print(json.dumps(result, indent=2))
             return 0 if result["ready"] else 2
         if args.command == "pair":
+            if not args.token:
+                raise RuntimeError("The one-time code from QTXpert is missing")
             saved = pair(args.api_url, args.token, args.name, args.appium_url, replace=args.replace)
             LOG.info("Pairing complete. Runner token is DPAPI-protected for this Windows user at %s", saved)
             return 0

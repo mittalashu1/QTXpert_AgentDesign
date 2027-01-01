@@ -344,7 +344,6 @@ async def _validate_execution_target(
     if provider == "local_runner":
         active_runners = (await db.scalars(
             select(LocalDeviceRunner).where(
-                LocalDeviceRunner.project_id == project_id,
                 LocalDeviceRunner.owner_id == user.id,
                 LocalDeviceRunner.status == "active",
             )
@@ -364,7 +363,7 @@ async def _validate_execution_target(
         if not capable:
             raise HTTPException(
                 status_code=409,
-                detail=f"No paired local runner for {target_kind} is connected to this project. Pair a runner in Test Execution first.",
+                detail=f"None of your laptops with this {target_kind} device is online. Connect the phone in Autopilot or Test Execution first.",
             )
         return {
             "target_kind": target_kind,
