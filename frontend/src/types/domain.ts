@@ -450,7 +450,7 @@ export interface ExecutionFixture {
 export interface AuthoredAutomation {
   target_kind: ExecutionTargetKind;
   steps: Array<{
-    action: "navigate" | "tap" | "fill" | "back" | "assert_text" | "assert_visible" | "capture_reference";
+    action: "navigate" | "tap" | "fill" | "back" | "scroll" | "assert_text" | "assert_visible" | "capture_reference";
     strategy?: "css" | "accessibility_id" | "id" | "xpath" | null;
     locator?: string | null;
     value?: string | null;

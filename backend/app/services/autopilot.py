@@ -59,6 +59,7 @@ from app.schemas.autopilot import (
     DiscoveredControl,
     DiscoveredScreen,
 )
+from app.services.android_security import android_security_findings, android_security_settings
 from app.services.autopilot_instructions import (
     is_primary_tab, matches_module, repeated_primary_tab_name, saved_run_brief, scope_allows_design_case,
 )
@@ -202,6 +203,14 @@ _MAX_ARCHIVE_UNCOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
 # itself is hundreds of megabytes.  Read only this bounded entry on the large
 # artifact path; never inflate the complete resource table in the web worker.
 _MAX_BINARY_MANIFEST_BYTES = 8 * 1024 * 1024
+_MANIFEST_RESOURCE_SETTINGS = {"networkSecurityConfig", "fullBackupContent", "dataExtractionRules"}
+_MANIFEST_SECURITY_SETTINGS = _MANIFEST_RESOURCE_SETTINGS | {"allowBackup", "usesCleartextTraffic"}
+# Words that follow "password is" in a requirement rather than in a shared secret.
+_RULE_WORDS = (
+    "refused|rejected|required|accepted|invalid|valid|wrong|correct|incorrect|empty|blank|missing|unique|"
+    "case-sensitive|case-insensitive|stored|saved|hidden|masked|shown|displayed|encrypted|hashed|expired|"
+    "changed|reset|entered|sent|used|readable|plain|not|never|always|too|at|in|on|by|the|a|an"
+)
 
 
 class _WebSurfaceParser(html.parser.HTMLParser):
@@ -314,7 +323,10 @@ class AutopilotPrototypeService:
         # forms as secrets too, while retaining the field name so the context
         # still explains which input is needed.
         natural_language_secret = re.compile(
-            r"(?im)(?P<key>\b(?:password|passcode|token|secret|otp|api[_ -]?key|access[_ -]?key|user[_ -]?id|username|email)\b)\s+(?:is|as)\s+(?P<value>[\"'][^\"']*[\"']|[^,;\s}\]]+)"
+            r"(?im)(?P<key>\b(?:password|passcode|token|secret|otp|api[_ -]?key|access[_ -]?key|user[_ -]?id|username|email)\b)\s+(?:is|as)\s+"
+            # A rule such as "a wrong password is refused" names no secret.
+            rf"(?!(?:{_RULE_WORDS})(?=[\s.,;:!?)]|$))"
+            r"(?P<value>[\"'][^\"']*[\"']|[^,;\s}\]]+)"
         )
         redacted = natural_language_secret.sub(
             lambda match: f"{match.group('key')} [REDACTED]",
@@ -1981,6 +1993,7 @@ class AutopilotPrototypeService:
             debuggable=metadata.get("debuggable"),
             manifest_metadata_complete=bool(metadata.get("manifest_metadata_complete", False)),
             manifest_components=metadata.get("manifest_components", []),
+            security_settings=metadata.get("security_settings"),
             inferred_domain=enrichment.get("inferred_domain") or self._infer_domain(metadata, context_text),
             app_summary=enrichment.get("app_summary") or self._fallback_summary(metadata),
             critical_journeys=list(dict.fromkeys([
@@ -1998,7 +2011,10 @@ class AutopilotPrototypeService:
             # finite because it is derived from the discovered screen/control
             # graph; execution remains separately batchable.
             tests=[test for test in deduped if scope_allows_design_case(scope_modules, test, set())],
-            release_risks=enrichment.get("release_risks") or self._fallback_risks(metadata),
+            release_risks=list(dict.fromkeys([
+                *(f"{finding}." for finding in android_security_findings(metadata.get("security_settings"))),
+                *(enrichment.get("release_risks") or self._fallback_risks(metadata)),
+            ])),
             warnings=metadata.get("warnings", []),
             capabilities=self._capabilities(metadata),
             coverage_counts=coverage_counts,
@@ -2329,6 +2345,7 @@ class AutopilotPrototypeService:
         min_sdk: str | None = None
         target_sdk: str | None = None
         debuggable: bool | None = None
+        application_settings: dict[str, str] | None = None
         permissions: set[str] = set()
         services: set[str] = set()
         receivers: set[str] = set()
@@ -2376,6 +2393,9 @@ class AutopilotPrototypeService:
                     value = attr_value(name_index, raw_index, value_type, value_data)
                     if name and value is not None:
                         attrs[name] = value
+                    elif name in _MANIFEST_RESOURCE_SETTINGS:
+                        # The value is a file inside the app; its presence is what matters here.
+                        attrs[name] = "@resource"
                 except (IndexError, struct.error):
                     break
             return attrs
@@ -2426,6 +2446,9 @@ class AutopilotPrototypeService:
                         app_name = attrs.get("label") or app_name
                         # android:debuggable defaults to false when omitted.
                         debuggable = attrs.get("debuggable", "false").casefold() == "true"
+                        application_settings = {
+                            key: attrs[key] for key in _MANIFEST_SECURITY_SETTINGS if key in attrs
+                        }
                     elif name == "uses-sdk":
                         min_sdk = attrs.get("minSdkVersion") or min_sdk
                         target_sdk = attrs.get("targetSdkVersion") or target_sdk
@@ -2506,6 +2529,7 @@ class AutopilotPrototypeService:
             "receivers": sorted(receivers),
             "permissions": sorted(permissions),
             "debuggable": debuggable,
+            "application_settings": application_settings,
             "manifest_metadata_complete": bool(package_name),
             "manifest_components": sorted(
                 manifest_components,
@@ -2523,7 +2547,13 @@ class AutopilotPrototypeService:
                 if info.file_size <= 0 or info.file_size > _MAX_BINARY_MANIFEST_BYTES:
                     return {}
                 payload = archive.read(info)
-            return cls._parse_binary_axml_manifest(payload)
+            manifest = cls._parse_binary_axml_manifest(payload)
+            application = manifest.pop("application_settings", None)
+            if application is not None:
+                manifest["security_settings"] = android_security_settings(
+                    apk_path, application, manifest.get("target_sdk"),
+                )
+            return manifest
         except (KeyError, OSError, ValueError, zipfile.BadZipFile, RuntimeError):
             return {}
 

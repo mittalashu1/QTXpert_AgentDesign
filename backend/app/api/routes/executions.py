@@ -457,7 +457,7 @@ def _compile_mobile_steps(steps: list) -> list[tuple[str, str | None, str | None
     for raw in steps:
         step = str(raw).strip()
         lower = step.lower()
-        if lower in {"launch", "launch app", "open app", "start app", "install and launch application"}:
+        if lower in {"launch", "launch app", "launch application", "open app", "start app", "install and launch application"}:
             continue
         if lower in {"back", "press back", "navigate back"}:
             compiled.append(("back", None, None))

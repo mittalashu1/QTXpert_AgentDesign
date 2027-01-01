@@ -5,7 +5,8 @@ param(
     [ValidateRange(1,8)][int]$EmulatorCores = 2,
     [ValidateRange(30,1800)][int]$BootTimeoutSeconds = 900,
     [switch]$UsbDevice,
-    [string]$JavaHome
+    [string]$JavaHome,
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$')][string]$Profile
 )
 
 $ErrorActionPreference = "Stop"
@@ -132,12 +133,17 @@ if (-not $serverReady) {
 $agentPath = Join-Path $runnerDir "agent.py"
 & $runnerPython $agentPath @agentOptions doctor
 if ($LASTEXITCODE -ne 0) { throw "The device stack needs attention; see the doctor result above." }
-$credentials = Join-Path $env:LOCALAPPDATA "QTXpert\local-runner.dpapi"
+$credentialName = if ($Profile) { "local-runner-$($Profile.ToLowerInvariant()).dpapi" } else { "local-runner.dpapi" }
+$credentials = Join-Path $env:LOCALAPPDATA "QTXpert\$credentialName"
 if (-not (Test-Path -LiteralPath $credentials)) {
     Write-Host "Android and Appium are ready. Pair this laptop from QTXpert Test Execution to start the outbound runner."
     exit 0
 }
-$running = @(Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($agentPath) -and $_.CommandLine -match '\brun\b' })
+$profilePattern = if ($Profile) { '(?:^|\s)--profile\s+"?{0}"?(?=\s|$)' -f [regex]::Escape($Profile) } else { $null }
+$running = @(Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" | Where-Object {
+    $_.CommandLine -and $_.CommandLine.Contains($agentPath) -and $_.CommandLine -match '\brun\b' -and
+    $(if ($profilePattern) { $_.CommandLine -match $profilePattern } else { $_.CommandLine -notmatch '\s--profile\s' })
+})
 if ($running) {
     if ($UsbDevice) {
         $serialPattern = '(?:^|\s)--device-serial\s+"?{0}"?(?=\s|$)' -f [regex]::Escape($deviceSerial)
@@ -148,8 +154,10 @@ if ($running) {
     Write-Host "The QTXpert runner is already running."
     exit 0
 }
+$logName = if ($Profile) { "runner-$($Profile.ToLowerInvariant())" } else { "runner" }
 $runnerArgs = @("-u", "`"$agentPath`"")
 if ($UsbDevice) { $runnerArgs += @('--device-serial', "`"$deviceSerial`"") }
+if ($Profile) { $runnerArgs += @('--profile', $Profile) }
 $runnerArgs += 'run'
-$process = Start-Process -FilePath $runnerPython -ArgumentList $runnerArgs -WorkingDirectory $runnerDir -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logDir "runner.out.log") -RedirectStandardError (Join-Path $logDir "runner.err.log") -PassThru
+$process = Start-Process -FilePath $runnerPython -ArgumentList $runnerArgs -WorkingDirectory $runnerDir -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logDir "$logName.out.log") -RedirectStandardError (Join-Path $logDir "$logName.err.log") -PassThru
 Write-Host "QTXpert runner started (PID $($process.Id)). Logs: $logDir"

@@ -23,12 +23,42 @@ from app.database.repositories.requirement_repository import ProjectRepository
 from app.llm.base import LLMProviderError
 from app.llm.factory import get_llm_provider
 from app.schemas.authored_execution import AuthoredAutomation
+from app.services.requirement_coverage import (
+    case_fingerprint,
+    group_requirements,
+    split_numbered_requirements,
+    uncovered_requirements,
+)
 
 logger = logging.getLogger(__name__)
+
+# Largest piece of source text in one AI request, and the most pieces in one run.
+SOURCE_CHUNK_CHARS = 24000
+MAX_SOURCE_CHUNKS = 4
+# Test cases to ask for per numbered requirement. Smoke stays a short, single batch.
+CASES_PER_REQUIREMENT = {"feature": 3, "regression": 4, "deep_regression": 5}
+MAX_CASES_PER_BATCH = 12
 
 
 def _normalize_enum_token(value: str) -> str:
     return value.strip().lower().replace(" ", "_").replace("-", "_")
+
+
+# Other names that AI models and teams use for the same levels.
+_ENUM_ALIASES = {
+    Priority: {
+        "p0": "critical", "p1": "high", "p2": "medium", "p3": "low", "p4": "low",
+        "blocker": "critical", "highest": "critical", "urgent": "critical",
+        "major": "high", "normal": "medium", "moderate": "medium",
+        "minor": "low", "trivial": "low", "lowest": "low",
+    },
+    Severity: {
+        "s0": "blocker", "s1": "critical", "s2": "major", "s3": "minor", "s4": "trivial",
+        "highest": "critical", "high": "major", "medium": "minor", "moderate": "minor",
+        "low": "trivial", "lowest": "trivial",
+    },
+    RiskLevel: {"critical": "high", "very_high": "high", "moderate": "medium", "very_low": "low"},
+}
 
 
 def _coerce_enum(enum_cls, raw_value, default):
@@ -36,6 +66,7 @@ def _coerce_enum(enum_cls, raw_value, default):
     if raw_value is None:
         return default
     token = _normalize_enum_token(str(raw_value))
+    token = _ENUM_ALIASES.get(enum_cls, {}).get(token, token)
     try:
         return enum_cls(token)
     except ValueError:
@@ -249,7 +280,12 @@ class TestGenerationService:
                 source_text = "\n\n".join(
                     f"Source: {requirement.title}\n{requirement.raw_content or ''}"
                     for requirement in requirements
-                )[:24000]
+                )
+                shared_context, numbered = split_numbered_requirements(source_text)
+                cases_per_requirement = CASES_PER_REQUIREMENT.get(generation_profile)
+                requirement_groups = group_requirements(numbered) if cases_per_requirement else []
+                seen_cases: set[str] = set()
+                duplicate_count = 0
                 system_prompt = (
                     "You are a senior software test architect. Analyze only the supplied product "
                     "context and return a non-empty JSON object with keys summary and test_cases. "
@@ -257,21 +293,64 @@ class TestGenerationService:
                     "preconditions, test_data, steps, expected_result, test_type, priority, severity, "
                     "risk_level, and is_automation_candidate. steps must be an array of concise action "
                     "strings, one user action each, including any sign-in. requirement_traceability is the "
-                    "requirement's own ID or number, or a short quote of it. test_data is an object with the "
+                    "requirement's own ID or number, or a short quote of it. "
+                    f"test_type is one of {', '.join(item.value for item in TestCaseType)}: choose the one that "
+                    "fits what the case proves. "
+                    f"priority is one of {', '.join(item.value for item in Priority)}. "
+                    f"severity is one of {', '.join(item.value for item in Severity)}: the harm to users or the "
+                    "business if this case fails. Rate each case on its own and use the whole range: critical only "
+                    "for loss of money, data or access control, medium or low for input messages and rare cases. "
+                    f"risk_level is one of {', '.join(item.value for item in RiskLevel)}. "
+                    "test_data is an object with the "
                     "non-secret values the steps use; never put a password in it. When the context gives the "
                     "wording of a message, copy it exactly into expected_result. "
                     "Use observable, product-specific behavior. Never emit placeholders, generic "
-                    "templates, or repeat the user's instruction as the scenario."
+                    "templates, or repeat the user's instruction as the scenario. Never invent a web address, "
+                    "account, limit or message that the context does not give; name what is missing in "
+                    "preconditions instead."
                 )
                 semaphore = asyncio.Semaphore(3)
 
-                async def generate_interactive_batch(focus: str, case_count: int) -> dict:
-                    user_prompt = (
-                        f"Product context:\n{source_text}\n\n"
+                def focus_prompt(context: str, focus: str, case_count: int) -> str:
+                    return (
+                        f"Product context:\n{context}\n\n"
                         f"Coverage focus: {focus}.\n"
                         f"Generate up to {case_count} distinct, execution-ready test cases. "
                         "Prefer fewer high-quality cases over vague coverage."
                     )
+
+                def requirement_prompt(group: list, only_missing: bool = False) -> tuple[str, str, int]:
+                    ids = ", ".join(item.id for item in group)
+                    case_count = min(
+                        MAX_CASES_PER_BATCH,
+                        # A requirement with many listed rules needs more cases than a short one.
+                        sum(max(cases_per_requirement, item.rule_count + 1) for item in group),
+                    )
+                    text = "\n\n".join(item.text for item in group)
+                    if len(text) > SOURCE_CHUNK_CHARS:
+                        case_build_warnings.append(
+                            f"{ids}: the text is too long to read in full. Split it into smaller requirements."
+                        )
+                    # Cross-cutting rules live in the text around the requirements.
+                    context = f"{shared_context[:6000]}\n\nAll requirements: " + "; ".join(
+                        item.title for item in numbered
+                    )[:6000]
+                    prompt = (
+                        f"Product context:\n{context}\n\n"
+                        f"Requirements to cover now:\n{text[:SOURCE_CHUNK_CHARS]}\n\n"
+                        f"Write test cases only for {ids}. The other requirements are covered separately.\n"
+                        "Go through every rule in these requirements. Cover each rule at least once, with the "
+                        "valid path and the refused, boundary, permission, session and simultaneous-use cases "
+                        "that the rule states or implies. Combine rules in one case only when one journey "
+                        "proves them all.\n"
+                        "Start requirement_traceability with the requirement ID exactly as written.\n"
+                        f"Generate up to {case_count} distinct, execution-ready test cases, most important first."
+                    )
+                    if only_missing:
+                        prompt += f"\nThe first pass wrote no case for {ids}. Write at least one for each."
+                    return f"requirements {ids}", prompt, case_count
+
+                async def generate_interactive_batch(focus: str, user_prompt: str, case_count: int) -> dict:
                     async with semaphore:
                         batch_started = time.perf_counter()
                         logger.info(
@@ -280,7 +359,9 @@ class TestGenerationService:
                         )
                         result = await _call_json(
                             provider, system_prompt, user_prompt,
-                            max_retries=1, max_tokens=max(4096, self._settings.LLM_MAX_TOKENS),
+                            # A longer list of cases needs more room and time, or its JSON is cut off.
+                            timeout_seconds=max(self._settings.LLM_REQUEST_TIMEOUT_SECONDS, case_count * 15),
+                            max_retries=1, max_tokens=max(4096, self._settings.LLM_MAX_TOKENS, case_count * 800),
                         )
                         logger.info(
                             "interactive_batch_completed run_id=%s focus=%s duration_seconds=%.2f",
@@ -290,34 +371,85 @@ class TestGenerationService:
 
                 run.status = RunStatus.ANALYZING
                 await self._db.commit()
-                tasks = [
-                    asyncio.create_task(generate_interactive_batch(focus, case_count))
-                    for focus, case_count in batch_specs
-                ]
                 summaries: list[str] = []
                 generated_cases: list[dict] = []
-                for task in asyncio.as_completed(tasks):
-                    try:
-                        batch_result = await task
-                    except Exception as batch_exc:  # noqa: BLE001
-                        warning = f"Coverage batch failed: {batch_exc}"
-                        case_build_warnings.append(warning)
-                        logger.warning(
-                            "interactive_batch_failed run_id=%s error=%s", run.id, batch_exc
-                        )
-                        continue
-                    batch_cases = batch_result.get("test_cases", [])
-                    if not isinstance(batch_cases, list):
-                        case_build_warnings.append("Coverage batch returned a non-list test_cases value.")
-                        continue
-                    summary = str(batch_result.get("summary") or "").strip()
-                    if summary:
-                        summaries.append(summary)
-                    if batch_cases:
-                        await persist_batch(batch_cases)
-                        generated_cases.extend(batch_cases)
+                batch_count = 0
 
-                run.requirement_summary = summaries[0] if summaries else None
+                async def run_batches(batches: list[tuple[str, str, int]]) -> None:
+                    nonlocal batch_count, duplicate_count
+                    batch_count += len(batches)
+                    tasks = [asyncio.create_task(generate_interactive_batch(*batch)) for batch in batches]
+                    for task in asyncio.as_completed(tasks):
+                        try:
+                            batch_result = await task
+                        except Exception as batch_exc:  # noqa: BLE001
+                            warning = f"Coverage batch failed: {batch_exc}"
+                            case_build_warnings.append(warning)
+                            logger.warning(
+                                "interactive_batch_failed run_id=%s error=%s", run.id, batch_exc
+                            )
+                            continue
+                        batch_cases = batch_result.get("test_cases", [])
+                        if not isinstance(batch_cases, list):
+                            case_build_warnings.append("Coverage batch returned a non-list test_cases value.")
+                            continue
+                        summary = str(batch_result.get("summary") or "").strip()
+                        if summary:
+                            summaries.append(summary)
+                        new_cases = []
+                        for case in batch_cases:
+                            fingerprint = case_fingerprint(case)
+                            if fingerprint and fingerprint in seen_cases:
+                                duplicate_count += 1
+                                continue
+                            if fingerprint:
+                                seen_cases.add(fingerprint)
+                            new_cases.append(case)
+                        if new_cases:
+                            await persist_batch(new_cases)
+                            generated_cases.extend(case for case in new_cases if isinstance(case, dict))
+
+                async def missing_requirements() -> list:
+                    saved = (await self._db.scalars(
+                        select(TestCase.requirement_traceability).where(TestCase.generation_run_id == run.id)
+                    )).all()
+                    return uncovered_requirements(numbered, list(saved))
+
+                uncovered: list = []
+                if requirement_groups:
+                    await run_batches([requirement_prompt(group) for group in requirement_groups])
+                    uncovered = await missing_requirements()
+                    if uncovered:
+                        logger.info(
+                            "interactive_gap_pass run_id=%s missing=%s", run.id, len(uncovered),
+                        )
+                        await run_batches([
+                            requirement_prompt(group, only_missing=True) for group in group_requirements(uncovered)
+                        ])
+                        uncovered = await missing_requirements()
+                    if uncovered:
+                        case_build_warnings.append(
+                            "No test case covers " + ", ".join(item.id for item in uncovered) + "."
+                        )
+                else:
+                    chunks = [
+                        source_text[start_at:start_at + SOURCE_CHUNK_CHARS]
+                        for start_at in range(0, max(1, len(source_text)), SOURCE_CHUNK_CHARS)
+                    ]
+                    if len(chunks) > MAX_SOURCE_CHUNKS:
+                        case_build_warnings.append(
+                            f"Only the first {MAX_SOURCE_CHUNKS * SOURCE_CHUNK_CHARS:,} of {len(source_text):,} "
+                            "characters were read. Generate the rest from smaller sources."
+                        )
+                        chunks = chunks[:MAX_SOURCE_CHUNKS]
+                    await run_batches([
+                        (focus, focus_prompt(chunk, focus, case_count), case_count)
+                        for chunk in chunks for focus, case_count in batch_specs
+                    ])
+
+                run.requirement_summary = (
+                    ("\n\n".join(summaries) if requirement_groups else summaries[0]) if summaries else None
+                )
                 run.test_scenarios = [
                     {
                         "scenario_id": f"interactive-{index + 1}",
@@ -328,8 +460,19 @@ class TestGenerationService:
                 run.risk_analysis = {
                     "generated_case_count": persisted_count,
                     "profile": generation_profile,
-                    "streamed_batches": len(batch_specs),
+                    "streamed_batches": batch_count,
+                    "duplicates_removed": duplicate_count,
                 }
+                if requirement_groups:
+                    missing_ids = {item.id for item in uncovered}
+                    run.risk_analysis = {
+                        **run.risk_analysis,
+                        "requirement_coverage": {
+                            "total": len(numbered),
+                            "covered": [item.id for item in numbered if item.id not in missing_ids],
+                            "uncovered": [item.id for item in numbered if item.id in missing_ids],
+                        },
+                    }
                 run.processing_time_seconds = time.perf_counter() - start
                 run.status = RunStatus.COMPLETED if persisted_count else RunStatus.FAILED
                 if case_build_warnings:

@@ -195,3 +195,21 @@ async def test_mobile_preflight_blocks_prose_and_offers_conversion_requirement()
     assert any(item["category"] == "automation" for item in _input_requirements(plan))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "action", "readiness"), [
+    ("local_runner", "scroll", "ready"), ("appium", "scroll", "blocked"), ("browserstack", "scroll", "blocked"),
+    ("appium", "tap", "ready"), ("browserstack", "tap", "ready"),
+])
+async def test_a_scrolling_case_runs_only_on_a_paired_computer(provider, action, readiness):
+    button = {"strategy": "xpath", "locator": '//*[@text="Next"]'}
+    case = _case()
+    case.automation = {"target_kind": "android", "steps": [
+        {"action": "scroll"} if action == "scroll" else {"action": "tap", **button},
+        {"action": "assert_visible", **button},
+    ]}
+    plan = ExecutionPlan(status="draft", cases=[case])
+
+    await _preflight_plan(plan, None, target_kind="android", provider=provider)
+
+    assert case.readiness == readiness
+    assert ("paired computer" in (case.blocker_reason or "")) is (readiness == "blocked")

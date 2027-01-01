@@ -32,6 +32,7 @@ from app.schemas.autopilot import (
     QTXTestIR,
     RuntimePromptObservation,
 )
+from app.services.android_security import android_security_findings
 from app.services.autopilot import AutopilotPrototypeService
 from app.services.autopilot_stop import check_stop_requested, stop_requested as operator_stop_requested
 from app.services.appium_compat import (
@@ -50,7 +51,7 @@ from app.services.appium_compat import (
 from app.services.local_autopilot import LocalAndroidTarget, LocalAutopilotTransport, LocalDeviceUnavailable
 from app.services.autopilot_ir import AutopilotIRCompiler
 from app.services.autopilot_field_probes import validation_messages
-from app.services.autopilot_instructions import is_primary_tab, matches_module
+from app.services.autopilot_instructions import SERVER_ADDRESS_PREFIX, is_primary_tab, matches_module
 
 
 _LOGGER = logging.getLogger("qtxpert")
@@ -1228,6 +1229,7 @@ class AutopilotSuiteService:
             "debuggable": analysis.debuggable,
             "permissions": sorted(set(analysis.permissions or [])),
             "components": list(analysis.manifest_components or []),
+            "security_settings": analysis.security_settings,
         }
         if analysis.target_kind != "android":
             status = "blocked"
@@ -1246,7 +1248,10 @@ class AutopilotSuiteService:
             if analysis.debuggable:
                 findings.append("android:debuggable is true")
             if test.test_id != "QT-AUTO-SEC-DEBUG":
+                findings.extend(android_security_findings(analysis.security_settings))
                 for component in metadata["components"]:
+                    if component.get("name") == analysis.main_activity:
+                        continue  # The home screen must be able to open the app.
                     exported = component.get("exported")
                     exported = exported is True or str(exported).casefold() == "true"
                     if exported and not component.get("permission"):
@@ -2014,6 +2019,7 @@ class AutopilotSuiteService:
                         if is_local_android and package and not has_prompt_step:
                             case_to_execute, setup_navigation = self._prepare_local_case_with_retry(
                                 driver, package, activity_hint, prepare_navigation, setup_retry_evidence, stop_requested,
+                                first_run_only=not keep_app_state and self._starts_from_first_screen(test, discovery),
                             )
                         else:
                             case_to_execute, setup_navigation = prepare_navigation()
@@ -2260,12 +2266,49 @@ class AutopilotSuiteService:
         _LOGGER.info("autopilot_stage=reopen_from_android_launcher outcome=ready")
         return safe_page_source(driver)
 
+    @classmethod
+    def _starts_from_first_screen(cls, test: QTXTestIR, discovery: AutopilotDiscoveryResult | None) -> bool:
+        """Whether a first start of the app leads to the case's page without signing in."""
+        from app.services.autopilot_discovery import AutopilotDiscoveryService
+
+        if discovery is None or discovery.authenticated_surface_observed:
+            return False  # Clearing the data would end a sign-in that other cases share.
+        first = AutopilotDiscoveryService.select_entry_screen(discovery.screens)
+        target = next((step.screen_id for step in test.steps if step.screen_id), None)
+        return bool(
+            first is not None and target
+            and cls._safe_discovery_path(discovery, first.screen_id, target) is not None
+        )
+
     def _prepare_local_case_with_retry(
         self, driver, package: str, activity: str | None,
         prepare: Callable[[], tuple[QTXTestIR, list[dict[str, str]]]],
         retry_evidence: dict[str, Any], stop_requested: Event | None,
+        first_run_only: bool = False,
     ) -> tuple[QTXTestIR, list[dict[str, str]]]:
-        """Retry navigation setup once if Android Home interrupted the case."""
+        """Retry navigation setup if Android Home or a finished first run is in the way.
+
+        With ``first_run_only``, the page is on the saved route from the first screen
+        and the run started without app data, so clearing it again is allowed.
+        """
+        def prepare_again() -> tuple[QTXTestIR, list[dict[str, str]]]:
+            try:
+                return prepare()
+            except ProviderLifecycleUnavailable as again:
+                # An earlier case finished the welcome pages, and the app no
+                # longer shows them. Only a first start brings them back.
+                if (
+                    not first_run_only or not str(again).startswith(_LOST_ON_THE_MAP)
+                    or operator_stop_requested() or (stop_requested is not None and stop_requested.is_set())
+                ):
+                    raise
+                retry_evidence["setup_retry_reason"] = "app_data_cleared"
+                self._reset_prompt_case_state(driver, package, "android", allow_launch_after_revoke_failure=True)
+                self._activate_application(
+                    driver, package, activity, force_launch=True, preserve_known_system_prompt=True,
+                )
+                return prepare()
+
         try:
             return prepare()
         except ProviderLifecycleUnavailable as exc:
@@ -2284,12 +2327,12 @@ class AutopilotSuiteService:
                 self._activate_application(
                     driver, package, activity, force_launch=True, preserve_known_system_prompt=True,
                 )
-                return prepare()
+                return prepare_again()
             # No test action has been dispatched. Restarting setup here does
             # not replay a transaction or consume a second case outcome.
             retry_evidence["setup_retry_reason"] = "android_home"
             self._recover_local_app_foreground(driver, package, activity, source)
-            return prepare()
+            return prepare_again()
 
     @staticmethod
     def _reset_device_farm_prompt_state(
@@ -3157,7 +3200,8 @@ class AutopilotSuiteService:
     def _shows_typed_value(source: str, input_values: Dict[str, str]) -> bool:
         shown = html.unescape(source).casefold()
         return any(
-            key != "__auth_approved" and len(str(value)) >= 3 and str(value).casefold() in shown
+            key != "__auth_approved" and not key.startswith(SERVER_ADDRESS_PREFIX)
+            and len(str(value)) >= 3 and str(value).casefold() in shown
             for key, value in input_values.items()
         )
 
@@ -3759,6 +3803,10 @@ class AutopilotSuiteService:
                         "No guessed control was tapped and no screen case was attempted."
                     )
 
+        if AutopilotDiscoveryService.supply_server_address(
+            driver, current.controls, input_values, AppiumBy, target_kind,
+        ):
+            current = self._identify_discovered_screen(driver, discovery, package) or current
         path = self._safe_discovery_path(
             discovery,
             current.screen_id,

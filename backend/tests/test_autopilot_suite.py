@@ -1511,6 +1511,52 @@ def test_a_page_without_a_way_back_restarts_the_app_once(monkeypatch, reason, re
     assert start.call_count == int(restarts)
 
 
+_LOST = "No safe, observed navigation path leads from Budget Book to Accounts. The case was not attempted."
+
+
+def _lost_case(monkeypatch, outcomes, foreground="com.qtx.demo"):
+    service = AutopilotSuiteService(Settings(), prototype=object())
+    driver = _Driver()
+    driver.page_source = f'<hierarchy><node package="{foreground}" /></hierarchy>'
+    clear = Mock()
+    monkeypatch.setattr(service, "_activate_application", Mock())
+    monkeypatch.setattr(service, "_reset_prompt_case_state", clear)
+    evidence = {}
+
+    def run(first_run_only):
+        return service._prepare_local_case_with_retry(
+            driver, "com.qtx.demo", ".MainActivity", Mock(side_effect=outcomes), evidence, None,
+            first_run_only=first_run_only,
+        )
+
+    return run, clear, evidence
+
+
+@pytest.mark.parametrize(("foreground", "first"), [
+    ("com.qtx.demo", _LOST),
+    ("com.android.launcher3", "Stopped while returning to the observed public screen."),
+])
+def test_a_welcome_page_is_reached_again_after_an_earlier_case_finished_the_setup(monkeypatch, foreground, first):
+    ready = (_test_ir([]), [])
+    run, clear, evidence = _lost_case(
+        monkeypatch, [ProviderLifecycleUnavailable(first), ProviderLifecycleUnavailable(_LOST), ready], foreground,
+    )
+    assert run(True) == ready
+    assert clear.call_count == 1
+    assert evidence == {"setup_retry_reason": "app_data_cleared"}
+
+
+@pytest.mark.parametrize(("first_run_only", "second"), [
+    (False, _LOST),
+    (True, "The uploaded app is not in the foreground."),
+])
+def test_app_data_is_kept_when_a_first_start_would_not_help(monkeypatch, first_run_only, second):
+    run, clear, _ = _lost_case(monkeypatch, [ProviderLifecycleUnavailable(_LOST), ProviderLifecycleUnavailable(second)])
+    with pytest.raises(ProviderLifecycleUnavailable):
+        run(first_run_only)
+    clear.assert_not_called()
+
+
 def _faq_page(screen_id, *labels, name="FAQs"):
     return _observed_screen(screen_id, [
         DiscoveredControl(

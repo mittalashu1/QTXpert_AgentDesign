@@ -35,6 +35,7 @@ from xml.etree import ElementTree
 LOG = logging.getLogger("qtxpert.local_runner")
 DEFAULT_APPIUM_URL = "http://127.0.0.1:4723"
 ANDROID_SERIAL_ENV = "QTXPERT_ANDROID_SERIAL"
+RUNNER_PROFILE_ENV = "QTXPERT_RUNNER_PROFILE"
 LEASE_HEARTBEAT_SECONDS = 25
 MAX_APK_BYTES = 1024 * 1024 * 1024
 APK_CHUNK_BYTES = 1024 * 1024
@@ -78,9 +79,18 @@ def _windows_protect(data: bytes, *, decrypt: bool) -> bytes:
         ctypes.windll.kernel32.LocalFree(output.pbData)
 
 
+def runner_profile() -> str:
+    """Name of the saved identity to use when one laptop serves several projects."""
+    profile = os.environ.get(RUNNER_PROFILE_ENV, "").strip().lower()
+    if profile and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", profile):
+        raise ValueError("Use letters, numbers, hyphens or underscores for --profile (40 characters at most)")
+    return profile
+
+
 def credential_path() -> Path:
     root = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-    return root / "QTXpert" / "local-runner.dpapi"
+    profile = runner_profile()
+    return root / "QTXpert" / (f"local-runner-{profile}.dpapi" if profile else "local-runner.dpapi")
 
 
 def save_credentials(credentials: dict[str, str]) -> Path:
@@ -213,9 +223,15 @@ def inspect_local_stack(appium_url: str = DEFAULT_APPIUM_URL) -> dict[str, Any]:
     return result
 
 
-def pair(api_url: str, enrollment_token: str, name: str, appium_url: str) -> Path:
+def pair(api_url: str, enrollment_token: str, name: str, appium_url: str, *, replace: bool = False) -> Path:
     import httpx
 
+    if not replace and credential_path().is_file():
+        # Checked before the one-time token is spent.
+        raise RuntimeError(
+            "This laptop is already paired with a project. To keep that pairing and add this project, run the "
+            "same command with --profile NAME before pair. To replace it, add --replace after pair."
+        )
     api_url = normalize_api_url(api_url)
     stack = inspect_local_stack(appium_url)
     if not stack["ready"]:
@@ -335,7 +351,7 @@ def compile_mobile_steps(steps: list[str]) -> list[tuple[str, str | None, str | 
     for raw in steps:
         step = str(raw).strip()
         lower = step.lower()
-        if lower in {"launch", "launch app", "open app", "start app", "install and launch application"}:
+        if lower in {"launch", "launch app", "launch application", "open app", "start app", "install and launch application"}:
             continue
         if lower in {"back", "press back", "navigate back"}:
             compiled.append(("back", None, None))
@@ -428,6 +444,22 @@ def _native_text_visible(source: str, expected: str) -> bool:
     )
 
 
+def _clear_app_data(driver, package: str, grant_permissions: bool) -> None:
+    """Give the next independent case a first start, as the first case had.
+
+    Without it, a case that begins on a welcome page fails after another case
+    finished the setup. A device that refuses keeps the earlier behaviour.
+    """
+    try:
+        driver.execute_script("mobile: clearApp", {"appId": package})
+        if grant_permissions:
+            driver.execute_script("mobile: changePermissions", {
+                "permissions": "all", "action": "grant", "appPackage": package,
+            })
+    except Exception as exc:
+        LOG.info("The app data was not fully reset between tests (%s)", type(exc).__name__)
+
+
 def execute_android_job(app_path: Path, job: dict[str, Any], appium_url: str, stop: threading.Event | None = None) -> dict[str, Any]:
     from appium import webdriver
     from appium.options.android import UiAutomator2Options
@@ -479,6 +511,8 @@ def execute_android_job(app_path: Path, job: dict[str, Any], appium_url: str, st
         "appium:uiautomator2ServerLaunchTimeout": 120_000,
         "appium:adbExecTimeout": 120_000,
         "appium:appWaitDuration": 120_000,
+        # An opening screen may hand over to the real first screen at once.
+        "appium:appWaitActivity": "*",
     }
     if job.get("platform_version"):
         capabilities["appium:platformVersion"] = str(job["platform_version"])
@@ -524,6 +558,7 @@ def execute_android_job(app_path: Path, job: dict[str, Any], appium_url: str, st
                     if not target_package:
                         raise ValueError("Appium did not identify the APK package needed to start this case independently.")
                     driver.terminate_app(target_package)
+                    _clear_app_data(driver, target_package, bool(job.get("auto_grant_permissions", True)))
                     if stop is not None and stop.is_set():
                         raise RuntimeError("Execution lease was revoked or lost; no further device actions are allowed")
                     driver.activate_app(target_package)
@@ -539,6 +574,14 @@ def execute_android_job(app_path: Path, job: dict[str, Any], appium_url: str, st
                     current_action = step["action"]
                     if current_action == "back":
                         driver.back()
+                        continue
+                    if current_action == "scroll":
+                        size = driver.get_window_size()
+                        driver.execute_script("mobile: scrollGesture", {
+                            "left": size["width"] // 10, "top": size["height"] // 5,
+                            "width": size["width"] * 8 // 10, "height": size["height"] * 3 // 5,
+                            "direction": "down", "percent": 0.75,
+                        })
                         continue
                     if current_action == "assert_text":
                         WebDriverWait(driver, 10).until(
@@ -676,7 +719,7 @@ def _execute_claimed_job(client: httpx.Client, credentials: dict[str, str], job:
     )
     heartbeat.start()
     try:
-        with tempfile.TemporaryDirectory(prefix="qtxpert-local-runner-") as temp_dir:
+        with tempfile.TemporaryDirectory(prefix="qtxpert-local-runner-", ignore_cleanup_errors=True) as temp_dir:
             app_path = Path(temp_dir) / Path(str(job.get("app_filename") or "application.apk")).name
             _download_artifact(client, credentials, job, lease, app_path)
             if stop_heartbeat.is_set():
@@ -821,12 +864,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="QTXpert Windows Android runner (outbound HTTPS only)")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--device-serial", help="Use only this ADB device")
+    parser.add_argument("--profile", help="Saved identity to use, so one laptop can serve several projects")
     subparsers = parser.add_subparsers(dest="command", required=True)
     pair_parser = subparsers.add_parser("pair", help="Pair this Windows machine with a one-time QTXpert token")
     pair_parser.add_argument("--api-url", required=True, help="QTXpert API origin or /api/v1 URL")
     pair_parser.add_argument("--token", required=True, help="One-time token created in QTXpert Test Execution")
     pair_parser.add_argument("--name", default=f"{platform.node()} Android runner")
     pair_parser.add_argument("--appium-url", default=DEFAULT_APPIUM_URL)
+    pair_parser.add_argument("--replace", action="store_true", help="Replace the project saved under this profile")
     subparsers.add_parser("doctor", help="Check local Appium, Python client, and ADB device state")
     run_parser = subparsers.add_parser("run", help="Poll QTXpert and execute queued Android runs")
     run_parser.add_argument("--once", action="store_true", help="Claim at most one run and exit")
@@ -839,6 +884,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.device_serial:
         os.environ[ANDROID_SERIAL_ENV] = args.device_serial
+    if args.profile:
+        os.environ[RUNNER_PROFILE_ENV] = args.profile
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
@@ -849,7 +896,7 @@ def main() -> int:
             print(json.dumps(result, indent=2))
             return 0 if result["ready"] else 2
         if args.command == "pair":
-            saved = pair(args.api_url, args.token, args.name, args.appium_url)
+            saved = pair(args.api_url, args.token, args.name, args.appium_url, replace=args.replace)
             LOG.info("Pairing complete. Runner token is DPAPI-protected for this Windows user at %s", saved)
             return 0
         return run_agent(once=args.once, poll_seconds=args.poll_seconds, autopilot_apk=args.autopilot_apk)

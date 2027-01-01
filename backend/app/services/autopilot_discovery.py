@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
+from contextlib import suppress
 from typing import Any, Dict, Iterable, Mapping, Optional
 
 from app.config import Settings
@@ -50,7 +51,8 @@ from app.services.appium_compat import (
 )
 from app.services.local_autopilot import LocalAndroidTarget, LocalAutopilotTransport, LocalDeviceUnavailable
 from app.services.autopilot_instructions import (
-    auth_binding_key, field_identity, is_transit, matches_module, is_primary_tab, repeated_primary_tab_name, scope_allows_navigation,
+    SERVER_ADDRESS_PREFIX, auth_binding_key, field_identity, is_primary_tab, is_server_address, is_transit, matches_module,
+    repeated_primary_tab_name, scope_allows_navigation,
 )
 from app.services.autopilot_labels import input_probe_guidance, observed_journey_label, observed_page_label
 
@@ -74,7 +76,7 @@ _SAFE_NAVIGATION_TERMS = {
     "menu", "more", "more options", "settings", "help", "about", "search", "skip", "back", "home",
     "dismiss", "scrim", "close", "got it",
     "login", "log in", "sign in", "register", "sign up", "forgot password",
-    "continue", "next", "unlock", "authenticate",
+    "continue", "next", "get started", "unlock", "authenticate",
     "forgot username", "privacy", "terms", "language", "profile",
     "explore", "explore as a guest", "learn more", "view details", "dashboard",
     "new note", "add note", "new checklist", "add checklist", "text note", "checklist",
@@ -87,6 +89,8 @@ _SAFE_NAVIGATION_TERMS = {
     "notifications", "documents", "services", "products", "overview",
     "insights", "security", "faq", "contact", "locations", "branches",
 }
+# First-run buttons that may be named on a page with input fields, such as "Set up your wallet".
+_FIRST_RUN_TERMS = {"get started", "next", "continue", "skip", "skip for now"}
 _SAFE_NAVIGATION_PATTERNS = (
     re.compile(r"^(?:view details|learn more|help|about|privacy|terms)$", re.I),
     re.compile(r"^(?:open|view|go to|show)\s+(?:account|accounts|cards|portfolio|investments|transactions|activity|rewards|offers|benefits|support|notifications|documents|services|products|overview|insights|security)$", re.I),
@@ -117,6 +121,9 @@ _ACTION_LABEL = re.compile(
 _TRANSACTION_VERBS = {"pay", "sell", "buy", "redeem", "withdraw", "trade", "invest", "transfer", "deposit"}
 _SWITCH_CLASS = re.compile(r"(?:switch|checkbox|radiobutton|togglebutton|seekbar|checkedtextview|slider|picker)$", re.I)
 # Balances, card numbers and dates start here. They are private and change between runs.
+_ADDRESS_BUTTONS = {
+    "health check", "check", "check connection", "test", "test connection", "connect", "verify", "verify connection", "save", "apply",
+}
 _CHANGING_VALUE = re.compile(r"[\d*\u2022\n]|\b(?:AED|USD|EUR|GBP|INR|SAR|xx+)\b", re.I)
 _APP_ERROR = re.compile(
     r"\b(?:unexpected (?:technical )?error|technical error|system error|service (?:is )?(?:currently |temporarily )?unavailable|"
@@ -1139,6 +1146,64 @@ class AutopilotDiscoveryService:
         return locators
 
     @classmethod
+    def _is_server_address(cls, control: DiscoveredControl) -> bool:
+        """The address of the customer's own server often stands next to Login. It is not a credential."""
+        return is_server_address(" ".join(
+            [control.semantic_label or "", control.content_description or "", (control.resource_id or "").rsplit("/", 1)[-1]]
+        ))
+
+    @classmethod
+    def supply_server_address(
+        cls, driver: Any, controls: list[DiscoveredControl], input_values: Mapping[str, str], appium_by: Any,
+        target_kind: str = "android",
+    ) -> bool:
+        """Enter the supplied server address, without which the app cannot sign in. True if the screen changed."""
+        supplied = {
+            key.removeprefix(SERVER_ADDRESS_PREFIX): value
+            for key, value in input_values.items() if key.startswith(SERVER_ADDRESS_PREFIX) and value
+        }
+        fields = [
+            item for item in controls
+            if item.enabled and item.input_capable and item.locators and cls._is_server_address(item)
+        ]
+        if not supplied or len(fields) != 1:
+            return False
+        value = supplied.get(field_identity(fields[0].semantic_label))
+        if value is None and len(set(supplied.values())) == 1:
+            value = next(iter(supplied.values()))
+        if value is None:
+            return False
+        try:
+            element = cls._find_discovered_element(driver, fields[0], appium_by)
+            if str(element.get_attribute("text") or "") == value:
+                return False
+            enter_observed_text(driver, element, value, target_kind=target_kind, verify_text=True)
+            buttons = [
+                item for item in controls
+                if item.enabled and item.clickable and not item.input_capable and item.locators
+                and cls._normalize(item.semantic_label) in _ADDRESS_BUTTONS
+            ]
+            for _attempt in range(3 if len(buttons) == 1 else 0):
+                time.sleep(1)  # The keyboard is moving and can cover or shift the button.
+                with suppress(Exception):
+                    driver.hide_keyboard()
+                try:
+                    time.sleep(1)
+                    cls._find_discovered_element(driver, buttons[0], appium_by).click()
+                    break
+                except AndroidDeviceDisconnected:
+                    raise
+                except Exception as exc:
+                    logging.getLogger(__name__).info("autopilot_stage=server_address_check outcome=%s", type(exc).__name__)
+            time.sleep(2)
+            return True
+        except AndroidDeviceDisconnected:
+            raise
+        except Exception as exc:
+            logging.getLogger(__name__).info("autopilot_stage=server_address outcome=%s", type(exc).__name__)
+            return False
+
+    @classmethod
     def _ensure_auth_input_semantics(
         cls,
         controls: list[DiscoveredControl],
@@ -1156,6 +1221,7 @@ class AutopilotDiscoveryService:
             control
             for control in controls
             if control.enabled and control.input_capable and control.locators
+            and not cls._is_server_address(control)
         ]
         # A staged login button is commonly disabled until a field is filled.
         # Its presence can ground field semantics, but it is not executable
@@ -1238,6 +1304,7 @@ class AutopilotDiscoveryService:
             for node in root.iter() if node.get("clickable") == "true" and node.get("package") and node.get("text")
         )
         tiles = cls._tile_captions(root)
+        inside_labels = cls._labels_inside_inputs(root)
         for index, node in enumerate(root.iter()):
             attrs = {str(k): str(v) for k, v in node.attrib.items()}
             class_name = attrs.get("class", "")
@@ -1273,7 +1340,9 @@ class AutopilotDiscoveryService:
             if not actionable:
                 continue
             label = raw_label
-            nearby_label = cls._input_context_label(recent_static_labels) if input_capable else None
+            nearby_label = (
+                inside_labels.get(node) or cls._input_context_label(recent_static_labels)
+            ) if input_capable else None
             if input_capable and nearby_label and cls._is_generic_input_label(label, class_name):
                 label = nearby_label
             if scrollable and (
@@ -1363,7 +1432,65 @@ class AutopilotDiscoveryService:
                     locators=locators,
                 )
             )
-        return cls.mark_page_entries(controls)
+        return cls.mark_page_entries(cls._contact_emails_as_test_data(controls))
+
+    @classmethod
+    def _labels_inside_inputs(cls, root: ET.Element) -> dict[ET.Element, str]:
+        """Find the label that is drawn inside the outline of a field.
+
+        Jetpack Compose lists such a label after its field, so the text before the
+        field belongs to the field above it or to the page.
+        """
+        def box(node: ET.Element) -> Optional[tuple[int, ...]]:
+            found = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", node.get("bounds", ""))
+            return tuple(map(int, found.groups())) if found else None
+
+        nodes = list(root.iter())
+        texts = []
+        for node in nodes:
+            text = re.sub(r"\s+", " ", node.get("text", "")).strip()
+            place = box(node)
+            if (
+                place and node.get("class") == "android.widget.TextView" and node.get("clickable") != "true"
+                and len(text) <= 80 and len(re.findall(r"[^\W\d_]", text)) >= 2 and not _CHANGING_VALUE.search(text)
+            ):
+                texts.append((place, text))
+        labels: dict[ET.Element, str] = {}
+        for node in nodes:
+            area = box(node) if node.get("class", "") in _INPUT_CLASSES else None
+            if area is None:
+                continue
+            inside = [
+                (place[1], text) for place, text in texts
+                if area[0] <= place[0] and area[1] <= place[1] and place[2] <= area[2] and place[3] <= area[3]
+            ]
+            if inside:
+                labels[node] = min(inside, key=lambda item: item[0])[1]
+        return labels
+
+    @classmethod
+    def _contact_emails_as_test_data(cls, controls: list[DiscoveredControl]) -> list[DiscoveredControl]:
+        """An email address next to other details, such as a licence key, is not a sign-in."""
+        inputs = [control for control in controls if control.input_capable]
+        credentials = [control for control in inputs if control.input_kind == "credential"]
+        others = [
+            control for control in inputs
+            if control.input_kind != "credential" and "search" not in control.semantic_label.casefold()
+        ]
+
+        def only_email(control: DiscoveredControl) -> bool:
+            words = f"{control.semantic_label} {control.resource_id} {control.content_description}".casefold()
+            return "email" in words.replace("-", "") and not re.search(r"user|login|log in|sign.?in|password|passcode|otp|code", words)
+
+        if (
+            not credentials or not others or not all(map(only_email, credentials))
+            or cls._auth_submit_control(controls, include_disabled=True) is not None
+        ):
+            return controls
+        return [
+            control.model_copy(update={"input_kind": "test_data"}) if control.input_kind == "credential" else control
+            for control in controls
+        ]
 
     @classmethod
     def _tile_captions(cls, root: ET.Element) -> dict[ET.Element, tuple[str, str]]:
@@ -1385,14 +1512,22 @@ class AutopilotDiscoveryService:
             found = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", node.get("bounds", ""))
             return tuple(map(int, found.groups())) if found else None
 
-        if any(is_input(node) and "search" not in cls._semantic_label(dict(node.attrib)).casefold() for node in nodes):
-            return {}
+        # On a form a tap could send what was typed, so only first-run buttons are named there.
+        has_form = any(
+            is_input(node) and "search" not in cls._semantic_label(dict(node.attrib)).casefold() for node in nodes
+        )
         counts = Counter(words(node) for node in nodes if words(node))
+        # A title can repeat the words of a button. The button is still clear when one tile holds them.
+        tile_counts = Counter(
+            (tile.get("class", ""), text) for tile in nodes if tile.get("clickable") == "true"
+            for text in {words(node) for node in tile.iter() if node is not tile and words(node)}
+        )
 
-        def is_caption(node: ET.Element) -> bool:
+        def is_caption(node: ET.Element, tile_class: str = "") -> bool:
             text = words(node)
+            unique = counts[text] == 1 or bool(tile_class) and tile_counts[(tile_class, text)] == 1
             return (
-                node.get("clickable") != "true" and not is_input(node) and counts[text] == 1 and len(text) <= 80
+                node.get("clickable") != "true" and not is_input(node) and unique and len(text) <= 80
                 and '"' not in text and not _CHANGING_VALUE.search(text) and len(re.findall(r"[^\W\d_]", text)) >= 3
                 and not cls._is_auth_entry_control(text)
             )
@@ -1424,7 +1559,9 @@ class AutopilotDiscoveryService:
                 ):
                     continue
                 caption = next((node for node in inside if words(node)), None)
-                if caption is None or not is_caption(caption):
+                if caption is None or not is_caption(caption, tile_class):
+                    continue
+                if has_form and cls._normalize(words(caption)) not in _FIRST_RUN_TERMS:
                     continue
                 if any(_CHANGING_VALUE.search(words(node)) for node in inside):
                     data_rows += 1
@@ -1434,6 +1571,8 @@ class AutopilotDiscoveryService:
                     re.sub(r"\s+", " ", words(caption)), f"//*[{kind} and .//*[{caption_path(caption)}]]",
                 )
                 used.add(caption)
+                continue
+            if has_form:
                 continue
             area = box(tile)
             parent = parents.get(tile)
@@ -1829,7 +1968,7 @@ class AutopilotDiscoveryService:
         # Discovery can map a transaction form but never advance a pre-filled
         # form into a commit/review step. Such steps belong to explicit UAT run.
         normalized = cls._normalize(label)
-        return normalized in {"continue", "next", "proceed", "done", "finish"}
+        return normalized in {"continue", "next", "get started", "proceed", "done", "finish"}
 
     @classmethod
     def _is_named_uat_navigation_control(cls, control: DiscoveredControl) -> bool:
@@ -3809,6 +3948,15 @@ class AutopilotDiscoveryService:
                 question_answered = False
                 # The question's path, while its form is being sent a second time.
                 answered_path: list[RuntimePromptBranchRef] = []
+                if (
+                    screen is not None and not stop_requested() and not request.observe_only
+                    and actions_attempted < request.max_actions and time.monotonic() < crawl_deadline
+                    and self.supply_server_address(
+                        driver, screen.controls, input_values, AppiumBy, "ios" if is_ios else "android",
+                    )
+                ):
+                    actions_attempted += 1
+                    screen, _ = capture(require_target=True)
                 while screen is not None and not stop_requested():
                     credential_controls = self._credential_controls(screen)
                     if not credential_controls:

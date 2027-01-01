@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -332,6 +333,9 @@ def _post_relay(client, url, headers, *, body=None, retry_write_errors=True) -> 
     raise AssertionError("No Android relay attempt was made.")
 
 
+NEXT_POLL_SECONDS = (0.1, 0.1, 0.2, 0.35)
+
+
 def run_session(client, base_url, headers, manifest, appium_url, ready_devices, prepare_apk, *, adb: str) -> None:
     parsed = urlparse(appium_url)
     if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1", "localhost"} or parsed.username:
@@ -339,7 +343,8 @@ def run_session(client, base_url, headers, manifest, appium_url, ready_devices, 
     session_url = f"{base_url}/{manifest['session_id']}"
     headers = {**headers, "X-QTXpert-Command-Recovery": "1"}
     last_answer = None
-    with tempfile.TemporaryDirectory(prefix="qtxpert-autopilot-") as directory, httpx.Client(
+    idle_polls = 0
+    with tempfile.TemporaryDirectory(prefix="qtxpert-autopilot-", ignore_cleanup_errors=True) as directory, httpx.Client(
         base_url=appium_url.rstrip("/") + "/", trust_env=False,
     ) as local_appium:
         apk = Path(directory) / "application.apk"
@@ -350,8 +355,11 @@ def run_session(client, base_url, headers, manifest, appium_url, ready_devices, 
                 if response.status_code in {401, 409}:
                     return
                 if response.status_code == 204:
-                    time.sleep(0.35)
+                    # The next command usually follows an answer at once; wait longer only when idle.
+                    time.sleep(NEXT_POLL_SECONDS[min(idle_polls, len(NEXT_POLL_SECONDS) - 1)])
+                    idle_polls += 1
                     continue
+                idle_polls = 0
                 response.raise_for_status()
                 command = response.json()
                 command_id = command["command_id"]
@@ -367,7 +375,9 @@ def run_session(client, base_url, headers, manifest, appium_url, ready_devices, 
                             raise ValueError("Appium evidence exceeded the command size limit.")
                     except (httpx.HTTPError, OSError, RuntimeError) as exc:
                         if command["name"] == "newSession" and not session.session_id:
-                            apk.unlink(missing_ok=True)
+                            # Windows keeps the file locked while an installation prompt is still open.
+                            with suppress(OSError):
+                                apk.unlink(missing_ok=True)
                         reason = _interruption(exc, command["name"])
                         logging.getLogger(__name__).warning("%s (%s)", reason, type(exc).__name__)
                         result = {"interrupted": reason}

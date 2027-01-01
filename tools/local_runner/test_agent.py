@@ -1,6 +1,7 @@
 """Fast standard-library tests for the local runner's fail-closed boundaries."""
 import hashlib
 import json
+import os
 import unittest
 from pathlib import Path
 import tempfile
@@ -9,11 +10,39 @@ from unittest.mock import MagicMock, call, patch
 
 import httpx
 
-from agent import compile_mobile_steps, normalize_api_url, inspect_local_stack, _download_artifact, execute_android_job, _case_error, _post_report, _prepare_autopilot_apk, _validate_startup_ui
+from agent import compile_mobile_steps, normalize_api_url, inspect_local_stack, _download_artifact, execute_android_job, _case_error, _post_report, _prepare_autopilot_apk, _validate_startup_ui, credential_path, pair
 from autopilot_android import AndroidSession, run_session
 
 
 class LocalRunnerProtocolTests(unittest.TestCase):
+    def test_each_profile_keeps_its_own_identity(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"LOCALAPPDATA": folder}):
+            os.environ.pop("QTXPERT_RUNNER_PROFILE", None)
+            self.assertEqual(credential_path().name, "local-runner.dpapi")
+            os.environ["QTXPERT_RUNNER_PROFILE"] = "Bank"
+            self.assertEqual(credential_path().name, "local-runner-bank.dpapi")
+            for unsafe in ("../other", "a b", "x" * 41):
+                os.environ["QTXPERT_RUNNER_PROFILE"] = unsafe
+                with self.assertRaises(ValueError):
+                    credential_path()
+
+    def test_pairing_never_silently_replaces_another_project(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"LOCALAPPDATA": folder}), \
+                patch("agent.inspect_local_stack", return_value={"ready": False}) as stack:
+            os.environ.pop("QTXPERT_RUNNER_PROFILE", None)
+            path = credential_path()
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"first project")
+            with self.assertRaisesRegex(RuntimeError, "--profile NAME"):
+                pair("https://design.example", "token", "name", "http://127.0.0.1:4723")
+            stack.assert_not_called()
+            self.assertEqual(path.read_bytes(), b"first project")
+            with self.assertRaisesRegex(RuntimeError, "not ready"):
+                pair("https://design.example", "token", "name", "http://127.0.0.1:4723", replace=True)
+            os.environ["QTXPERT_RUNNER_PROFILE"] = "bank"
+            with self.assertRaisesRegex(RuntimeError, "not ready"):
+                pair("https://design.example", "token", "name", "http://127.0.0.1:4723")
+
     def test_adb_formats_detect_only_online_devices(self):
         output = ("List of devices attached\n"
                   "emulator-5554          device product:sdk model:Pixel\n"
@@ -353,6 +382,8 @@ class LocalRunnerProtocolTests(unittest.TestCase):
                 self.assertEqual(lifecycle_calls, [] if keep_app_state else [
                     call.terminate_app("com.example.app"), call.activate_app("com.example.app"),
                 ])
+                cleared = call.execute_script("mobile: clearApp", {"appId": "com.example.app"})
+                self.assertEqual(driver.method_calls.count(cleared), 0 if keep_app_state else 1)
 
     def test_fill_values_do_not_leak_into_error_report(self):
         self.assertEqual(_case_error(RuntimeError("request contained private-value"), ["fill id :: password :: private-value"]), "request contained [redacted input]")
@@ -457,6 +488,15 @@ class LocalRunnerProtocolTests(unittest.TestCase):
             with self.subTest(expected):
                 (reply,) = self._start_session(**options)
                 self.assertIn(expected, reply["interrupted"])
+
+    def test_a_locked_application_file_does_not_stop_the_runner(self):
+        # An unanswered installation prompt keeps the APK open in Appium, and Windows refuses to delete it.
+        def in_use(*_args, **_options):
+            raise PermissionError(13, "in use")
+
+        with patch("autopilot_android.Path.unlink", new=in_use):
+            (reply,) = self._start_session(devices=[["usb-device"]], appium=httpx.ReadTimeout("slow"))
+        self.assertIn("accept any installation prompt", reply["interrupted"])
 
     def test_session_starts_when_the_phone_reappears(self):
         self.assertEqual(self._start_session(devices=[[], ["usb-device"]]), [{"value": {}}])
