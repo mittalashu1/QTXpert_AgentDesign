@@ -915,7 +915,7 @@ def main() -> int:
     pair_parser.add_argument("--api-url", required=True, help="QTXpert API origin or /api/v1 URL")
     pair_parser.add_argument("--token", default=os.environ.get(ENROLLMENT_CODE_ENV),
                              help=f"One-time code created in QTXpert. {ENROLLMENT_CODE_ENV} keeps it out of the process list")
-    pair_parser.add_argument("--name", default=f"{platform.node()} Android runner")
+    pair_parser.add_argument("--name", default=platform.node() or "Windows laptop")
     pair_parser.add_argument("--appium-url", default=DEFAULT_APPIUM_URL)
     pair_parser.add_argument("--replace", action="store_true", help="Replace the connection saved on this laptop")
     subparsers.add_parser("doctor", help="Check local Appium, Python client, and ADB device state")

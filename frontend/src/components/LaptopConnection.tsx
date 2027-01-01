@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Alert, Box, Button, Card, CardContent, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle,
-  Link, Stack, Typography,
+  Link, Stack, TextField, Typography,
 } from "@mui/material";
 import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
 import RadioButtonUncheckedIcon from "@mui/icons-material/RadioButtonUnchecked";
@@ -67,6 +67,12 @@ export default function LaptopConnection() {
     mutationFn: (laptopId: string) => localRunnersApi.revoke(laptopId),
     onSettled: refresh,
   });
+  const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
+  const rename = useMutation({
+    mutationFn: (laptop: { id: string; name: string }) => localRunnersApi.rename(laptop.id, laptop.name.trim()),
+    onSuccess: async () => { await refresh(); setRenaming(null); },
+  });
+  const closeManage = () => { setManaging(false); setRenaming(null); rename.reset(); disconnect.reset(); };
   // The setup window runs next to this page, so follow it closely while it is open.
   useQuery({
     queryKey: ["laptops-follow"],
@@ -143,26 +149,37 @@ export default function LaptopConnection() {
       </DialogActions>
     </Dialog>
 
-    <Dialog open={managing} onClose={() => setManaging(false)} fullWidth maxWidth="sm">
+    <Dialog open={managing} onClose={closeManage} fullWidth maxWidth="sm">
       <DialogTitle>Connected laptops</DialogTitle>
       <DialogContent>
         <Stack spacing={1.5}>
           <Typography variant="body2" color="text.secondary">Each laptop works in all your projects. Only you can use it.</Typography>
-          {laptops.map((laptop) => <Stack key={laptop.id} direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
+          {laptops.map((laptop) => renaming?.id === laptop.id ? <Stack key={laptop.id} component="form" direction="row" spacing={1}
+            alignItems="center" onSubmit={(event) => { event.preventDefault(); rename.mutate(renaming); }}>
+            <TextField autoFocus fullWidth size="small" label="Laptop name" value={renaming.name} slotProps={{ htmlInput: { maxLength: 120 } }}
+              onChange={(event) => setRenaming({ id: laptop.id, name: event.target.value })} />
+            <Button type="submit" size="small" variant="contained" disabled={!renaming.name.trim() || rename.isPending}>Save</Button>
+            <Button size="small" onClick={() => { setRenaming(null); rename.reset(); }}>Cancel</Button>
+          </Stack> : <Stack key={laptop.id} direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
             <Box>
               <Typography variant="body2" fontWeight={700}>{laptop.name}</Typography>
               <Typography variant="caption" color="text.secondary">
                 {laptop.status === "online" ? "Online" : "Offline"} · connected {new Date(laptop.created_at).toLocaleString()}
               </Typography>
             </Box>
-            <Button size="small" color="error" disabled={disconnect.isPending} aria-label={`Disconnect ${laptop.name}`}
-              onClick={() => disconnect.mutate(laptop.id)}>Disconnect</Button>
+            <Stack direction="row" sx={{ flexShrink: 0 }}>
+              <Button size="small" aria-label={`Rename ${laptop.name}`}
+                onClick={() => { rename.reset(); setRenaming({ id: laptop.id, name: laptop.name }); }}>Rename</Button>
+              <Button size="small" color="error" disabled={disconnect.isPending} aria-label={`Disconnect ${laptop.name}`}
+                onClick={() => disconnect.mutate(laptop.id)}>Disconnect</Button>
+            </Stack>
           </Stack>)}
           {!laptops.length && <Typography variant="body2">No laptop is connected.</Typography>}
+          {rename.isError && <Alert severity="error">{apiErrorMessage(rename.error, "The laptop could not be renamed.")}</Alert>}
           {disconnect.isError && <Alert severity="error">{apiErrorMessage(disconnect.error, "The laptop could not be disconnected.")}</Alert>}
         </Stack>
       </DialogContent>
-      <DialogActions><Button onClick={() => setManaging(false)}>Close</Button></DialogActions>
+      <DialogActions><Button onClick={closeManage}>Close</Button></DialogActions>
     </Dialog>
   </Card>;
 }
