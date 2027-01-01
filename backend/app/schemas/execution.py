@@ -175,9 +175,7 @@ class DefectCreate(BaseModel):
     title: str = Field(min_length=1, max_length=500)
     description: str = Field(min_length=1, max_length=10000)
     severity: str = Field(pattern="^(blocker|critical|major|minor|trivial)$")
-    # ``jira`` creates a local, evidence-linked draft and marks it ready for
-    # integration; it never sends an issue without an explicitly configured
-    # Jira connector and authenticated write scope.
+    # ``jira`` marks a defect that the person wants in Jira. POST /defects/{id}/jira sends it.
     integration_provider: Literal["local", "jira"] = "local"
 
 
@@ -195,16 +193,6 @@ class AutopilotDefectCreate(BaseModel):
     severity: str = Field(default="major", pattern="^(blocker|critical|major|minor|trivial)$")
     integration_provider: Literal["local", "jira"] = "local"
 
-
-class DefectJiraDraftOut(BaseModel):
-    """Safe Jira issue preview; no Atlassian mutation is performed here."""
-
-    defect_id: UUID
-    provider: Literal["jira"] = "jira"
-    configured: bool = False
-    status: Literal["not_configured", "ready_for_auth", "ready"]
-    message: str
-    issue_payload: dict
 
 class DefectOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)

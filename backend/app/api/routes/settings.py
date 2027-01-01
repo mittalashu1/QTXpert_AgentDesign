@@ -27,6 +27,12 @@ from app.schemas.integrations import (
     IntegrationStatus,
     IntegrationUserPreferencesIn,
     IntegrationUserPreferencesOut,
+    JiraConnectionIn,
+    JiraConnectionOut,
+)
+from app.services.autopilot_input_store import AutopilotInputStoreError
+from app.services.jira_connection import (
+    JiraAccount, JiraError, account_from, check_account, encrypt_token, jira_connection, jira_project_key, jira_site,
 )
 
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -56,9 +62,9 @@ INTEGRATION_CATALOG: tuple[IntegrationCatalogItem, ...] = (
         key="jira",
         label="Jira",
         category="Work tracking",
-        description="Import requirements and prepare evidence-linked defect drafts.",
-        capabilities=["requirements", "defects", "status sync"],
-        auth_methods=["Atlassian OAuth 2.0", "least-privilege API token"],
+        description="Create a Jira issue from a failed case. Works with Jira Cloud.",
+        capabilities=["defects"],
+        auth_methods=["API token"],
         recommended_scope="organization",
         docs_url="https://developer.atlassian.com/cloud/jira/platform/rest/v3/",
     ),
@@ -177,7 +183,7 @@ def _connection_out(connection: IntegrationConnection) -> IntegrationConnectionO
         external_project=connection.external_project,
         scopes=list(connection.scopes or []),
         metadata=dict(connection.metadata_json or {}),
-        secret_configured=bool(connection.secret_ref),
+        secret_configured=bool(connection.secret_ref or connection.encrypted_secret),
         last_tested_at=connection.last_tested_at,
         last_error=connection.last_error,
         created_at=connection.created_at,
@@ -338,6 +344,8 @@ async def update_integration(
     user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.QA_LEAD))],
 ):
     connection = await _owned_connection_or_404(db, connection_id, user)
+    if connection.encrypted_secret:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Change this connection on the Jira card.")
     changes = payload.model_dump(exclude_unset=True)
     if "project_id" in changes:
         if connection.scope == "project" and changes["project_id"] is None:
@@ -390,6 +398,100 @@ async def delete_integration(
     await db.delete(connection)
     await db.commit()
     return None
+
+
+async def _check_jira(connection: IntegrationConnection, account: JiraAccount) -> JiraConnectionOut:
+    connection.last_tested_at = datetime.now(timezone.utc)
+    try:
+        project_name = await check_account(account)
+    except JiraError as error:
+        connection.status, connection.last_error = "error", str(error)
+    else:
+        connection.status, connection.last_error = "configured", None
+        connection.metadata_json = {**(connection.metadata_json or {}), "project_name": project_name}
+    return _jira_out(connection)
+
+
+def _jira_out(connection: IntegrationConnection | None) -> JiraConnectionOut:
+    if connection is None or not connection.encrypted_secret:
+        return JiraConnectionOut(connected=False)
+    details = connection.metadata_json or {}
+    return JiraConnectionOut(
+        connected=connection.status == "configured", saved=True, site=connection.base_url, email=details.get("account_email"),
+        project_key=connection.external_project, project_name=details.get("project_name"),
+        problem=connection.last_error, checked_at=connection.last_tested_at,
+    )
+
+
+@router.get("/jira", response_model=JiraConnectionOut)
+async def get_jira(
+    db: Annotated[AsyncSession, Depends(get_db_session)], user: Annotated[User, Depends(get_current_user)],
+):
+    return _jira_out(await jira_connection(db, user.id))
+
+
+@router.put("/jira", response_model=JiraConnectionOut)
+async def connect_jira(
+    payload: JiraConnectionIn,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.QA_LEAD))],
+    settings: Annotated[Settings, Depends(get_settings)],
+):
+    """Save the connection and check it with Jira. The check creates nothing in Jira."""
+    connection = await jira_connection(db, user.id)
+    token = payload.api_token.get_secret_value().strip()
+    try:
+        site, project_key = jira_site(payload.site), jira_project_key(payload.project_key)
+        if not token:
+            saved = account_from(connection, settings)
+            # A saved token goes only to the site and account that it was entered for.
+            if (saved.site, saved.email) != (site, payload.email):
+                raise JiraError("Enter the API token again, because the site or the email changed.")
+            token = saved.token
+        encrypted = encrypt_token(settings, token)
+    except (JiraError, AutopilotInputStoreError) as error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(error)) from None
+    if connection is None:
+        connection = IntegrationConnection(owner_id=user.id, provider="jira", name="Jira", scope="organization", scopes=[])
+        db.add(connection)
+    connection.base_url, connection.external_project, connection.encrypted_secret = site, project_key, encrypted
+    connection.enabled, connection.secret_ref = True, None
+    connection.metadata_json = {"account_email": payload.email}
+    answer = await _check_jira(connection, JiraAccount(site, payload.email, token, project_key))
+    await db.flush()
+    _audit(db, user, "integration_connection_updated", str(connection.id), {
+        "provider": "jira", "status": connection.status, "external_call_made": True,
+    })
+    await db.commit()
+    return answer
+
+
+@router.post("/jira/test", response_model=JiraConnectionOut)
+async def test_jira(
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.QA_LEAD))],
+    settings: Annotated[Settings, Depends(get_settings)],
+):
+    connection = await jira_connection(db, user.id)
+    try:
+        account = account_from(connection, settings)
+    except (JiraError, AutopilotInputStoreError) as error:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error)) from None
+    answer = await _check_jira(connection, account)
+    await db.commit()
+    return answer
+
+
+@router.delete("/jira", status_code=status.HTTP_204_NO_CONTENT)
+async def disconnect_jira(
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    user: Annotated[User, Depends(require_roles(UserRole.ADMIN, UserRole.QA_LEAD))],
+):
+    connection = await jira_connection(db, user.id)
+    if connection is not None:
+        _audit(db, user, "integration_connection_deleted", str(connection.id), {"provider": "jira"})
+        await db.delete(connection)
+        await db.commit()
 
 
 @router.post("/integrations/{connection_id}/test", response_model=IntegrationConnectionTestOut)

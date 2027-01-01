@@ -30,10 +30,11 @@ import TimelineOutlinedIcon from "@mui/icons-material/TimelineOutlined";
 import RefreshOutlinedIcon from "@mui/icons-material/RefreshOutlined";
 import VisibilityOutlinedIcon from "@mui/icons-material/VisibilityOutlined";
 import { apiClient } from "@/services/apiClient";
-import { dashboardApi, executionPlansApi, executionsApi, uploadsApi } from "@/services/api";
+import { dashboardApi, executionPlansApi, executionsApi, defectsApi, uploadsApi } from "@/services/api";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
 import LoadFailedAlert from "@/components/LoadFailedAlert";
 import PageHeader from "@/components/PageHeader";
+import DefectIssue from "@/components/DefectIssue";
 import DefectLogDialog, { DefectSubmission } from "@/components/DefectLogDialog";
 import { usePhoneName } from "@/hooks/useLaptops";
 import { caseOutcome, executionOutcome, isRunActive, passPercent, runOutcome, runPath } from "@/utils/runs";
@@ -351,7 +352,9 @@ export default function TestReportsPage() {
 
   const createDefect = useMutation({
     mutationFn: ({ result, payload }: { result: ExecutionResult; payload: DefectSubmission }) =>
-      executionsApi.createDefect(result.id, payload).then((response) => response.data),
+      executionsApi.createDefect(result.id, payload).then(({ data }) => (
+        payload.integration_provider === "jira" ? defectsApi.sendToJira(data.id).then((sent) => sent.data) : data
+      )),
     onSuccess: () => {
       setDefectTarget(null);
       setDefectError("");
@@ -524,7 +527,7 @@ export default function TestReportsPage() {
               {ledgerError && <Alert severity="error" sx={{ mb: 1 }}>{ledgerError}</Alert>}
               {selectedRun.results.length === 0 ? <Alert severity="info">This run has no per-case results yet. Refresh while the worker is running.</Alert> : !selectedResults.length ? <Alert severity="info">No results match the current filter.</Alert> : <Stack spacing={0.9} sx={{ maxHeight: { lg: "calc(100vh - 520px)" }, overflowY: { lg: "auto" }, pr: { lg: 0.5 } }}>
                 {selectedResults.map((result) => <Box key={result.id} sx={{ p: 1.1, border: "1px solid", borderColor: result.status === "failed" ? "error.light" : "divider", borderRadius: 1.75 }}>
-                  <Stack direction={{ xs: "column", sm: "row" }} justifyContent="space-between" spacing={0.75}><Box sx={{ minWidth: 0, flex: 1 }}><Typography variant="body2" fontWeight={800}>{result.test_case_key} · {result.scenario}</Typography><Typography variant="caption" color={result.status === "failed" ? "error.main" : "text.secondary"}>{result.error_message || durationLabel(result.duration_ms)}</Typography></Box><Stack direction="row" spacing={0.6} alignItems="center" flexWrap="wrap" useFlexGap><Chip size="small" label={displayStatus(result.status)} color={resultColor(result.status)} />{(result.defects ?? []).map((defect) => <Chip key={defect.id} size="small" label={defect.defect_key} variant="outlined" color="error" />)}{result.status === "failed" && <Button size="small" color="error" variant="outlined" onClick={(event) => { event.stopPropagation(); setDefectError(""); setDefectTarget({ run: selectedRun, result }); }}>Log defect</Button>}</Stack></Stack>
+                  <Stack direction={{ xs: "column", sm: "row" }} justifyContent="space-between" spacing={0.75}><Box sx={{ minWidth: 0, flex: 1 }}><Typography variant="body2" fontWeight={800}>{result.test_case_key} · {result.scenario}</Typography><Typography variant="caption" color={result.status === "failed" ? "error.main" : "text.secondary"}>{result.error_message || durationLabel(result.duration_ms)}</Typography></Box><Stack direction="row" spacing={0.6} alignItems="center" flexWrap="wrap" useFlexGap><Chip size="small" label={displayStatus(result.status)} color={resultColor(result.status)} />{(result.defects ?? []).map((defect) => <DefectIssue key={defect.id} defect={defect} onSent={() => { void queryClient.invalidateQueries({ queryKey: ["executions", selectedProjectId] }); }} />)}{result.status === "failed" && !result.defects?.length && <Button size="small" color="error" variant="outlined" onClick={(event) => { event.stopPropagation(); setDefectError(""); setDefectTarget({ run: selectedRun, result }); }}>Log defect</Button>}</Stack></Stack>
                   {result.evidence && <Stack direction="row" spacing={0.8} flexWrap="wrap" useFlexGap sx={{ mt: 0.8 }}>{typeof result.evidence.final_url === "string" && <Chip size="small" variant="outlined" label={`URL: ${result.evidence.final_url}`} />}{typeof result.evidence.current_package === "string" && <Chip size="small" variant="outlined" label={`Package: ${result.evidence.current_package}`} />}{typeof result.evidence.screenshot_asset_id === "string" && <Button size="small" startIcon={<DownloadOutlinedIcon />} onClick={() => downloadEvidence(result.evidence!.screenshot_asset_id as string, `${selectedRun.name}-launch.png`)}>Screenshot</Button>}{typeof result.evidence.page_source_asset_id === "string" && <Button size="small" startIcon={<DownloadOutlinedIcon />} onClick={() => downloadEvidence(result.evidence!.page_source_asset_id as string, `${selectedRun.name}-page-source.xml`)}>Page source</Button>}</Stack>}
                   {result.traceability?.design_run_id && <Box component="details" sx={{ mt: 0.9 }}>
                     <Typography component="summary" variant="body2" sx={{ cursor: "pointer" }}>Case traceability</Typography>

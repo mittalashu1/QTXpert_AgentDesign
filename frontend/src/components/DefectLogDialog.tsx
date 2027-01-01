@@ -14,6 +14,8 @@ import {
   TextField,
   Typography,
 } from "@mui/material";
+import { useQuery } from "@tanstack/react-query";
+import { jiraQuery } from "@/services/jira";
 import BugReportOutlinedIcon from "@mui/icons-material/BugReportOutlined";
 
 export type DefectSubmission = {
@@ -38,11 +40,10 @@ type DefectLogDialogProps = {
 };
 
 /**
- * Local-first defect capture shared by Test Reports and Autopilot.
+ * Defect capture shared by Test Reports and Autopilot.
  *
  * The dialog makes the source failure and evidence visible before the user
- * saves. Choosing Jira creates an evidence-linked local draft only; a future
- * authenticated connector can submit the same normalized payload.
+ * saves. Choosing Jira also creates an issue in the connected Jira project.
  */
 export default function DefectLogDialog({
   open,
@@ -57,6 +58,7 @@ export default function DefectLogDialog({
   onClose,
   onSubmit,
 }: DefectLogDialogProps) {
+  const { data: jira } = useQuery(jiraQuery);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [severity, setSeverity] = useState<DefectSubmission["severity"]>("major");
@@ -91,7 +93,7 @@ export default function DefectLogDialog({
       <DialogContent dividers>
         <Stack spacing={1.5}>
           <Alert severity="info">
-            This defect is pre-populated from the failed {sourceLabel}. Execution metadata and opaque evidence asset references will be retained; secrets and raw evidence bytes are never copied into the issue record.
+            Filled in from the failed {sourceLabel}. Its screenshots stay linked in QTXpert.
           </Alert>
           <BoxlessSummary label="Test" value={`${testKey}${testTitle ? ` · ${testTitle}` : ""}`} />
           <BoxlessSummary label="Observed failure" value={failure || "Failure details were not returned by the runner."} />
@@ -109,11 +111,11 @@ export default function DefectLogDialog({
               <InputLabel id="defect-destination-label">Destination</InputLabel>
               <Select labelId="defect-destination-label" label="Destination" value={integrationProvider} onChange={(event) => setIntegrationProvider(event.target.value as DefectSubmission["integration_provider"])}>
                 <MenuItem value="local">QTXpert defect log</MenuItem>
-                <MenuItem value="jira">Jira draft (integration pending)</MenuItem>
+                <MenuItem value="jira" disabled={!jira?.connected}>{jira?.connected ? `QTXpert and Jira (${jira.project_name})` : "Jira (connect it in Settings first)"}</MenuItem>
               </Select>
             </FormControl>
           </Stack>
-          {integrationProvider === "jira" && <Alert severity="warning">Jira is a draft boundary in this release. QTXpert will save the defect locally with a ready-to-submit issue payload; it will not create a remote issue until Jira OAuth/write access is configured.</Alert>}
+          {integrationProvider === "jira" && <Alert severity="info">Saving also creates an issue in Jira. Everyone who can see that Jira project can read it.</Alert>}
           {error && <Alert severity="error">{error}</Alert>}
         </Stack>
       </DialogContent>

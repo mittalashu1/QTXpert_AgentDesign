@@ -48,6 +48,8 @@ class IntegrationConnection(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # Only an opaque pointer is persisted.  The referenced secret is resolved
     # by a future connector adapter at execution time.
     secret_ref: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    # Fernet ciphertext of a token that the person entered. It never leaves the server.
+    encrypted_secret: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     scopes: Mapped[Optional[list[str]]] = mapped_column(JSON, nullable=True)
     metadata_json: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
     last_tested_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

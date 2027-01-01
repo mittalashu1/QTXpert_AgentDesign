@@ -5,7 +5,7 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 
 IntegrationProvider = Literal[
@@ -213,6 +213,27 @@ class IntegrationConnectionTestOut(BaseModel):
     external_call_made: bool = False
     checked_at: datetime
     message: str
+
+
+class JiraConnectionIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    site: str = Field(min_length=1, max_length=300)
+    email: str = Field(min_length=3, max_length=254, pattern=r"^[^\s:@]+@[^\s:@]+$")
+    # Empty keeps the saved token.
+    api_token: SecretStr = Field(default=SecretStr(""), max_length=1000)
+    project_key: str = Field(min_length=1, max_length=40)
+
+
+class JiraConnectionOut(BaseModel):
+    connected: bool
+    saved: bool = False
+    site: str | None = None
+    email: str | None = None
+    project_key: str | None = None
+    project_name: str | None = None
+    problem: str | None = None
+    checked_at: datetime | None = None
 
 
 class IntegrationUserPreferencesIn(BaseModel):
