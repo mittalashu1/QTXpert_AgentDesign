@@ -357,7 +357,8 @@ export interface ManualCaseResult {
 export interface LocalDeviceRunner {
   id: string;
   name: string;
-  status: "pending" | "active" | "online" | "revoked" | string;
+  /** "active" is connected but offline. */
+  status: "active" | "online";
   platforms: ExecutionTargetKind[];
   devices: string[];
   autopilot_android: boolean;

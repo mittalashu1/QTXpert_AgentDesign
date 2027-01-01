@@ -12,6 +12,7 @@ from app.api.middleware import AuditTrailMiddleware
 from app.api.routes.local_runners import _digest
 from app.auth.jwt import create_token
 from app.config import get_settings
+from app.database.models.config_and_audit import AuditLog
 from app.database.models.execution import ExecutionResult, ExecutionRun, ExecutionStatus, ResultStatus
 from app.database.models.execution_plan import ExecutionPlan
 from app.database.models.generation_run import GenerationRun
@@ -111,6 +112,7 @@ async def world(client, monkeypatch):
         # Results reference cases without a cascade, so remove runs first.
         await db.execute(ExecutionRun.__table__.delete().where(ExecutionRun.project_id == project.id))
         await db.execute(Project.__table__.delete().where(Project.id == project.id))
+        await db.execute(AuditLog.__table__.delete().where(AuditLog.user_id == user.id))
         await db.execute(User.__table__.delete().where(User.id == user.id))
         await db.commit()
     await engine.dispose()

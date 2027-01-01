@@ -22,7 +22,7 @@ import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
 import { apiClient } from "@/services/apiClient";
-import { autopilotActivityApi, autopilotDefectsApi, documentIntelligenceApi, localRunnersApi, uploadsApi } from "@/services/api";
+import { autopilotActivityApi, autopilotDefectsApi, documentIntelligenceApi, uploadsApi } from "@/services/api";
 import { startAutopilotAnalysis } from "@/services/autopilotStart";
 import {
   AutopilotRequestUnconfirmed, isTemporaryAutopilotError, readAutopilotWithRetry, START_READ_DELAYS, startAutopilotOperation,
@@ -33,7 +33,8 @@ import { useSelectedProject } from "@/hooks/useSelectedProject";
 import RepositoryDocumentsPicker from "@/components/RepositoryDocumentsPicker";
 import AutopilotTestDataPicker, { EMPTY_TEST_DATA_SELECTION, type TestDataSelection } from "@/components/AutopilotTestDataPicker";
 import RepositoryAssetPicker from "@/components/RepositoryAssetPicker";
-import LocalRunnerPairing from "@/components/LocalRunnerPairing";
+import LaptopConnection from "@/components/LaptopConnection";
+import { useLaptops } from "@/hooks/useLaptops";
 import { repositoryAssetExtension, useRepositoryAssets } from "@/components/repositoryAssets";
 import DefectLogDialog, { type DefectSubmission } from "@/components/DefectLogDialog";
 import AutopilotFixtureDialog from "@/components/AutopilotFixtureDialog";
@@ -1318,13 +1319,7 @@ export default function AutopilotPage() {
   const [pairedDeviceValue, setPairedDeviceValue] = useState("");
   const [keepAppData, setKeepAppData] = useState(() => localStorage.getItem(KEEP_APP_DATA_KEY) === "yes");
   const [cloudDevices, setCloudDevices] = useState(DEFAULT_CLOUD_DEVICES);
-  const localRunners = useQuery({
-    queryKey: ["paired-runners", selectedProjectId],
-    queryFn: () => localRunnersApi.list(selectedProjectId!).then((response) => response.data),
-    enabled: Boolean(selectedProjectId),
-    refetchOnWindowFocus: true,
-    refetchInterval: androidProvider === "local_runner" ? 15000 : false,
-  });
+  const { query: localRunners, laptops, online: onlineRunners, ready: readyRunners, devices: pairedDevices } = useLaptops(pairedDeviceValue);
   const [busy, setBusy] = useState(false);
   const [analysisJobInProgress, setAnalysisJobInProgress] = useState<string | null>(null);
   const [stopBusy, setStopBusy] = useState(false);
@@ -2303,9 +2298,9 @@ export default function AutopilotPage() {
     if (target.provider === "local_runner") {
       if (localRunners.isPending) return "Checking paired Android devices…";
       if (localRunners.isError) return "Could not load paired devices. Refresh the device list.";
-      if (!pairedRunners.length) return "Pair the computer connected to your Android phone with this project.";
-      if (!onlineRunners.length) return "Local Runner is offline. Start it on the paired computer, then refresh devices.";
-      if (!onlineAndroidRunners.length) return "Update the online runner to a version with Android Autopilot support.";
+      if (!laptops.length) return "Press Connect local phone at the top of this page.";
+      if (!onlineRunners.length) return "Your laptop is offline. Turn it on and sign in to Windows.";
+      if (!readyRunners.length) return "Your laptop is still being set up. If this does not change, connect it again at the top of this page.";
       if (!pairedDevices.length) return "Connect and unlock the Android phone. If prompted, allow USB debugging.";
       if (!target.local_runner_id) return pairedDeviceValue
         ? "The selected Android device is unavailable. Choose an online device."
@@ -3103,12 +3098,6 @@ export default function AutopilotPage() {
     } finally { setDeleteReportBusy(false); }
   };
 
-  const pairedRunners = (localRunners.data ?? []).filter((runner) => ["active", "online"].includes(runner.status));
-  const onlineRunners = pairedRunners.filter((runner) => runner.status === "online");
-  const onlineAndroidRunners = onlineRunners.filter((runner) => runner.autopilot_android && runner.platforms.includes("android"));
-  const pairedDevices = onlineAndroidRunners.flatMap((runner) => runner.devices.map((serial) => ({
-    runnerId: runner.id, serial, value: `${runner.id}/${serial}`, label: `${runner.name} · ${serial}`,
-  })));
   const selectedPairedDevice = pairedDevices.find((device) => device.value === pairedDeviceValue)
     ?? (pairedDevices.length === 1 ? pairedDevices[0] : undefined);
   const activeTargetKind = analysis?.target_kind || targetKind;
@@ -3117,9 +3106,6 @@ export default function AutopilotPage() {
   const startTargetIssue = executionTargetIssue(startExecutionTarget);
   const startAnalysisIssue = analysisTargetIssue(startExecutionTarget);
   const runtimeTargetIssue = executionTargetIssue(currentExecutionTarget);
-  const offlineRunnerLastSeen = !onlineRunners.length
-    ? pairedRunners.flatMap((runner) => runner.last_seen_at ? [runner.last_seen_at] : []).sort().at(-1)
-    : undefined;
   const suiteActive = Boolean(suiteProgress && suiteProgress.jobId === analysis?.job_id);
   const currentJobId = analysisJobInProgress || analysis?.job_id || requestedJobId;
   const currentActivity = workspaceActivity && (!currentJobId || currentJobId === workspaceActivity.job_id) ? workspaceActivity : null;
@@ -3347,10 +3333,6 @@ export default function AutopilotPage() {
     scrollToSection("autopilot-scope");
   };
 
-  const pairRunner = startExecutionTarget?.provider === "local_runner"
-    && localRunners.isSuccess && pairedRunners.length === 0 && selectedProjectId
-    ? <LocalRunnerPairing key={selectedProjectId} projectId={selectedProjectId} projectName={selectedProject?.name} />
-    : null;
   const keepAppDataChoice = <Box>
     <FormControlLabel control={<Checkbox size="small" checked={keepAppData} disabled={deviceWorkBusy}
       onChange={(event) => {
@@ -3394,6 +3376,8 @@ export default function AutopilotPage() {
       <Button variant="outlined" startIcon={<FolderOutlinedIcon />} disabled={deviceWorkBusy}
         onClick={() => setSavedAnalysesOpen(true)}>Saved analyses</Button>
     </Stack>
+
+    <LaptopConnection />
 
     <Accordion id="autopilot-scope" variant="outlined" expanded={scopeExpanded} onChange={(_, expanded) => setScopeExpanded(expanded)} sx={{ borderRadius: "12px !important", overflow: "hidden", "&::before": { display: "none" }, "&.Mui-expanded": { my: 0 }, scrollMarginTop: 16 }}>
       <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />} aria-controls="autopilot-scope-content" id="autopilot-scope-header" sx={{ px: { xs: 1.25, md: 1.75 }, minHeight: 58, "& .MuiAccordionSummary-content": { my: .8, minWidth: 0 } }}>
@@ -3477,7 +3461,7 @@ export default function AutopilotPage() {
               setError("");
             }}>
             <MenuItem value="" disabled>Choose a provider</MenuItem>
-            <MenuItem value="local_runner">Local Runner</MenuItem>
+            <MenuItem value="local_runner">Local phone</MenuItem>
             <MenuItem value="browserstack">BrowserStack</MenuItem>
           </TextField>
         </Grid>}
@@ -3496,14 +3480,8 @@ export default function AutopilotPage() {
               </TextField>
               <Button size="small" disabled={deviceWorkBusy || localRunners.isFetching}
                 onClick={() => void localRunners.refetch()}>Refresh devices</Button>
-              {pairRunner}
             </Stack>
-            {startTargetIssue && <Stack direction="row" alignItems="center" spacing={.5}>
-              <Typography variant="body2" color="text.secondary" role="status">{startTargetIssue}</Typography>
-              {offlineRunnerLastSeen && <FieldHint label="Last runner connection">
-                Last seen {new Date(offlineRunnerLastSeen).toLocaleString()}.
-              </FieldHint>}
-            </Stack>}
+            {startTargetIssue && <Typography variant="body2" color="text.secondary" role="status">{startTargetIssue}</Typography>}
             {keepAppDataChoice}
           </Stack>
         </Grid>}

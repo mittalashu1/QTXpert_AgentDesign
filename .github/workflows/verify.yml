@@ -21,12 +21,17 @@ jobs:
       - name: Validate PowerShell startup scripts
         shell: pwsh
         run: |
-          foreach ($script in @('setup.ps1', 'start.ps1')) {
+          foreach ($script in @('setup.ps1', 'start.ps1', 'connect.ps1')) {
             $tokens = $null
             $errors = $null
             [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Get-Location) $script), [ref]$tokens, [ref]$errors) | Out-Null
             if ($errors) { throw ($errors | Out-String) }
           }
+      # A new laptop: nothing is reused, and Windows PowerShell 5.1 runs the script.
+      - name: Connect this machine as a new laptop
+        timeout-minutes: 15
+        shell: pwsh
+        run: python test_connect.py
 
   backend:
     runs-on: ubuntu-latest
@@ -77,5 +82,7 @@ jobs:
           node-version: "20"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
+      - name: The website serves the current laptop runner
+        run: for file in public/laptop/*; do cmp "$file" "../tools/local_runner/$(basename "$file")"; done
       - run: npm ci
       - run: npm run build

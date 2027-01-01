@@ -174,9 +174,9 @@ export const executionPlansApi = {
 };
 
 export const localRunnersApi = {
-  list: (projectId: string) => apiClient.get<LocalDeviceRunner[]>("/local-runners", { params: { project_id: projectId } }),
-  createEnrollment: (project_id: string, name = "Windows Android runner") =>
-    apiClient.post<{ runner_id: string; enrollment_token: string; expires_in_seconds: number }>("/local-runners/enrollment", { project_id, name }),
+  list: () => apiClient.get<LocalDeviceRunner[]>("/local-runners"),
+  createEnrollment: () =>
+    apiClient.post<{ runner_id: string; enrollment_token: string; expires_in_seconds: number }>("/local-runners/enrollment", {}),
   revoke: (runnerId: string) => apiClient.delete(`/local-runners/${runnerId}`),
 };
 

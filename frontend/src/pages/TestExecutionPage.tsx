@@ -39,14 +39,15 @@ import OpenInNewOutlinedIcon from "@mui/icons-material/OpenInNewOutlined";
 import SearchOutlinedIcon from "@mui/icons-material/SearchOutlined";
 import SaveOutlinedIcon from "@mui/icons-material/SaveOutlined";
 import { AxiosError } from "axios";
-import { executionPlansApi, executionsApi, localRunnersApi, testCasesApi, uploadsApi } from "@/services/api";
+import { executionPlansApi, executionsApi, testCasesApi, uploadsApi } from "@/services/api";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
 import LoadFailedAlert from "@/components/LoadFailedAlert";
 import PageHeader from "@/components/PageHeader";
 import RepositoryAssetPicker from "@/components/RepositoryAssetPicker";
 import ManualResultsDialog from "@/components/ManualResultsDialog";
 import NewFixtureValue from "@/components/NewFixtureValue";
-import LocalRunnerPairing, { LOCAL_RUNNER_START_COMMAND } from "@/components/LocalRunnerPairing";
+import LaptopConnection from "@/components/LaptopConnection";
+import { useLaptops } from "@/hooks/useLaptops";
 import { repositoryAssetExtension, useRepositoryAssets } from "@/components/repositoryAssets";
 import type {
   AuthoredAutomation, ExecutionFixtureBinding, ExecutionPlan, ExecutionPlanCase, ExecutionProvider, ExecutionRun,
@@ -268,20 +269,7 @@ export default function TestExecutionPage() {
     }).then((response) => response.data),
     enabled: Boolean(planId && selectedFixtureKeys.length && (targetKind === "web" ? baseUrl.trim() : appAssetId)),
   });
-  const runners = useQuery({
-    queryKey: ["paired-runners", selectedProjectId],
-    queryFn: () => localRunnersApi.list(selectedProjectId!).then((response) => response.data),
-    enabled: Boolean(selectedProjectId),
-    refetchInterval: (query) => query.state.data?.some((runner) => runner.status !== "revoked") ? 15000 : false,
-  });
-  const runnerRecords = runners.data ?? [];
-  const onlineRunners = runnerRecords.filter((runner) => runner.status === "online");
-  const offlineRunner = onlineRunners.length === 0 && runnerRecords.some((runner) => runner.status === "active");
-  const pairedDevices = onlineRunners
-    .filter((runner) => runner.autopilot_android && runner.platforms.includes("android"))
-    .flatMap((runner) => runner.devices.map((serial) => ({
-      id: runner.id, serial, value: `${runner.id}/${serial}`, label: `${runner.name} · ${serial}`,
-    })));
+  const { query: runners, devices: pairedDevices } = useLaptops(`${localRunnerId}/${deviceName}`);
   const sourceRun = useMemo(
     () => currentPlan?.source_generation_run_id
       ? (history.data ?? []).find((item) => item.id === currentPlan.source_generation_run_id)
@@ -593,28 +581,7 @@ export default function TestExecutionPage() {
         description="Run selected Test Design cases on a paired Android device, BrowserStack, or Playwright and review their evidence."
       />
 
-      {selectedProjectId && <Card variant="outlined" sx={{ mb: 2 }}>
-        <CardContent>
-          <Stack direction={{ xs: "column", sm: "row" }} justifyContent="space-between" spacing={1.5} alignItems={{ sm: "center" }}>
-            <Box>
-              <Typography variant="subtitle1" fontWeight={800}>Local Android runner</Typography>
-              <Typography variant="body2" color="text.secondary">
-                {runners.isPending ? "Checking runner status…" : runners.isError ? "Could not load runner status."
-                  : onlineRunners.length
-                    ? `${pairedDevices.length} Android device${pairedDevices.length === 1 ? "" : "s"} available`
-                    : offlineRunner
-                      ? "The paired runner is offline. Start the runner on the paired laptop."
-                      : "Pair a Windows laptop to run tests on its USB phone or emulator."}
-              </Typography>
-              {offlineRunner && <Typography variant="caption" component="div" color="text.secondary"><code>{LOCAL_RUNNER_START_COMMAND}</code></Typography>}
-            </Box>
-            <Stack direction="row" spacing={1}>
-              <Button size="small" onClick={() => void runners.refetch()}>Refresh runner status</Button>
-              <LocalRunnerPairing key={selectedProjectId} projectId={selectedProjectId} projectName={selectedProject?.name} />
-            </Stack>
-          </Stack>
-        </CardContent>
-      </Card>}
+      <Box sx={{ mb: 2 }}><LaptopConnection /></Box>
 
       <Stepper activeStep={activeStep} alternativeLabel sx={{ mb: 2 }}>
         {STEPS.map((label) => <Step key={label}><StepLabel>{label}</StepLabel></Step>)}
@@ -852,7 +819,7 @@ export default function TestExecutionPage() {
                           helperText={runners.isError ? "Could not load paired devices." : undefined}
                           onChange={(event) => {
                             const selected = pairedDevices.find((device) => device.value === event.target.value);
-                            setLocalRunnerId(selected?.id || "");
+                            setLocalRunnerId(selected?.runnerId || "");
                             setDeviceName(selected?.serial || "");
                             setPreflightSignature("");
                           }}>

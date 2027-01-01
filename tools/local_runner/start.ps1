@@ -5,6 +5,8 @@ param(
     [ValidateRange(1,8)][int]$EmulatorCores = 2,
     [ValidateRange(30,1800)][int]$BootTimeoutSeconds = 900,
     [switch]$UsbDevice,
+    # Used when Windows starts: do not wait for a phone, and start no emulator.
+    [switch]$AtSignIn,
     [string]$JavaHome,
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$')][string]$Profile
 )
@@ -13,9 +15,12 @@ $ErrorActionPreference = "Stop"
 $runnerDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $runnerPython = Join-Path $runnerDir ".venv\Scripts\python.exe"
 if (-not (Test-Path -LiteralPath $runnerPython)) { throw "Run tools/local_runner/setup.ps1 first." }
-$sdkRoot = $env:ANDROID_SDK_ROOT
-if (-not $sdkRoot) { $sdkRoot = $env:ANDROID_HOME }
-if (-not $sdkRoot) { $sdkRoot = Join-Path $env:LOCALAPPDATA "Android\Sdk" }
+# Tools that connect.ps1 installed because the laptop did not have them.
+$toolsDir = Join-Path $env:LOCALAPPDATA "QTXpert\tools"
+$defaultSdk = Join-Path $env:LOCALAPPDATA "Android\Sdk"
+$sdkRoot = @((Join-Path $toolsDir "android-sdk"), $env:ANDROID_SDK_ROOT, $env:ANDROID_HOME, $defaultSdk) |
+    Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ "platform-tools\adb.exe")) } | Select-Object -First 1
+if (-not $sdkRoot) { $sdkRoot = $defaultSdk }
 $env:ANDROID_SDK_ROOT = $sdkRoot
 $env:ANDROID_HOME = $sdkRoot
 $env:ANDROID_USER_HOME = Join-Path $env:USERPROFILE ".android"
@@ -34,7 +39,7 @@ if ($UsbDevice) {
     $agentOptions = @('--device-serial', $deviceSerial)
 }
 
-if (-not $UsbDevice -and -not $EmulatorName) {
+if (-not $UsbDevice -and -not $EmulatorName -and -not $AtSignIn) {
     foreach ($candidate in @('QTXpert_Android14', 'QTXpert_Android16')) {
         if (Test-Path -LiteralPath (Join-Path $env:ANDROID_USER_HOME "avd\$candidate.ini")) { $EmulatorName = $candidate; break }
     }
@@ -76,19 +81,46 @@ if ($EmulatorName) {
     if (-not $deviceOnline) { throw "Android emulator '$EmulatorName' did not complete boot within $BootTimeoutSeconds seconds. Check emulator logs, free disk space and available memory." }
 }
 
+if (-not $AppiumEntry) {
+    $installedEntry = Join-Path $env:LOCALAPPDATA "QTXpert\android-runner\node_modules\appium\build\lib\main.js"
+    if (Test-Path -LiteralPath $installedEntry) { $AppiumEntry = $installedEntry }
+}
+$installedHome = Join-Path $env:LOCALAPPDATA "QTXpert\android-runner\appium-home"
+if (-not $env:APPIUM_HOME -and (Test-Path -LiteralPath $installedHome)) { $env:APPIUM_HOME = $installedHome }
+$node = Join-Path $toolsDir "node\node.exe"
+if (-not (Test-Path -LiteralPath $node)) { $node = (Get-Command node -ErrorAction SilentlyContinue).Source }
+if (-not $JavaHome) {
+    $javaCandidates = @((Join-Path $toolsDir "java"), $env:JAVA_HOME)
+    $javaCommand = Get-Command java.exe -ErrorAction SilentlyContinue
+    if ($javaCommand) {
+        $javaCandidates += Split-Path -Parent (Split-Path -Parent $javaCommand.Source)
+    }
+    if ($env:ProgramFiles) {
+        $javaCandidates += Join-Path $env:ProgramFiles 'Android\Android Studio\jbr'
+        $javaCandidates += @(Get-ChildItem -LiteralPath (Join-Path $env:ProgramFiles 'Java') -Directory -Filter 'jdk-*' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -ExpandProperty FullName)
+    }
+    $JavaHome = $javaCandidates | Where-Object {
+        $_ -and (Test-Path -LiteralPath (Join-Path $_ 'bin\java.exe') -PathType Leaf)
+    } | Select-Object -First 1
+}
+$javaReady = $JavaHome -and (Test-Path -LiteralPath (Join-Path $JavaHome 'bin\java.exe') -PathType Leaf)
+if ($javaReady) {
+    $env:JAVA_HOME = (Resolve-Path -LiteralPath $JavaHome).Path
+    $env:PATH = "$(Join-Path $env:JAVA_HOME 'bin');$env:PATH"
+}
+if ($javaReady -and $node -and $AppiumEntry -and (Test-Path -LiteralPath $AppiumEntry)) {
+    # The runner starts Appium with this whenever it is not running.
+    $env:QTXPERT_APPIUM_COMMAND = ConvertTo-Json -Compress @($node, $AppiumEntry, "--address", "127.0.0.1", "--port", "4723")
+}
+
 $serverReady = $false
 try { $serverReady = (Invoke-RestMethod "http://127.0.0.1:4723/status" -TimeoutSec 5).value.ready } catch {}
-if (-not $serverReady) {
-    if (-not $AppiumEntry) {
-        $installedEntry = Join-Path $env:LOCALAPPDATA "QTXpert\android-runner\node_modules\appium\build\lib\main.js"
-        if (Test-Path -LiteralPath $installedEntry) { $AppiumEntry = $installedEntry }
-    }
+if (-not $serverReady -and -not $AtSignIn) {
     if (-not $AppiumEntry -or -not (Test-Path -LiteralPath $AppiumEntry)) {
         throw "Specify -AppiumEntry with the Appium main.js path from your installed Appium package."
     }
-    $node = (Get-Command node -ErrorAction Stop).Source
-    $installedHome = Join-Path $env:LOCALAPPDATA "QTXpert\android-runner\appium-home"
-    if (-not $env:APPIUM_HOME -and (Test-Path -LiteralPath $installedHome)) { $env:APPIUM_HOME = $installedHome }
+    if (-not $node) { throw "Appium needs Node.js. Install it, or connect this laptop again from QTXpert." }
     $portAlreadyListening = $false
     $tcpClient = $null
     try {
@@ -100,26 +132,9 @@ if (-not $serverReady) {
         }
     } catch {} finally { if ($tcpClient) { $tcpClient.Close() } }
     if (-not $portAlreadyListening) {
-        if (-not $JavaHome) {
-            $javaCandidates = @($env:JAVA_HOME)
-            $javaCommand = Get-Command java.exe -ErrorAction SilentlyContinue
-            if ($javaCommand) {
-                $javaCandidates += Split-Path -Parent (Split-Path -Parent $javaCommand.Source)
-            }
-            if ($env:ProgramFiles) {
-                $javaCandidates += Join-Path $env:ProgramFiles 'Android\Android Studio\jbr'
-                $javaCandidates += @(Get-ChildItem -LiteralPath (Join-Path $env:ProgramFiles 'Java') -Directory -Filter 'jdk-*' -ErrorAction SilentlyContinue |
-                    Sort-Object LastWriteTime -Descending | Select-Object -ExpandProperty FullName)
-            }
-            $JavaHome = $javaCandidates | Where-Object {
-                $_ -and (Test-Path -LiteralPath (Join-Path $_ 'bin\java.exe') -PathType Leaf)
-            } | Select-Object -First 1
-        }
-        if (-not $JavaHome -or -not (Test-Path -LiteralPath (Join-Path $JavaHome 'bin\java.exe') -PathType Leaf)) {
+        if (-not $javaReady) {
             throw "Appium needs Java to install and verify Android APKs. Specify -JavaHome with the installed JDK directory."
         }
-        $env:JAVA_HOME = (Resolve-Path -LiteralPath $JavaHome).Path
-        $env:PATH = "$(Join-Path $env:JAVA_HOME 'bin');$env:PATH"
         Start-Process -FilePath $node -ArgumentList @("`"$AppiumEntry`"", "--address", "127.0.0.1", "--port", "4723") -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logDir "appium.out.log") -RedirectStandardError (Join-Path $logDir "appium.err.log") | Out-Null
     }
     for ($attempt = 0; $attempt -lt 120; $attempt++) {
@@ -131,12 +146,14 @@ if (-not $serverReady) {
 }
 
 $agentPath = Join-Path $runnerDir "agent.py"
-& $runnerPython $agentPath @agentOptions doctor
-if ($LASTEXITCODE -ne 0) { throw "The device stack needs attention; see the doctor result above." }
+if (-not $AtSignIn) {
+    & $runnerPython $agentPath @agentOptions doctor
+    if ($LASTEXITCODE -ne 0) { throw "The device stack needs attention; see the doctor result above." }
+}
 $credentialName = if ($Profile) { "local-runner-$($Profile.ToLowerInvariant()).dpapi" } else { "local-runner.dpapi" }
 $credentials = Join-Path $env:LOCALAPPDATA "QTXpert\$credentialName"
 if (-not (Test-Path -LiteralPath $credentials)) {
-    Write-Host "Android and Appium are ready. Pair this laptop from QTXpert Test Execution to start the outbound runner."
+    Write-Host "This laptop is not connected yet. Press Connect local phone in QTXpert Autopilot."
     exit 0
 }
 $profilePattern = if ($Profile) { '(?:^|\s)--profile\s+"?{0}"?(?=\s|$)' -f [regex]::Escape($Profile) } else { $null }
