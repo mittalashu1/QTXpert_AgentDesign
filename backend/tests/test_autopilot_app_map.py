@@ -120,7 +120,7 @@ def test_an_expired_session_at_the_start_is_not_part_of_the_routes(tmp_path, mon
         service.expand_discovered_coverage(analysis, discovery), discovery, input_values=values,
     )
 
-    opened = next(test for test in bundle.tests if test.title == "Accounts \u2014 Open and inspect Accounts")
+    opened = next(test for test in bundle.tests if test.test_id.startswith("QT-RUNTIME-PAGE-") and test.page_label == "Accounts")
     assert opened.readiness == "executable"
     # The sign-in form is the start, so Login is needed once and never on the notice.
     assert [step.screen_id for step in opened.steps if step.action == "tap"] == ["screen-002"]
@@ -251,7 +251,7 @@ def test_a_case_taps_login_where_it_is_after_typing(tmp_path, monkeypatch, keybo
     bundle = AutopilotIRCompiler().compile_bundle(
         service.expand_discovered_coverage(analysis, discovery), discovery, input_values=values,
     )
-    case = next(test for test in bundle.tests if test.title == "Accounts \u2014 Open and inspect Accounts")
+    case = next(test for test in bundle.tests if test.test_id.startswith("QT-RUNTIME-PAGE-") and test.page_label == "Accounts")
 
     class Element:
         def __init__(self, driver, name):
@@ -478,7 +478,7 @@ def test_the_cases_of_a_deep_page_run_and_hold_no_personal_data(tmp_path, monkey
     plan, cases = _bank_cases(tmp_path, result)
 
     for page in ("PayDay Card", "Send Money", "Utilities"):
-        opened = next(test for test in cases if test.title.endswith(f"Open and inspect {page}"))
+        opened = next(test for test in cases if test.title.startswith(f"{page} opens and shows "))
         assert opened.readiness == "executable", (page, opened.readiness_reason)
     told = "\n".join([text for test in plan for text in (test.title, test.objective, *test.expected)])
     steps = " ".join(f"{step.description} {step.target} {step.locator_value}" for test in cases for step in test.steps)
@@ -488,13 +488,16 @@ def test_the_cases_of_a_deep_page_run_and_hold_no_personal_data(tmp_path, monkey
     assert not any(step.target == "Continue" and step.action == "tap" for test in cases for step in test.steps)
 
 
-def test_a_mapped_app_keeps_no_case_that_can_never_run_without_saying_why(tmp_path, monkeypatch):
+def test_a_mapped_app_keeps_no_case_that_can_never_run(tmp_path, monkeypatch):
     _, result = _bank_crawl(tmp_path, monkeypatch)
     cases = {test.test_id: test for test in _bank_cases(tmp_path, result)[1]}
 
-    assert not {"QT-AUTO-PAGE-001", "QT-AUTO-UI-NEG-001", "QT-AUTO-REG-001"} & set(cases)
-    assert "did not ask for this permission" in cases["QT-AUTO-PERM-CAMERA"].readiness_reason
-    assert "by hand" in cases["QT-AUTO-NET-001"].readiness_reason
+    assert not {
+        "QT-AUTO-PAGE-001", "QT-AUTO-UI-NEG-001", "QT-AUTO-REG-001", "QT-AUTO-PERF-001", "QT-AUTO-COMPAT-001",
+        "QT-AUTO-NET-001", "QT-AUTO-PERM-CAMERA",
+    } & set(cases)
+    waiting = [test.title for test in cases.values() if test.readiness != "executable"]
+    assert len(waiting) < len(cases) / 10, waiting
 
 
 @pytest.mark.parametrize(("nodes", "opened"), [
@@ -594,10 +597,10 @@ def test_the_tabs_and_the_questions_of_an_app_are_tested_once(tmp_path, monkeypa
     _, result = _bank_crawl(tmp_path, monkeypatch)
     plan, _ = _bank_cases(tmp_path, result)
 
-    taps = [test.title for test in plan if "activate" in test.title]
+    taps = [test.title for test in plan if test.id.startswith("QT-RUNTIME-FUNC-POS-")]
     for tab in ("Home", "Cards", "Loans"):
-        assert sum(f"activate {tab} on" in title for title in taps) == 1
-    assert sum("activate Which areas" in title for title in taps) == 1
+        assert sum(title.startswith(f"\u201c{tab}") for title in taps) == 1, taps
+    assert sum(title.startswith("\u201cWhich areas") for title in taps) == 1
     assert all(len(test.title) < 160 for test in plan)
 
 
@@ -611,7 +614,7 @@ def test_a_case_walks_from_page_to_page_without_a_new_sign_in(tmp_path, monkeypa
     discovery = _crawl("home").model_copy(update={"screens": result["screens"], "transitions": result["transitions"]})
     screens = {screen.page_label: screen for screen in discovery.screens}
     _, cases = _bank_cases(tmp_path, result)
-    case = next(test for test in cases if test.title.endswith(f"Open and inspect {target}"))
+    case = next(test for test in cases if test.title.startswith(f"{target} opens and shows "))
     driver = _BankDriver()
     driver.path = ["home", start.lower()] if start == "PayDay Card" else [start.lower()]
     service = AutopilotSuiteService(Settings(), prototype=object())

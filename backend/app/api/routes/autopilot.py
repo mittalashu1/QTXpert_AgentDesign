@@ -126,6 +126,7 @@ from app.services.autopilot_test_data_workbook import (
     import_workbook,
     pending_fixture_requests,
 )
+from app.services.autopilot_quick_check import quick_check_order
 from app.services.autopilot_suite import AutopilotSuiteService
 from app.services.autopilot_stop import AutopilotStopped, check_stop_requested, stop_requested, watch_stop_request
 from app.services.autopilot_resume import memory_now
@@ -203,6 +204,12 @@ _SUITE_CASES_CHECKED: dict[str, int] = {}
 _SUITE_CASES_TOTAL: dict[str, int] = {}
 _SUITE_CASES_WAITING: dict[str, int] = {}
 _SUITE_STARTED: dict[str, float] = {}
+# When a quick check starts no further case, in monotonic time.
+_SUITE_DEADLINES: dict[str, float] = {}
+# For a run that explores first: when it began, and the actions done and links left after the last pass.
+_SUITE_EXPLORING: dict[str, tuple[float, int, int]] = {}
+# Exploring ends here. What is left is explored by the next run.
+_EXPLORE_LIMIT_SECONDS = 60 * 60
 _SUITE_RESTING: dict[str, bool] = {}
 # An estimate from fewer cases than this would jump around.
 _ESTIMATE_AFTER_CASES = 5
@@ -2010,6 +2017,8 @@ def _smaller_app_map(previous: AutopilotDiscoveryResult, latest: AutopilotDiscov
         and (
             latest.unvisited_edge_count > 0 or latest.observe_only
             or bool(latest.discovery_modules) and previous.discovery_modules != latest.discovery_modules
+            # Stopped between two passes: the links that are left are not always counted.
+            or latest.can_continue
         )
         # A module that only the new crawl found is worth more than the old map.
         and (_app_modules_are_mapped(previous, latest.discovery_modules or [])
@@ -7300,6 +7309,12 @@ async def _execute_autopilot_suite(
                 ),
             )
 
+    time_limit: dict[str, float] = {}
+    if payload.time_limit_minutes:
+        time_limit = {"run_deadline": time.perf_counter() + payload.time_limit_minutes * 60}
+        if run_id:
+            _SUITE_DEADLINES[run_id] = time.monotonic() + payload.time_limit_minutes * 60
+
     # Phase transitions use the phase read from the persisted job, not UI state.
     await _advance_suite_job_to_running(
         service,
@@ -7330,7 +7345,9 @@ async def _execute_autopilot_suite(
             ),
         )
         selected = AutopilotSuiteService._select_tests(bundle.tests, payload)
-        selected.sort(key=lambda item: not (item.readiness == "executable" and item.steps))
+        selected.sort(key=quick_check_order if payload.time_limit_minutes else (
+            lambda item: not (item.readiness == "executable" and item.steps)
+        ))
         if not payload.run_all_eligible:
             selected = selected[: payload.max_tests]
         if payload.skip_sign_in and not discovery.authenticated_surface_observed:
@@ -7389,6 +7406,7 @@ async def _execute_autopilot_suite(
                 sensitive_input_keys=sensitive_input_keys,
                 discovery=discovery,
                 **progress,
+                **time_limit,
             )
             deferred_results = AutopilotSuiteService._deferred_results(deferred) if payload.include_deferred else []
             result = result.model_copy(update={
@@ -7452,6 +7470,7 @@ async def _execute_autopilot_suite(
             sensitive_input_keys=sensitive_input_keys,
             **({"on_batch_complete": batch_progress} if batch_progress else {}),
             **({"on_case_progress": case_progress} if case_progress else {}),
+            **time_limit,
             **_local_autopilot_options(record, payload, analysis_for_setup),
         )
     result = with_execution_evidence(result).model_copy(update={
@@ -7675,6 +7694,8 @@ async def _discover_for_queued_suite(
     cursors: set[str] = set()
     previous = None
     local_recoveries = 0
+    explore_started, actions_done = time.monotonic(), 0
+    _SUITE_EXPLORING[run_id] = (explore_started, 0, 0)
     while True:
         sign_in_needed: Optional[AutopilotSignInRequired] = None
         check_stop_requested()
@@ -7710,13 +7731,16 @@ async def _discover_for_queued_suite(
             or (result.authenticated_surface_observed and not previous.authenticated_surface_observed)
         )
         cursor = result.exploration_cursor
+        actions_done += result.actions_attempted
+        _SUITE_EXPLORING[run_id] = (explore_started, actions_done, result.unvisited_edge_count)
+        out_of_time = time.monotonic() - explore_started >= _EXPLORE_LIMIT_SECONDS
         recover_local = result.local_session_interrupted and local_recoveries < 2
         if recover_local:
             local_recoveries += 1
             if not cursor and not discovery_request.continuation_token:
                 logger.info("autopilot_pipeline_retry_local_discovery job_id=%s attempt=%s", job_id, local_recoveries)
                 continue
-        continue_crawl = (advanced or recover_local) and result.can_continue and cursor and cursor not in cursors
+        continue_crawl = not out_of_time and (advanced or recover_local) and result.can_continue and cursor and cursor not in cursors
         logger.info(
             "autopilot_pipeline_discovery job_id=%s status=%s screens=%s authenticated=%s resumable=%s",
             job_id, result.status, result.screen_count, result.authenticated_surface_observed,
@@ -7904,6 +7928,8 @@ async def _run_queued_suite(
         _SUITE_CASES_TOTAL.pop(run_id, None)
         _SUITE_CASES_WAITING.pop(run_id, None)
         _SUITE_STARTED.pop(run_id, None)
+        _SUITE_DEADLINES.pop(run_id, None)
+        _SUITE_EXPLORING.pop(run_id, None)
         _SUITE_RESTING.pop(run_id, None)
 
     async with AsyncSessionLocal() as db:
@@ -7984,6 +8010,28 @@ async def start_autopilot_suite(
 
 def _suite_seconds_left(run_id: str) -> Optional[int]:
     """Estimate the time left from the average time of the cases checked so far."""
+    estimate = _case_seconds_left(run_id)
+    if run_id not in _SUITE_DEADLINES:
+        return estimate
+    limit = max(0, round(_SUITE_DEADLINES[run_id] - time.monotonic()))
+    return limit if estimate is None else min(limit, estimate)
+
+
+def _explore_seconds_left(run_id: str) -> tuple[Optional[int], bool]:
+    """The time left to explore, and whether that is only the limit because too little is known."""
+    if run_id not in _SUITE_EXPLORING:
+        return None, False
+    started, actions, links_left = _SUITE_EXPLORING[run_id]
+    spent = time.monotonic() - started
+    limit = max(0, round(_EXPLORE_LIMIT_SECONDS - spent))
+    if not actions:
+        return limit, True
+    # The links of the pages still to be found are not known, so the estimate can grow.
+    estimate = round(spent / actions * links_left)
+    return min(limit, estimate), False
+
+
+def _case_seconds_left(run_id: str) -> Optional[int]:
     checked, total = _SUITE_CASES_CHECKED.get(run_id, 0), _SUITE_CASES_TOTAL.get(run_id, 0)
     if run_id not in _SUITE_STARTED or checked < _ESTIMATE_AFTER_CASES or total <= checked:
         return None
@@ -8007,6 +8055,9 @@ async def get_autopilot_suite_run(
     if record is None:
         await _require_owned_job(_service(settings), job_id, user, owner_id=owner_id)
     run = _suite_run_state(record)
+    if run and run.status == "running" and run.activity == "discovery":
+        left, is_limit = _explore_seconds_left(run.run_id)
+        return run.model_copy(update={"seconds_left": left, "seconds_left_is_limit": is_limit})
     if run and run.status == "running":
         return run.model_copy(update={
             "cases_checked": max(run.completed_cases, _SUITE_CASES_CHECKED.get(run.run_id, 0)),

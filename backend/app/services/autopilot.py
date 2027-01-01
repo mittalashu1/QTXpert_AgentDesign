@@ -75,9 +75,10 @@ from app.services.appium_compat import (
 )
 from app.services.autopilot_context import default_context, get_profile, sanitize_target_url
 from app.services.autopilot_labels import (
-    input_probe_guidance, is_personal_label, observed_journey_label, observed_page_label, observed_personal_labels,
+    input_probe_guidance, is_personal_label, is_technical_label, observed_journey_label, observed_page_label, observed_personal_labels,
 )
 from app.services.autopilot_ir import OPEN_OBSERVED_WEB_PAGE, is_blocking_input_request
+from app.services.autopilot_main_jobs import item_form, main_job_cases
 from app.services.autopilot_field_probes import field_probe_value
 from app.services.autopilot_research import AutopilotResearchService
 from app.services.browserstack_errors import upload_error_message
@@ -263,6 +264,12 @@ class AutopilotUploadInvalid(ValueError):
 _REPLACED_BY_APP_MAP = {
     "QT-AUTO-PAGE-001", "QT-AUTO-FUNC-001", "QT-AUTO-FUNC-002",
     "QT-AUTO-UI-POS-001", "QT-AUTO-UI-NEG-001", "QT-AUTO-REG-001",
+}
+# Checks that no run can perform by itself: they need limits, other devices or a network switch that QTXpert
+# does not have. They stay in the plan only for a person who asked for that type of testing.
+_NEEDS_A_REQUEST = {
+    "QT-AUTO-PERF-001": ("performance", "load"), "QT-AUTO-COMPAT-001": ("compatib", "device"),
+    "QT-AUTO-NET-001": ("resilien", "network", "offline"),
 }
 _DANGEROUS_PERMISSION_HINTS = {
     "android.permission.CAMERA": ("Camera", "Validate camera permission grant/deny and recovery flows."),
@@ -2988,7 +2995,7 @@ class AutopilotPrototypeService:
     @staticmethod
     def _is_runtime_assertion_anchor(control: DiscoveredControl) -> bool:
         label = " ".join(control.semantic_label.casefold().split())
-        return bool(re.search(r"[^\W\d_]", label)) and label not in {
+        return bool(re.search(r"[^\W\d_]", label)) and not is_technical_label(control.semantic_label) and label not in {
             "hi", "hello", "back", "go back", "close", "view", "imageview", "button", "control",
         }
 
@@ -3069,6 +3076,10 @@ class AutopilotPrototypeService:
                     ):
                         transaction_screens.add(target.screen_id)
                         changed = True
+
+        def shown_name(label: str | None) -> str:
+            """A control's name in a title, in quotes so that it reads as the text on the screen."""
+            return f"\u201c{' '.join(str(label or '').split())[:80]}\u201d"
 
         def is_observed_navigation(screen_id: str, control: DiscoveredControl) -> bool:
             if control.input_capable:
@@ -3151,7 +3162,7 @@ class AutopilotPrototypeService:
                         id=cls._runtime_case_id("PROMPT", prompt.prompt_id, choice.key),
                         suite="Permissions",
                         bucket="permissions",
-                        title=f"{prompt_label} — choose {choice.label}",
+                        title=f"Choose {choice.label} when the app shows: {prompt_label}",
                         priority="high",
                         objective=(
                             f"Verify the application behavior when the user chooses the observed "
@@ -3183,7 +3194,13 @@ class AutopilotPrototypeService:
                     )
                 )
 
+        requested_types = " ".join(analysis.scope.requested_test_types).casefold()
+
+        def asked_for(*terms: str) -> bool:
+            return any(re.search(rf"\b{term}", requested_types) for term in terms)
+
         queues: dict[str, list[AutopilotTest]] = {
+            "main_job": [],
             "page": [],
             "functional_positive": [],
             "functional_negative": [],
@@ -3195,6 +3212,8 @@ class AutopilotPrototypeService:
             "sit_positive": [],
             "sit_negative": [],
         }
+        # Cases that only a person with the service's own data can perform, and that nobody asked for.
+        left_out: list[AutopilotTest] = []
         scroll_destinations: dict[tuple[str, str], DiscoveredScreen] = {}
         for transition in discovery.transitions:
             if (
@@ -3323,6 +3342,29 @@ class AutopilotPrototypeService:
         names_reached = set() if any(
             AutopilotDiscoveryService._active_tab_labels(screen.controls) for screen in screens
         ) else {screen.page_label for screen in screens if screen.screen_id in paths and screen.page_label}
+        # Without an account nothing that the app keeps can be told apart from a customer's own data.
+        job_form = item_form(discovery, paths) if not auth_observed or discovery.full_uat_exploration else None
+        if job_form is not None:
+            job_screen = cls._runtime_screen_label(job_form.source, screens.index(job_form.source) + 1)
+            for job in main_job_cases(job_form, paths[job_form.source.screen_id]):
+                queues["main_job"].append(AutopilotTest(
+                    id=cls._runtime_case_id(f"JOB-{job['key']}", job_form.source.screen_id, job_form.entry.control_id),
+                    suite="Main jobs",
+                    bucket="functional_positive",
+                    title=job["title"],
+                    priority="critical",
+                    objective=job["objective"],
+                    steps=job["steps"],
+                    expected=job["expected"],
+                    autonomous_candidate=True,
+                    synthetic_data_strategy=f"main_job:{job_form.thing}",
+                    evidence_required=["screenshot after each job", "UI hierarchy"],
+                    journey=f"{job_form.thing.capitalize()} management",
+                    page_label=job_screen,
+                    page_url=job_form.source.url,
+                    runtime_screen_id=job_form.source.screen_id,
+                    runtime_control_id=job_form.entry.control_id,
+                ))
         for screen_index, screen in enumerate(screens, start=1):
             if discovery.target_kind != "web" and screen.screen_id not in paths and (
                 # Nobody can bring up an expired session on demand.
@@ -3394,7 +3436,7 @@ class AutopilotPrototypeService:
                     id=cls._runtime_case_id("SCROLL", screen.screen_id, direction),
                     suite="Functional · Positive",
                     bucket="functional_positive",
-                    title=f"{journey_label} — Scroll {direction} to reveal {label}",
+                    title=f"Scrolling {direction} on {screen_label} shows {label}",
                     priority="medium",
                     objective="Verify the scroll reveals a specific control outside the starting viewport.",
                     steps=[*navigation, f"Scroll {direction} to reveal more content", f"Verify {label}"],
@@ -3471,7 +3513,7 @@ class AutopilotPrototypeService:
                                         else "functional_negative"
                                     ),
                                     title=(
-                                        f"{journey_label} — choose {control.semantic_label} "
+                                        f"Choose {control.semantic_label} "
                                         f"on {screen_label}"
                                     ),
                                     priority="high",
@@ -3552,7 +3594,7 @@ class AutopilotPrototypeService:
                         id=cls._runtime_case_id("PAGE", screen.screen_id),
                         suite="Page-level",
                         bucket="page_level",
-                        title=f"{journey_label} — Open and inspect {screen_label}",
+                        title=f"{screen_label} opens and shows {shown_name(anchor_label)}",
                         priority="high",
                         objective="Verify the observed screen renders and exposes at least one deterministic interactive or semantic control.",
                         steps=[*navigation, f"Verify {anchor_label}"],
@@ -3564,12 +3606,13 @@ class AutopilotPrototypeService:
                         runtime_screen_id=screen.screen_id,
                     )
                 )
-                queues["ui_positive"].append(
+                # The same check as the one above, for a plan in which the person wants to see interface checks.
+                (queues["ui_positive"] if asked_for("ui", "visual", "user interface") else left_out).append(
                     AutopilotTest(
                         id=cls._runtime_case_id("UI", screen.screen_id, anchor.control_id),
                         suite="UI · Positive",
                         bucket="ui_positive",
-                        title=f"{journey_label} — UI positive: verify {anchor_label} on {screen_label}",
+                        title=f"{shown_name(anchor_label)} can be read and used on {screen_label}",
                         priority="medium",
                         objective="Check an observed screen's primary control for stable visibility, readable semantics and safe interaction readiness.",
                         steps=[*navigation, f"Verify {anchor_label}"],
@@ -3590,7 +3633,7 @@ class AutopilotPrototypeService:
                         id=cls._runtime_case_id("UAT-POS", screen.screen_id),
                         suite="UAT · Positive",
                         bucket="uat",
-                        title=f"{journey_label} — UAT positive: reach {screen_label}",
+                        title=f"A customer can reach {screen_label}",
                         priority="high",
                         objective="Replay the observed navigation journey and verify its destination. Business acceptance remains subject to approved criteria.",
                         steps=["Launch application", *uat_paths[screen.screen_id], f"Verify {anchor_label or screen_label}"] if screen.screen_id in uat_paths else [f"Navigate to {screen_label}"],
@@ -3605,12 +3648,12 @@ class AutopilotPrototypeService:
                         runtime_screen_id=screen.screen_id,
                     )
                 )
-                queues["uat_negative"].append(
+                (queues["uat_negative"] if asked_for("uat", "acceptance") else left_out).append(
                     AutopilotTest(
                         id=cls._runtime_case_id("UAT-NEG", screen.screen_id),
                         suite="UAT · Negative",
                         bucket="uat",
-                        title=f"{journey_label} — UAT negative: recover from {screen_label} validation",
+                        title=f"{screen_label} follows the agreed rules for wrong input",
                         priority="high",
                         objective="Validate signed-off rejection, boundary and recovery behavior associated with this observed screen.",
                         steps=[f"Navigate to {screen_label}", "Exercise an approved invalid or boundary scenario", "Verify recovery feedback"],
@@ -3625,12 +3668,12 @@ class AutopilotPrototypeService:
                         runtime_screen_id=screen.screen_id,
                     )
                 )
-                queues["sit_positive"].append(
+                (queues["sit_positive"] if asked_for("sit", "system integration", "integration") else left_out).append(
                     AutopilotTest(
                         id=cls._runtime_case_id("SIT-POS", screen.screen_id),
                         suite="SIT · Positive",
                         bucket="sit",
-                        title=f"{journey_label} — SIT positive: correlate {screen_label} with its service",
+                        title=f"{screen_label} shows the same data as its service",
                         priority="high",
                         objective="Correlate the observed screen outcome with the approved backend and third-party contract.",
                         steps=[f"Navigate to {screen_label}", "Correlate the UI outcome with the API/oracle", "Verify persisted state"],
@@ -3645,12 +3688,12 @@ class AutopilotPrototypeService:
                         runtime_screen_id=screen.screen_id,
                     )
                 )
-                queues["sit_negative"].append(
+                (queues["sit_negative"] if asked_for("sit", "system integration", "integration") else left_out).append(
                     AutopilotTest(
                         id=cls._runtime_case_id("SIT-NEG", screen.screen_id),
                         suite="SIT · Negative",
                         bucket="sit",
-                        title=f"{journey_label} — SIT negative: recover from a service failure on {screen_label}",
+                        title=f"{screen_label} recovers when its service fails",
                         priority="high",
                         objective="Validate timeout, malformed response and recoverable dependency failures at this observed screen.",
                         steps=[f"Navigate to {screen_label}", "Inject an approved non-production dependency failure", "Verify retry and recovery behavior"],
@@ -3750,6 +3793,12 @@ class AutopilotPrototypeService:
                     None,
                 )
                 assertion_label = target_anchor.semantic_label if target_anchor else label
+                opened_name = (
+                    cls._runtime_screen_label(target_screen, screens.index(target_screen) + 1)
+                    if target_screen is not None and target_screen.screen_id != screen.screen_id else None
+                )
+                if opened_name == screen_label:
+                    opened_name = None
                 closes_view = screen.screen_id in web_views and re.fullmatch(r"(?:close|dismiss|[x×])", label.casefold()) is not None
                 destination_observed = closes_view or is_tab_control or target_screen is not None and (
                     not is_back_control or target_anchor is not None
@@ -3768,13 +3817,19 @@ class AutopilotPrototypeService:
                     if discovery.target_kind == "web" else
                     f"Runtime Discovery has not observed where {label} leads; safely map its destination before executing this case."
                 )
-                queues["functional_positive"].append(
+                # A control of an app that discovery did not press has no known result to check.
+                (queues["functional_positive"] if destination_observed or discovery.target_kind == "web" else left_out).append(
                     AutopilotTest(
                         id=cls._runtime_case_id("FUNC-POS", screen.screen_id, control.control_id),
                         runtime_control_id=control.control_id,
                         suite="Functional · Positive",
                         bucket="functional_positive",
-                        title=f"{journey_label} — Functional positive: activate {label} on {screen_label}",
+                        title=(
+                            f"{shown_name(label)} closes {screen_label}" if closes_view
+                            else f"{shown_name(label)} opens its page" if is_tab_control
+                            else f"{shown_name(label)} on {screen_label} opens {opened_name}" if opened_name
+                            else f"{shown_name(label)} on {screen_label} works"
+                        ),
                         priority="high",
                         objective="Exercise one observed safe control and verify the resulting evidence-backed state.",
                         steps=[
@@ -3805,7 +3860,7 @@ class AutopilotPrototypeService:
                         runtime_control_id=control.control_id,
                         suite="Accessibility",
                         bucket="accessibility",
-                        title=f"{journey_label} — Accessibility: semantic name for {label} on {screen_label}",
+                        title=f"{shown_name(label)} on {screen_label} has a name for screen readers",
                         priority="medium",
                         objective="Verify that the observed safe control has a deterministic accessible name and can be located safely.",
                         steps=[*navigation, f"Verify {label}"],
@@ -3846,7 +3901,7 @@ class AutopilotPrototypeService:
                         runtime_control_id=control.control_id,
                         suite="Functional · Positive",
                         bucket="functional_positive",
-                        title=f"{journey_label} — Functional positive: accept valid {label} on {screen_label}",
+                        title=f"{shown_name(label)} on {screen_label} accepts a valid value",
                         priority="high",
                         objective="Verify an observed input accepts an approved synthetic value and advances the safe journey.",
                         steps=[*input_navigation, f"Enter a valid value into {label}", f"Verify {label} is accepted"],
@@ -3867,11 +3922,12 @@ class AutopilotPrototypeService:
                     template = queues["functional_positive"][-1]
                     for invalid in (False, True):
                         kind = "above the maximum" if invalid else "at the upper boundary"
+                        rule = "rejects a value above its limit" if invalid else "accepts its highest value"
                         queues["functional_negative" if invalid else "functional_positive"].append(
                             template.model_copy(update={
                                 "id": cls._runtime_case_id("INPUT-ABOVE-MAX" if invalid else "INPUT-MAX", screen.screen_id, control.control_id),
                                 "bucket": "functional_negative" if invalid else "functional_positive",
-                                "title": f"{journey_label} — Check {label} {kind}",
+                                "title": f"{shown_name(label)} on {screen_label} {rule}",
                                 "objective": f"Verify the observed upper boundary for {label}.",
                                 "steps": [*input_navigation, f"Enter {'an invalid' if invalid else 'a valid'} value into {label}",
                                           "Verify validation feedback" if invalid else f"Verify {label} is accepted"],
@@ -3884,21 +3940,22 @@ class AutopilotPrototypeService:
                         queues["functional_positive"][-1].model_copy(update={
                             "id": cls._runtime_case_id("INPUT-EMPTY", screen.screen_id, control.control_id),
                             "bucket": "functional_negative",
-                            "title": f"{journey_label} — Check required {label} when empty",
+                            "title": f"{shown_name(label)} on {screen_label} cannot be left empty",
                             "objective": f"Verify the observed required-field rule for {label}.",
                             "steps": [*input_navigation, f"Clear {label}", "Verify validation feedback"],
                             "expected": [f"An empty {label} exposes required-field validation."],
                             "synthetic_data_strategy": "required_field_probe",
                         })
                     )
-                if not input_is_sensitive:
+                # Without a rule that the app shows, no value is known to be wrong.
+                if not input_is_sensitive and (not input_candidate or field_probe_value(control, invalid=True) is not None):
                     queues["functional_negative"].append(
                         AutopilotTest(
                             id=cls._runtime_case_id("FUNC-INPUT-NEG", screen.screen_id, control.control_id),
                             runtime_control_id=control.control_id,
                             suite="Functional · Negative",
                             bucket="functional_negative",
-                            title=f"{journey_label} — Functional negative: reject invalid {label} on {screen_label}",
+                            title=f"{shown_name(label)} on {screen_label} rejects a wrong value",
                             priority="high",
                             objective="Verify that a known invalid or out-of-range value exposes a field validation state.",
                             steps=[*input_navigation, f"Enter an invalid value into {label}", "Verify validation feedback"],
@@ -3915,13 +3972,13 @@ class AutopilotPrototypeService:
                             data_probes=input_probe_guidance(label, control.input_kind),
                         )
                     )
-                    queues["ui_negative"].append(
+                    (queues["ui_negative"] if asked_for("ui", "visual", "user interface") else left_out).append(
                         AutopilotTest(
                             id=cls._runtime_case_id("UI-NEG", screen.screen_id, control.control_id),
                             runtime_control_id=control.control_id,
                             suite="UI · Negative",
                             bucket="ui_negative",
-                            title=f"{journey_label} — UI negative: show {label} validation state on {screen_label}",
+                            title=f"{shown_name(label)} on {screen_label} explains a wrong value clearly",
                             priority="medium",
                             objective="Check that the observed field's invalid and empty states remain readable and accessible.",
                             steps=[*input_navigation, f"Enter an invalid value into {label}", "Verify validation feedback"],
@@ -3938,14 +3995,16 @@ class AutopilotPrototypeService:
                             data_probes=input_probe_guidance(label, control.input_kind),
                         )
                     )
-                if auth_observed and input_candidate:
+                if auth_observed and input_candidate and (
+                    asked_for("uat", "acceptance") or field_probe_value(control, invalid=True) is not None
+                ):
                     queues["uat_negative"].append(
                         AutopilotTest(
                             id=cls._runtime_case_id("UAT-NEG-INPUT", screen.screen_id, control.control_id),
                             runtime_control_id=control.control_id,
                             suite="UAT · Negative",
                             bucket="uat",
-                            title=f"{journey_label} — UAT negative: validate {label} on {screen_label}",
+                            title=f"{shown_name(label)} on {screen_label} tells a customer how to correct a wrong value",
                             priority="high",
                             objective="Probe an observed field with a bounded invalid value and expose the product's recovery guidance for UAT review.",
                             steps=[*input_navigation, f"Enter an invalid value into {label}", "Verify validation feedback"],
@@ -3971,13 +4030,20 @@ class AutopilotPrototypeService:
         # Refresh generated cases from the persisted graph so new observations can correct stale assertions.
         for test in [test for test in analysis.tests if not str(test.id).startswith("QT-RUNTIME-")]:
             key = re.sub(r"\W+", " ", test.title.lower()).strip()
-            if screens and test.id in _REPLACED_BY_APP_MAP:
+            if screens and (
+                test.id in _REPLACED_BY_APP_MAP
+                or test.id in _NEEDS_A_REQUEST and not asked_for(*_NEEDS_A_REQUEST[test.id])
+                # The app asks for a permission on a page. The cases of that question test it.
+                or test.id.startswith("QT-AUTO-PERM-") and not asked_for("permission")
+            ):
                 continue
             if key and key not in seen_titles:
                 merged.append(test)
                 seen_titles.add(key)
+        # What the app is for comes before what its pages look like.
+        merged[:0] = queues.pop("main_job")
         queue_order = list(queues.values())
-        seen_runtime_ids: set[str] = set()
+        seen_runtime_ids: set[str] = {test.id for test in merged if test.id.startswith("QT-RUNTIME-")}
         while any(queue_order):
             for queue in queue_order:
                 if not queue:

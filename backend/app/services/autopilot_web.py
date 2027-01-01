@@ -39,6 +39,7 @@ from app.schemas.autopilot import (
 )
 from app.services.autopilot_field_probes import visible_copy_issue
 from app.services.autopilot import AutopilotPrototypeService
+from app.services.autopilot_quick_check import ended_on_time
 from app.services.memory_limit import is_small_server, memory_used_share, release_unused_memory
 from app.services.child_processes import Process, end_leftovers, with_descendants
 from app.services.autopilot_stop import record_discovered_screens, stop_requested
@@ -1488,6 +1489,7 @@ class AutopilotWebService:
         on_rest: Callable[[bool], None] | None = None,
         on_results: Callable[[AutopilotSuiteResult], Awaitable[AutopilotSuiteResult | None]] | None = None,
         earlier: AutopilotSuiteResult | None = None,
+        run_deadline: float | None = None,
     ) -> AutopilotSuiteResult:
         """Execute non-mutating web checks and retain per-case evidence."""
         job = await self.prototype.load_job(job_id)
@@ -1527,6 +1529,7 @@ class AutopilotWebService:
         postponed: set[str] = set()
         without_pictures = False
         paused: Optional[str] = None
+        out_of_time = False
         videos = 0
         looked_at: _LookedAtPage | None = None
         if earlier is not None:
@@ -1620,6 +1623,9 @@ class AutopilotWebService:
                     # If the server is lost now, nobody can tell whether the transaction was sent.
                     await on_results(summary(sending=test))
                 if stop_requested() or (sign_in_unavailable and not request.skip_sign_in):
+                    break
+                if run_deadline is not None and results and time.perf_counter() >= run_deadline:
+                    out_of_time = True
                     break
                 test_started = time.perf_counter()
                 status_value = "passed"
@@ -2179,6 +2185,9 @@ class AutopilotWebService:
                 if on_case_progress is not None:
                     on_case_progress(len(results))
             await stop_looking()
+        if out_of_time:
+            finished = summary()
+            return ended_on_time(finished, finished.remaining_count, request.time_limit_minutes)
         return summary()
 
     async def _check_site(

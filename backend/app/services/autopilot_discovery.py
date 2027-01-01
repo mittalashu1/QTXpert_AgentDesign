@@ -54,6 +54,7 @@ from app.services.autopilot_instructions import (
     SERVER_ADDRESS_PREFIX, auth_binding_key, field_identity, is_primary_tab, is_server_address, is_transit, matches_module,
     repeated_primary_tab_name, scope_allows_navigation,
 )
+from app.services.autopilot_main_jobs import opens_an_item_form
 from app.services.autopilot_labels import input_probe_guidance, observed_journey_label, observed_page_label
 
 
@@ -351,6 +352,8 @@ class AutopilotDiscoveryService:
             return None
         if cls._single_dismissal_alert(root) is not None:
             return "app_confirmation"
+        if cls._is_android_form_dialog(root):
+            return None
         decisions: set[str] = set()
         for node in root.iter():
             attrs = {str(key): str(value) for key, value in node.attrib.items()}
@@ -368,6 +371,16 @@ class AutopilotDiscoveryService:
         # checkpoint, even when a cross-platform UI toolkit omits dialog roles
         # from its accessibility hierarchy.
         return "app_confirmation" if {"allow", "deny"}.issubset(decisions) else None
+
+    @staticmethod
+    def _is_android_form_dialog(root: ET.Element) -> bool:
+        """An Android dialog that asks for text is a form with OK and Cancel, not a question."""
+        nodes = list(root.iter())
+        return (
+            any(node.get("resource-id") == "android:id/button1" for node in nodes)
+            and any((node.get("class") or "").endswith("EditText") and node.get("password") != "true" for node in nodes)
+            and not any(node.get("password") == "true" for node in nodes)
+        )
 
     @classmethod
     def _runtime_prompt_fingerprint(
@@ -1117,6 +1130,9 @@ class AutopilotDiscoveryService:
         # Section tabs such as Investments remain ordinary read-only navigation.
         # Exact transaction entry labels are review-only and traversed only when
         # the user asks Autopilot to map transaction journeys.
+        # "Create new note" opens an empty form. Nothing is kept until the form is saved.
+        if opens_an_item_form(normalized):
+            return "safe", None
         if normalized in _SAFE_NAVIGATION_TERMS or any(pattern.search(normalized) for pattern in _SAFE_NAVIGATION_PATTERNS):
             return "safe", None
         if cls._is_transaction_navigation_entry(normalized):

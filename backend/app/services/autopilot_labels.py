@@ -38,6 +38,12 @@ _JOURNEY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 _HTML_TAGS = {"h1", "a", "button", "input", "select", "textarea", "div", "span", "li"}
 
+# Names that developers give to the parts of a page, such as "main coordinator" or "dialog scrollview".
+_LAYOUT_WORD = re.compile(
+    r"\b(?:coordinator|(?:nested ?)?scroll ?view|(?:frame|linear|relative|constraint|drawer|app ?bar)? ?layout|holder|wrapper|"
+    r"recycler(?: ?view)?|view ?(?:pager|group|holder)|app ?bar|container|parent ?panel|content ?(?:panel|frame)|compose ?view)\b"
+)
+
 _GENERIC_SCREEN_TOKENS = {
     "screen", "page", "view", "activity", "mainactivity", "launchscreen", "splash",
     "root", "container", "unknown", "untitled", "android", "ios",
@@ -67,6 +73,15 @@ def _meaningful(value: str | None) -> bool:
         and bool(re.search(r"[a-zA-Z]", candidate))
         and compact not in _GENERIC_SCREEN_TOKENS
     )
+
+
+def is_technical_label(value: str | None) -> bool:
+    """Whether a name was written for developers, so that no person would call the control that."""
+    shown = _clean(value)
+    if re.fullmatch(r"(?:[\w.]+:)?id/\w+", shown):
+        return True
+    # A name from the code has no capital at the start. "Shipping container" is text that people read.
+    return bool(shown) and shown == shown.casefold() and bool(_LAYOUT_WORD.search(_normalized(shown)))
 
 
 def _web_page_evidence(screen: DiscoveredScreen) -> list[str]:
@@ -202,7 +217,7 @@ def observed_journey_label(screen: DiscoveredScreen, index: int = 1) -> str:
     # screen hash. It remains an observation, not a product capability claim.
     for control in screen.controls[:24]:
         label = _clean(control.semantic_label)
-        if _meaningful(label):
+        if _meaningful(label) and not is_technical_label(label):
             return label[:80]
     return f"Observed journey {max(1, index)}"
 

@@ -51,6 +51,8 @@ from app.services.appium_compat import (
 from app.services.local_autopilot import LocalAndroidTarget, LocalAutopilotTransport, LocalDeviceUnavailable
 from app.services.autopilot_ir import AutopilotIRCompiler
 from app.services.autopilot_field_probes import validation_messages
+from app.services.autopilot_main_jobs import MainJobRunner, MainJobUnavailable, is_main_job
+from app.services.autopilot_quick_check import ended_on_time, quick_check_order
 from app.services.autopilot_instructions import SERVER_ADDRESS_PREFIX, is_primary_tab, matches_module
 
 
@@ -100,6 +102,8 @@ class AutopilotSuiteService:
         "check_pages",
         "check_links",
         "check_missing_page",
+        "main_job",
+        "assert_main_job",
     }
     # Record only user-journey coverage.  Installation, discovery, security
     # and performance checks keep their lighter screenshot/XML evidence.
@@ -176,6 +180,7 @@ class AutopilotSuiteService:
         local_target: LocalAndroidTarget | None = None,
         on_batch_complete: Callable[[AutopilotSuiteResult], Awaitable[AutopilotSuiteResult | None]] | None = None,
         on_case_progress: Callable[[int], None] | None = None,
+        run_deadline: float | None = None,
     ) -> AutopilotSuiteResult:
         """Finish the selected regression in bounded device sessions."""
         started = time.perf_counter()
@@ -195,10 +200,17 @@ class AutopilotSuiteService:
                 job_id, batch_request, discovery, setup, input_values, sensitive_input_keys,
                 local_target=local_target,
                 **({"on_case_progress": case_progress} if on_case_progress is not None else {}),
+                **({"run_deadline": run_deadline} if run_deadline is not None else {}),
             )
             result = result.model_copy(update={"execution_mode": request.execution_mode})
             combined = result if combined is None else self._merge_batches(combined, result)
             pending = set(result.unstarted_test_ids)
+            if run_deadline is not None and pending and time.perf_counter() >= run_deadline and not (
+                operator_stop_requested() or result.sign_in_required
+            ):
+                return ended_on_time(combined, len(pending), request.time_limit_minutes).model_copy(update={
+                    "duration_seconds": round(time.perf_counter() - started, 2),
+                })
             if operator_stop_requested() or result.sign_in_required or not pending or (
                 previous_pending is not None and not pending < previous_pending
             ):
@@ -254,6 +266,7 @@ class AutopilotSuiteService:
         *,
         local_target: LocalAndroidTarget | None = None,
         on_case_progress: Callable[[int], None] | None = None,
+        run_deadline: float | None = None,
     ) -> AutopilotSuiteResult:
         job = await self.prototype.load_job(job_id)
         analysis = await self.prototype.load_analysis(job_id)
@@ -270,6 +283,8 @@ class AutopilotSuiteService:
 
         selected = self._select_tests(bundle.tests, request)
         selected.sort(key=lambda test: self._selection_priority(test, discovery))
+        if request.time_limit_minutes:
+            selected.sort(key=quick_check_order)
         selection_remaining_count = 0
         if request.prompt_only:
             # Permission and confirmation permutations must not be silently
@@ -549,8 +564,9 @@ class AutopilotSuiteService:
                 # release the device before starting another session.
                 batch_options = {}
                 if request.run_all_eligible:
+                    last_start = time.perf_counter() + window - min(240, window / 3)
                     batch_options = {
-                        "case_start_deadline": time.perf_counter() + window - min(240, window / 3),
+                        "case_start_deadline": last_start if run_deadline is None else min(last_start, run_deadline),
                         "paused_between_cases": paused_between_cases,
                         "started_cases": started_cases,
                     }
@@ -983,6 +999,9 @@ class AutopilotSuiteService:
     @staticmethod
     def _keeping_app_data(test: QTXTestIR, request: AutopilotSuiteRequest) -> QTXTestIR:
         """A phone's permission prompt returns only after the app's data is cleared, which the person can rule out."""
+        if request.no_reset and test.readiness == "executable" and is_main_job(test.test_id):
+            reason = "Not run, because this case adds and removes items in the app and \"Keep app data\" is on."
+            return test.model_copy(update={"readiness": "approval_required", "readiness_reason": reason, "dependency": reason})
         if (
             not request.no_reset or request.provider != "local_runner" or test.readiness != "executable"
             or all(step.action != "prompt_choice" or step.target == "app_confirmation" for step in test.steps)
@@ -1129,8 +1148,8 @@ class AutopilotSuiteService:
         self,
         test: QTXTestIR,
         discovery: AutopilotDiscoveryResult | None,
-    ) -> tuple[bool, bool, int, int]:
-        """Resolve observed system-prompt branches before crawling app screens.
+    ) -> tuple[bool, bool, bool, int, int]:
+        """Resolve observed system-prompt branches before crawling app screens, and then the app's main jobs.
 
         Root prompt choices run before their observed follow-up prompt paths.
         For location-settings prompts, decline before enabling: the latter changes
@@ -1178,6 +1197,7 @@ class AutopilotSuiteService:
         return (
             not (test.readiness == "executable" and self._supported(test)),
             test.runtime_prompt_id is None,
+            not is_main_job(test.test_id),
             prompt_depth,
             decision_priority,
         )
@@ -4356,6 +4376,7 @@ class AutopilotSuiteService:
         signed_in_screen_id: str | None = None
         session_timed_out = False
         prior_validation: set[str] = set()
+        job_runner: MainJobRunner | None = None
 
         def capture_runtime_prompt(
             source: str,
@@ -4773,6 +4794,9 @@ class AutopilotSuiteService:
                                 mechanism = f"observed_prompt_choice:{prompt_choice_key}"
                                 post_action_source = safe_page_source(driver)
                             prompt_kind = AutopilotDiscoveryService._runtime_prompt_kind(driver, post_action_source, target_kind)
+                    if prompt_kind == "app_confirmation" and is_main_job(test.test_id):
+                        # The form itself has OK and Cancel. The case goes on to fill it.
+                        prompt_kind = None
                     if prompt_kind:
                         prompt_observation = capture_runtime_prompt(
                             post_action_source,
@@ -4833,6 +4857,24 @@ class AutopilotSuiteService:
                     raise ProviderLifecycleUnavailable("The provider does not expose a safe press action for this key.")
             elif step.action == "reset":
                 self._reset_to_application(driver, package, launch_activity)
+            elif step.action in {"main_job", "assert_main_job"}:
+                if job_runner is None:
+                    job_runner = MainJobRunner(
+                        driver, thing=step.target or "item",
+                        relaunch=lambda: self._reset_to_application(
+                            driver, package, launch_activity, use_provider_reset=False,
+                        ),
+                        enter=lambda field, text: enter_observed_text(driver, field, text, target_kind=target_kind),
+                    )
+                try:
+                    if step.value == "name":
+                        job_runner.fill(self._find_semantic_element(driver, step, locator_map))
+                    elif step.value == "tidy":
+                        mechanism = "sample_removed" if job_runner.tidy() else "sample_not_removed"
+                    else:
+                        getattr(job_runner, step.value or "expect")()
+                except MainJobUnavailable as exc:
+                    raise ProviderLifecycleUnavailable(str(exc)) from None
             elif step.action == "fill":
                 if test.synthetic_data_strategy in {"valid_field_probe", "invalid_field_probe", "valid_upper_probe", "invalid_upper_probe"}:
                     prior_validation = self._validation_messages(safe_page_source(driver))

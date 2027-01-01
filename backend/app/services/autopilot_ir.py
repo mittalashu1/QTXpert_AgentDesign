@@ -33,6 +33,7 @@ from app.schemas.autopilot import (
     WebJourney,
 )
 from app.services.autopilot_field_probes import field_probe_value, max_text_length
+from app.services.autopilot_main_jobs import form_controls, is_main_job, main_job_operation
 
 
 _AUTH_SUBMIT_TERMS = (
@@ -1143,6 +1144,31 @@ class AutopilotIRCompiler:
         ))
         return steps
 
+    def _main_job_step(
+        self, operation: str, raw_step: str, form: DiscoveredScreen, test: AutopilotTest,
+    ) -> Optional[QTXIRStep]:
+        """Compile one step of a main job. Only the form was mapped; the rest is looked up live."""
+        thing = (test.synthetic_data_strategy or "").partition(":")[2] or "item"
+        if operation not in {"name", "save"}:
+            return QTXIRStep(
+                action="assert_main_job" if operation.startswith("expect") else "main_job",
+                description=raw_step, target=thing, value=operation,
+            )
+        fields = form_controls(form, thing)
+        if fields is None:
+            return None
+        control = fields[operation == "save"]
+        locator = self._best_locator(control, interaction=operation == "save")
+        if locator is None:
+            return None
+        return QTXIRStep(
+            action="main_job" if operation == "name" else "tap", description=raw_step,
+            target=thing if operation == "name" else control.semantic_label,
+            value=operation if operation == "name" else None, screen_id=form.screen_id,
+            locator_strategy=locator.strategy, locator_value=locator.value, locator_confidence=locator.confidence,
+            locator_fallbacks=self._locator_fallbacks(control, locator, interaction=operation == "save"),
+        )
+
     def _resolve_semantic_steps(
         self,
         test: AutopilotTest,
@@ -1276,6 +1302,28 @@ class AutopilotIRCompiler:
                     current = root
                 resolved.append(QTXIRStep(action="launch_app", description=raw_step, screen_id=current.screen_id))
                 continue
+            if is_main_job(test.id) and (operation := main_job_operation(step)):
+                item_step = self._main_job_step(operation, raw_step, current, test)
+                if item_step is None:
+                    return None, f"Discovery did not keep the form that this case fills: {raw_step}"
+                if operation == "tidy":
+                    # The picture shows what the case checked, not the app after its sample is gone.
+                    resolved.append(QTXIRStep(action="capture_evidence", description="Keep a picture of the result."))
+                resolved.append(item_step)
+                assertion_count += item_step.action == "assert_main_job"
+                continue
+            if is_main_job(test.id) and step.startswith("Tap ") and test.runtime_control_id and current.screen_id == test.runtime_screen_id:
+                entry = next((item for item in current.controls if item.control_id == test.runtime_control_id), None)
+                opened = transitions.get((current.screen_id, test.runtime_control_id))
+                locator = self._best_locator(entry, interaction=True) if entry else None
+                if entry and opened and locator and self._same_words(entry.semantic_label, step.removeprefix("Tap ")):
+                    resolved.append(QTXIRStep(
+                        action="tap", description=raw_step, target=entry.semantic_label, screen_id=current.screen_id,
+                        locator_strategy=locator.strategy, locator_value=locator.value, locator_confidence=locator.confidence,
+                        locator_fallbacks=self._locator_fallbacks(entry, locator, interaction=True),
+                    ))
+                    current = screens[opened.to_screen_id]
+                    continue
             if self._INPUT_RE.match(step):
                 phrase = self._input_phrase(step)
                 control = self._best_input_control(current, phrase, control_id=test.runtime_control_id)
