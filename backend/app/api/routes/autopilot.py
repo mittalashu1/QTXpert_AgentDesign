@@ -151,8 +151,10 @@ from app.services.autopilot_instructions import (
     DOCUMENT_BASELINE_HEADER,
     PROFILE_CONTEXT_SEPARATOR,
     REPOSITORY_CONTEXT_SEPARATOR,
+    SERVER_ADDRESS_PREFIX,
     auth_binding_key,
     field_identity,
+    is_server_address,
     parse_run_instructions,
     saved_run_brief,
 )
@@ -3018,6 +3020,20 @@ async def _resolve_suite_input_values(
     # input after a discovery refresh.
     values = {key: value for key, value in values.items() if key in by_key}
     sensitive_keys.intersection_update(values)
+
+    # An app that asks for its server's address needs it before the sign-in,
+    # also on a first start, when its field has not been observed yet.
+    for request in setup.runtime_input_requests or []:
+        if (
+            request.category == "test_data" and request.key in values
+            and decisions.get(request.key) != "random" and is_server_address(request.label)
+        ):
+            values[f"{SERVER_ADDRESS_PREFIX}{field_identity(request.label)}"] = values[request.key]
+    for item in bindings.values():
+        if item.key.startswith("initial_data_") and item.has_value and is_server_address(item.label):
+            address = await read(item.key)
+            if address and address.strip():
+                values.setdefault(f"{SERVER_ADDRESS_PREFIX}{field_identity(item.label)}", address.strip())
     return values, sensitive_keys
 
 

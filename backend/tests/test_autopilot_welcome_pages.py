@@ -1,5 +1,9 @@
 """Autopilot must get past welcome pages without sending a form, and read their fields correctly."""
+from appium.webdriver.common.appiumby import AppiumBy
+
 from app.services.autopilot_discovery import AutopilotDiscoveryService as Discovery
+from app.services.autopilot_instructions import field_identity
+from app.services.autopilot_field_probes import field_probe_value, requires_seeded_value
 
 
 def page(*nodes: str) -> str:
@@ -100,3 +104,88 @@ def test_real_sign_in_forms_still_ask_for_credentials():
     assert [kind for _, kind in inputs(email_first)] == ["credential"]
     with_company = page(outlined_field("Company", 100), outlined_field("Email address", 300), button("Next", 500))
     assert "credential" in [kind for _, kind in inputs(with_company)]
+
+def native(kind: str, name: str, text: str = "", hint: str = "") -> str:
+    return (
+        f'<node package="demo" class="android.widget.{kind}" resource-id="demo:id/{name}" text="{text}" hint="{hint}" '
+        'clickable="true" enabled="true" bounds="[0,10][600,90]" />'
+    )
+
+
+def test_a_server_address_next_to_login_is_not_a_sign_in():
+    source = page(native("Button", "login", "LOGIN"), native("EditText", "apiurl", hint="API URL e.g http://127.0.0.1:8000"), native("Button", "check", "HEALTH CHECK"))
+    controls = Discovery._ensure_auth_input_semantics(Discovery.parse_controls(source))
+    assert "credential" not in [item.input_kind for item in controls if item.input_capable]
+    assert [item.semantic_label for item in Discovery._eligible_navigation_controls(controls, set())] == ["LOGIN"]
+
+
+def test_a_server_address_above_the_credentials_keeps_their_order():
+    source = page(native("EditText", "server_url", hint="Server URL"), native("EditText", "uid"), native("EditText", "pwd"), native("Button", "go", "Sign in"))
+    controls = Discovery._ensure_auth_input_semantics(Discovery.parse_controls(source))
+    fields = [(item.semantic_label, item.input_kind == "credential") for item in controls if item.input_capable]
+    assert [credential for _, credential in fields] == [False, True, True]
+    assert [label for label, _ in fields][1:] == ["User ID / email", "Password"]
+
+
+def test_a_server_address_is_never_invented():
+    field = next(item for item in Discovery.parse_controls(page(native("EditText", "apiurl", hint="API URL"))) if item.input_capable)
+    assert requires_seeded_value(field.semantic_label) and field_probe_value(field) is None
+
+
+class Element:
+    def __init__(self, driver, name):
+        self.driver, self.name = driver, name
+
+    def get_attribute(self, _):
+        return self.driver.typed
+
+    def clear(self):
+        self.driver.typed = ""
+
+    def send_keys(self, value):
+        self.driver.typed = value
+
+    def click(self):
+        self.driver.taps.append(self.name)
+
+
+class Phone:
+    def __init__(self, typed=""):
+        self.typed, self.taps = typed, []
+
+    def find_element(self, by, value):
+        return Element(self, value)
+
+    def find_elements(self, by, value):
+        return [Element(self, value)]
+
+
+def supply(monkeypatch, phone, values, hint="API URL e.g http://127.0.0.1:8000"):
+    monkeypatch.setattr("app.services.autopilot_discovery.time.sleep", lambda _: None)
+    monkeypatch.setattr(Discovery, "_find_discovered_element", lambda driver, control, by: Element(driver, control.semantic_label))
+    controls = Discovery.parse_controls(page(
+        native("Button", "login", "LOGIN"), native("EditText", "field", hint=hint), native("Button", "check", "HEALTH CHECK"),
+    ))
+    return Discovery.supply_server_address(phone, controls, values, AppiumBy)
+
+
+def test_the_supplied_server_address_is_entered_and_checked(monkeypatch):
+    phone = Phone()
+    assert supply(monkeypatch, phone, {"__server_address:api url": "http://test.local"})
+    assert phone.typed == "http://test.local"
+    assert "HEALTH CHECK" in phone.taps and "LOGIN" not in phone.taps
+    phone.taps.clear()
+    assert not supply(monkeypatch, phone, {"__server_address:api url": "http://test.local"})
+    assert phone.taps == []
+
+
+def test_no_address_is_typed_without_a_supplied_one_or_into_another_field(monkeypatch):
+    phone = Phone()
+    assert not supply(monkeypatch, phone, {"__username": "demo", "__password": "demo"})
+    assert not supply(monkeypatch, phone, {"__server_address:api url": "http://test.local"}, hint="Email address")
+    assert phone.typed == "" and phone.taps == []
+
+
+def test_an_example_in_a_label_does_not_hide_the_supplied_value():
+    assert field_identity("API URL e.g http://127.0.0.1:8000") == field_identity("API URL") == "api url"
+    assert field_identity("Email") == "username"

@@ -44,11 +44,29 @@ def _normalize_enum_token(value: str) -> str:
     return value.strip().lower().replace(" ", "_").replace("-", "_")
 
 
+# Other names that AI models and teams use for the same levels.
+_ENUM_ALIASES = {
+    Priority: {
+        "p0": "critical", "p1": "high", "p2": "medium", "p3": "low", "p4": "low",
+        "blocker": "critical", "highest": "critical", "urgent": "critical",
+        "major": "high", "normal": "medium", "moderate": "medium",
+        "minor": "low", "trivial": "low", "lowest": "low",
+    },
+    Severity: {
+        "s0": "blocker", "s1": "critical", "s2": "major", "s3": "minor", "s4": "trivial",
+        "highest": "critical", "high": "major", "medium": "minor", "moderate": "minor",
+        "low": "trivial", "lowest": "trivial",
+    },
+    RiskLevel: {"critical": "high", "very_high": "high", "moderate": "medium", "very_low": "low"},
+}
+
+
 def _coerce_enum(enum_cls, raw_value, default):
     """Best-effort mapping of an LLM-provided string onto a known enum."""
     if raw_value is None:
         return default
     token = _normalize_enum_token(str(raw_value))
+    token = _ENUM_ALIASES.get(enum_cls, {}).get(token, token)
     try:
         return enum_cls(token)
     except ValueError:
@@ -277,7 +295,13 @@ class TestGenerationService:
                     "strings, one user action each, including any sign-in. requirement_traceability is the "
                     "requirement's own ID or number, or a short quote of it. "
                     f"test_type is one of {', '.join(item.value for item in TestCaseType)}: choose the one that "
-                    "fits what the case proves. test_data is an object with the "
+                    "fits what the case proves. "
+                    f"priority is one of {', '.join(item.value for item in Priority)}. "
+                    f"severity is one of {', '.join(item.value for item in Severity)}: the harm to users or the "
+                    "business if this case fails. Rate each case on its own and use the whole range: critical only "
+                    "for loss of money, data or access control, medium or low for input messages and rare cases. "
+                    f"risk_level is one of {', '.join(item.value for item in RiskLevel)}. "
+                    "test_data is an object with the "
                     "non-secret values the steps use; never put a password in it. When the context gives the "
                     "wording of a message, copy it exactly into expected_result. "
                     "Use observable, product-specific behavior. Never emit placeholders, generic "

@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
+from contextlib import suppress
 from typing import Any, Dict, Iterable, Mapping, Optional
 
 from app.config import Settings
@@ -50,7 +51,8 @@ from app.services.appium_compat import (
 )
 from app.services.local_autopilot import LocalAndroidTarget, LocalAutopilotTransport, LocalDeviceUnavailable
 from app.services.autopilot_instructions import (
-    auth_binding_key, field_identity, is_transit, matches_module, is_primary_tab, repeated_primary_tab_name, scope_allows_navigation,
+    SERVER_ADDRESS_PREFIX, auth_binding_key, field_identity, is_primary_tab, is_server_address, is_transit, matches_module,
+    repeated_primary_tab_name, scope_allows_navigation,
 )
 from app.services.autopilot_labels import input_probe_guidance, observed_journey_label, observed_page_label
 
@@ -119,6 +121,9 @@ _ACTION_LABEL = re.compile(
 _TRANSACTION_VERBS = {"pay", "sell", "buy", "redeem", "withdraw", "trade", "invest", "transfer", "deposit"}
 _SWITCH_CLASS = re.compile(r"(?:switch|checkbox|radiobutton|togglebutton|seekbar|checkedtextview|slider|picker)$", re.I)
 # Balances, card numbers and dates start here. They are private and change between runs.
+_ADDRESS_BUTTONS = {
+    "health check", "check", "check connection", "test", "test connection", "connect", "verify", "verify connection", "save", "apply",
+}
 _CHANGING_VALUE = re.compile(r"[\d*\u2022\n]|\b(?:AED|USD|EUR|GBP|INR|SAR|xx+)\b", re.I)
 _APP_ERROR = re.compile(
     r"\b(?:unexpected (?:technical )?error|technical error|system error|service (?:is )?(?:currently |temporarily )?unavailable|"
@@ -1141,6 +1146,64 @@ class AutopilotDiscoveryService:
         return locators
 
     @classmethod
+    def _is_server_address(cls, control: DiscoveredControl) -> bool:
+        """The address of the customer's own server often stands next to Login. It is not a credential."""
+        return is_server_address(" ".join(
+            [control.semantic_label or "", control.content_description or "", (control.resource_id or "").rsplit("/", 1)[-1]]
+        ))
+
+    @classmethod
+    def supply_server_address(
+        cls, driver: Any, controls: list[DiscoveredControl], input_values: Mapping[str, str], appium_by: Any,
+        target_kind: str = "android",
+    ) -> bool:
+        """Enter the supplied server address, without which the app cannot sign in. True if the screen changed."""
+        supplied = {
+            key.removeprefix(SERVER_ADDRESS_PREFIX): value
+            for key, value in input_values.items() if key.startswith(SERVER_ADDRESS_PREFIX) and value
+        }
+        fields = [
+            item for item in controls
+            if item.enabled and item.input_capable and item.locators and cls._is_server_address(item)
+        ]
+        if not supplied or len(fields) != 1:
+            return False
+        value = supplied.get(field_identity(fields[0].semantic_label))
+        if value is None and len(set(supplied.values())) == 1:
+            value = next(iter(supplied.values()))
+        if value is None:
+            return False
+        try:
+            element = cls._find_discovered_element(driver, fields[0], appium_by)
+            if str(element.get_attribute("text") or "") == value:
+                return False
+            enter_observed_text(driver, element, value, target_kind=target_kind, verify_text=True)
+            buttons = [
+                item for item in controls
+                if item.enabled and item.clickable and not item.input_capable and item.locators
+                and cls._normalize(item.semantic_label) in _ADDRESS_BUTTONS
+            ]
+            for _attempt in range(3 if len(buttons) == 1 else 0):
+                time.sleep(1)  # The keyboard is moving and can cover or shift the button.
+                with suppress(Exception):
+                    driver.hide_keyboard()
+                try:
+                    time.sleep(1)
+                    cls._find_discovered_element(driver, buttons[0], appium_by).click()
+                    break
+                except AndroidDeviceDisconnected:
+                    raise
+                except Exception as exc:
+                    logging.getLogger(__name__).info("autopilot_stage=server_address_check outcome=%s", type(exc).__name__)
+            time.sleep(2)
+            return True
+        except AndroidDeviceDisconnected:
+            raise
+        except Exception as exc:
+            logging.getLogger(__name__).info("autopilot_stage=server_address outcome=%s", type(exc).__name__)
+            return False
+
+    @classmethod
     def _ensure_auth_input_semantics(
         cls,
         controls: list[DiscoveredControl],
@@ -1158,6 +1221,7 @@ class AutopilotDiscoveryService:
             control
             for control in controls
             if control.enabled and control.input_capable and control.locators
+            and not cls._is_server_address(control)
         ]
         # A staged login button is commonly disabled until a field is filled.
         # Its presence can ground field semantics, but it is not executable
@@ -3884,6 +3948,15 @@ class AutopilotDiscoveryService:
                 question_answered = False
                 # The question's path, while its form is being sent a second time.
                 answered_path: list[RuntimePromptBranchRef] = []
+                if (
+                    screen is not None and not stop_requested() and not request.observe_only
+                    and actions_attempted < request.max_actions and time.monotonic() < crawl_deadline
+                    and self.supply_server_address(
+                        driver, screen.controls, input_values, AppiumBy, "ios" if is_ios else "android",
+                    )
+                ):
+                    actions_attempted += 1
+                    screen, _ = capture(require_target=True)
                 while screen is not None and not stop_requested():
                     credential_controls = self._credential_controls(screen)
                     if not credential_controls:

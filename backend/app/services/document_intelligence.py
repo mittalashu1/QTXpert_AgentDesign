@@ -33,6 +33,7 @@ from app.llm.base import LLMMessage
 from app.llm.factory import get_llm_provider
 from app.prompts.document_intelligence_prompts import build_document_review_prompt
 from app.services.document_processor import UnsupportedDocumentTypeError, extract_text
+from app.services.requirement_coverage import split_numbered_requirements
 from app.services.upload_repository import UploadRepositoryService
 from app.services.test_generation_service import TestGenerationService
 
@@ -1050,6 +1051,12 @@ class DocumentIntelligenceService:
             "analysis_run_id": str(run.id),
         }
         raw_content = json.dumps(baseline, ensure_ascii=False, indent=2)
+        normalized_content = raw_content
+        # The reviewed summary loses the requirement numbers. Test Design needs them
+        # to give every requirement its own test cases.
+        numbered_text = await self._numbered_requirement_text(run)
+        if numbered_text:
+            raw_content += f"\n\nRequirements in the reviewed documents:\n\n{numbered_text}"
         # New analyses get an immutable requirement identity.  Historical
         # project-wide baselines are still honoured through
         # ``published_requirement_id`` so existing reports remain stable.
@@ -1077,7 +1084,7 @@ class DocumentIntelligenceService:
                 source=RequirementSource.BRD_UPLOAD,
                 status=RequirementStatus.NORMALIZED,
                 raw_content=raw_content,
-                normalized_content=raw_content,
+                normalized_content=normalized_content,
                 extracted_metadata={"document_intelligence": baseline},
                 source_file_path=f"document-intelligence:{run.id}",
             )
@@ -1086,7 +1093,7 @@ class DocumentIntelligenceService:
             requirement.title = "QTXpert AI Document Intelligence Baseline"
             requirement.status = RequirementStatus.NORMALIZED
             requirement.raw_content = raw_content
-            requirement.normalized_content = raw_content
+            requirement.normalized_content = normalized_content
             requirement.extracted_metadata = {"document_intelligence": baseline}
             requirement.source_file_path = f"document-intelligence:{run.id}"
         await self.db.flush()
@@ -1094,6 +1101,31 @@ class DocumentIntelligenceService:
         await self.db.commit()
         await self.db.refresh(requirement)
         return requirement
+
+    async def _numbered_requirement_text(self, run: DocumentAnalysisRun) -> str:
+        """Return the numbered requirements of the reviewed documents, without credentials."""
+        asset_ids = [UUID(str(value)) for value in run.asset_ids or []]
+        assets = {
+            asset.id: asset
+            for asset in await self.db.scalars(
+                select(UploadedAsset).where(
+                    UploadedAsset.id.in_(asset_ids),
+                    UploadedAsset.owner_id == run.requested_by_id,
+                    UploadedAsset.project_id == run.project_id,
+                    UploadedAsset.status == "ready",
+                )
+            )
+        }
+        parts: list[str] = []
+        # A document that was deleted after its review is left out.
+        for asset in (assets[asset_id] for asset_id in asset_ids if asset_id in assets):
+            try:
+                text = extract_text(asset.filename, await self._read_asset_bytes(asset))
+            except UnsupportedDocumentTypeError:
+                continue
+            _, requirements = split_numbered_requirements(self._redact_sensitive_text(text))
+            parts.extend(item.text for item in requirements)
+        return "\n\n".join(parts)
 
     async def create_test_design_run(
         self,

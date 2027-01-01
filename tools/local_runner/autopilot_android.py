@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -343,7 +344,7 @@ def run_session(client, base_url, headers, manifest, appium_url, ready_devices, 
     headers = {**headers, "X-QTXpert-Command-Recovery": "1"}
     last_answer = None
     idle_polls = 0
-    with tempfile.TemporaryDirectory(prefix="qtxpert-autopilot-") as directory, httpx.Client(
+    with tempfile.TemporaryDirectory(prefix="qtxpert-autopilot-", ignore_cleanup_errors=True) as directory, httpx.Client(
         base_url=appium_url.rstrip("/") + "/", trust_env=False,
     ) as local_appium:
         apk = Path(directory) / "application.apk"
@@ -374,7 +375,9 @@ def run_session(client, base_url, headers, manifest, appium_url, ready_devices, 
                             raise ValueError("Appium evidence exceeded the command size limit.")
                     except (httpx.HTTPError, OSError, RuntimeError) as exc:
                         if command["name"] == "newSession" and not session.session_id:
-                            apk.unlink(missing_ok=True)
+                            # Windows keeps the file locked while an installation prompt is still open.
+                            with suppress(OSError):
+                                apk.unlink(missing_ok=True)
                         reason = _interruption(exc, command["name"])
                         logging.getLogger(__name__).warning("%s (%s)", reason, type(exc).__name__)
                         result = {"interrupted": reason}

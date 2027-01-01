@@ -272,3 +272,20 @@ async def test_prompt_sign_in_overrides_an_older_bound_username(monkeypatch):
     assert credential_value_available(setup)
     assert values[user_request.key] == values["__username"] == "new-test-user"
     assert values["__password"] == "new-test-password"
+
+
+async def test_a_supplied_server_address_is_known_before_its_field_is_observed(monkeypatch):
+    async def resolve(*args, **kwargs):
+        return {"initial_data_address": " http://test.local ", "initial_data_city": "Dubai"}.get(args[-1])
+
+    monkeypatch.setattr(autopilot, "resolve_value", resolve)
+    setup = AutopilotSetupProfile(job_id="job", saved_inputs=[
+        AutopilotSavedInput(key=f"initial_data_{key}", job_id="job", label=label, category="test_data", decision="provide", has_value=True)
+        for key, label in (("address", "API URL"), ("city", "City"))
+    ])
+    record = SimpleNamespace(surface_key="fixture", job_id="job", owner_id="owner", project_id="project")
+
+    values, sensitive = await autopilot._resolve_discovery_input_values(None, None, record, setup)
+
+    assert values == {"__server_address:api url": "http://test.local"}
+    assert sensitive == set()

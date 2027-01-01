@@ -489,6 +489,15 @@ class LocalRunnerProtocolTests(unittest.TestCase):
                 (reply,) = self._start_session(**options)
                 self.assertIn(expected, reply["interrupted"])
 
+    def test_a_locked_application_file_does_not_stop_the_runner(self):
+        # An unanswered installation prompt keeps the APK open in Appium, and Windows refuses to delete it.
+        def in_use(*_args, **_options):
+            raise PermissionError(13, "in use")
+
+        with patch("autopilot_android.Path.unlink", new=in_use):
+            (reply,) = self._start_session(devices=[["usb-device"]], appium=httpx.ReadTimeout("slow"))
+        self.assertIn("accept any installation prompt", reply["interrupted"])
+
     def test_session_starts_when_the_phone_reappears(self):
         self.assertEqual(self._start_session(devices=[[], ["usb-device"]]), [{"value": {}}])
 

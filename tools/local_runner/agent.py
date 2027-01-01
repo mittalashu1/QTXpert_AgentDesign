@@ -719,7 +719,7 @@ def _execute_claimed_job(client: httpx.Client, credentials: dict[str, str], job:
     )
     heartbeat.start()
     try:
-        with tempfile.TemporaryDirectory(prefix="qtxpert-local-runner-") as temp_dir:
+        with tempfile.TemporaryDirectory(prefix="qtxpert-local-runner-", ignore_cleanup_errors=True) as temp_dir:
             app_path = Path(temp_dir) / Path(str(job.get("app_filename") or "application.apk")).name
             _download_artifact(client, credentials, job, lease, app_path)
             if stop_heartbeat.is_set():

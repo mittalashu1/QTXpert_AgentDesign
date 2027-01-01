@@ -51,7 +51,7 @@ from app.services.appium_compat import (
 from app.services.local_autopilot import LocalAndroidTarget, LocalAutopilotTransport, LocalDeviceUnavailable
 from app.services.autopilot_ir import AutopilotIRCompiler
 from app.services.autopilot_field_probes import validation_messages
-from app.services.autopilot_instructions import is_primary_tab, matches_module
+from app.services.autopilot_instructions import SERVER_ADDRESS_PREFIX, is_primary_tab, matches_module
 
 
 _LOGGER = logging.getLogger("qtxpert")
@@ -3200,7 +3200,8 @@ class AutopilotSuiteService:
     def _shows_typed_value(source: str, input_values: Dict[str, str]) -> bool:
         shown = html.unescape(source).casefold()
         return any(
-            key != "__auth_approved" and len(str(value)) >= 3 and str(value).casefold() in shown
+            key != "__auth_approved" and not key.startswith(SERVER_ADDRESS_PREFIX)
+            and len(str(value)) >= 3 and str(value).casefold() in shown
             for key, value in input_values.items()
         )
 
@@ -3802,6 +3803,10 @@ class AutopilotSuiteService:
                         "No guessed control was tapped and no screen case was attempted."
                     )
 
+        if AutopilotDiscoveryService.supply_server_address(
+            driver, current.controls, input_values, AppiumBy, target_kind,
+        ):
+            current = self._identify_discovered_screen(driver, discovery, package) or current
         path = self._safe_discovery_path(
             discovery,
             current.screen_id,

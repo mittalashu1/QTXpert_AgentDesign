@@ -11,7 +11,7 @@ _VALIDATION = re.compile(
 _PROTECTED_FIELD = re.compile(r"\b(?:password|passcode|secret|otp|one time|mfa|verification code|cvv|cvc)\b")
 _EXTERNAL_REFERENCE = re.compile(
     r"\b(?:iban|(?:account|card|bill|biller|reference|membership|policy|national id)"
-    r" (?:number|id|reference|code))\b"
+    r" (?:number|id|reference|code)|(?:api|server|backend|host) (?:url|address))\b"
 )
 
 

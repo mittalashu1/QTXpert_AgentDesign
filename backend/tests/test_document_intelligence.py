@@ -2,12 +2,15 @@ import io
 import json
 import uuid
 from types import SimpleNamespace
+from uuid import uuid4
 
 import openpyxl
+import pytest
 
 from app.config import Settings
 from app.services.document_intelligence import DocumentIntelligenceService, _classify_document
 from app.services.document_processor import extract_text
+from app.services.requirement_coverage import split_numbered_requirements
 
 
 class DummyAsset:
@@ -142,3 +145,31 @@ def test_document_text_redacts_credentials_before_evidence_or_ai():
     assert "Password: [REDACTED]" in safe
     assert "Bearer [REDACTED]" in safe
 
+
+
+@pytest.mark.asyncio
+async def test_test_design_gets_the_numbered_requirements_without_credentials(monkeypatch):
+    numbered, plain, deleted = uuid4(), uuid4(), uuid4()
+    files = {
+        "rules.md": b"Intro\n## REQ-01 Sign in\n- password: hunter22\n## REQ-02 Transfer\n- Whole amounts\n## REQ-03 History\n- Newest first\n",
+        "notes.txt": b"Some notes without numbers",
+    }
+    assets = [SimpleNamespace(id=plain, filename="notes.txt"), SimpleNamespace(id=numbered, filename="rules.md")]
+
+    class Database:
+        async def scalars(self, _query):
+            return assets
+
+    service = DocumentIntelligenceService(Database(), None)
+
+    async def read(asset):
+        return files[asset.filename]
+
+    monkeypatch.setattr(service, "_read_asset_bytes", read)
+    run = SimpleNamespace(
+        asset_ids=[str(numbered), str(plain), str(deleted)], requested_by_id=uuid4(), project_id=uuid4(),
+    )
+    text = await service._numbered_requirement_text(run)
+    _, requirements = split_numbered_requirements('{"summary": "REQ-01 to REQ-03"}\n\nRequirements:\n\n' + text)
+    assert [item.id for item in requirements] == ["REQ-01", "REQ-02", "REQ-03"]
+    assert "hunter22" not in text and "Some notes" not in text

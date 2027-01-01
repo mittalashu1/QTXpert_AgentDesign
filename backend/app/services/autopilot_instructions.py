@@ -54,6 +54,7 @@ def field_identity(label: str) -> str:
     words = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(label or ""))
     name = " ".join(re.findall(r"[^\W_]+", words.casefold())).strip()
     name = re.sub(r"^(?:(?:enter|input|type)\s+)(?:your\s+)?", "", name)
+    name = re.sub(r"(?<=\w)\s+(?:e g|eg|for example)\b.*$", "", name)
     if re.fullmatch(r"(?:username|user name|user id|uid|user)(?: (?:or )?email(?: address)?)?|email(?: address)?", name):
         return "username"
     if name in {"password", "passwd", "pwd"}:
@@ -61,6 +62,18 @@ def field_identity(label: str) -> str:
     if name in {"phone", "phone number", "mobile", "mobile number", "mobile phone number", "telephone"}:
         return "phone"
     return name
+
+
+_SERVER_ADDRESS = re.compile(
+    r"https?://|\b(?:api|server|service|backend|base|host|instance|site|web) ?(?:url|uri|address)\b|\b(?:server|host ?name)\b"
+)
+SERVER_ADDRESS_PREFIX = "__server_address:"
+
+
+def is_server_address(words: str) -> bool:
+    """The address of the customer's own server often stands next to Login. It is not a credential."""
+    name = re.sub(r"[_-]+", " ", str(words or "")).casefold()
+    return bool(_SERVER_ADDRESS.search(name)) and not re.search(r"user|email|password|passcode|otp", name)
 
 
 def auth_binding_key(label: str) -> str:

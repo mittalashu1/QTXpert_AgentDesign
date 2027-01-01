@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.config import get_settings
 from app.database.models.project import Project
 from app.database.models.requirement import Requirement, RequirementSource
+from app.database.models.test_case import Priority, RiskLevel, Severity
 from app.database.models.user import User, UserRole
 from app.llm.base import LLMProvider, LLMResponse
 from app.services import test_generation_service as generation
@@ -72,6 +73,23 @@ def test_uncovered_requirements_ignore_id_formatting():
     assert [item.id for item in uncovered_requirements(items, ["req 1: sign in", None, "REQ_003"])] == ["REQ-02"]
     # REQ-10 is not REQ-1.
     assert len(uncovered_requirements(items, ["REQ-10"])) == 3
+
+
+@pytest.mark.parametrize(("enum_cls", "raw", "expected"), [
+    (Priority, "P1", Priority.HIGH),
+    (Priority, "Blocker", Priority.CRITICAL),
+    (Priority, "high", Priority.HIGH),
+    (Severity, "High", Severity.MAJOR),
+    (Severity, "low", Severity.TRIVIAL),
+    (Severity, "critical", Severity.CRITICAL),
+    (RiskLevel, "Critical", RiskLevel.HIGH),
+])
+def test_other_names_for_a_level_are_not_lost(enum_cls, raw, expected):
+    assert generation._coerce_enum(enum_cls, raw, None) is expected
+
+
+def test_an_unknown_level_gets_the_default():
+    assert generation._coerce_enum(Priority, "whenever", Priority.MEDIUM) is Priority.MEDIUM
 
 
 def test_fingerprint_keeps_different_test_data_apart():
