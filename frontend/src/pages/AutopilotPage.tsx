@@ -30,6 +30,7 @@ import {
 import type { UploadProgress } from "@/services/uploadRequest";
 import { AutopilotActivity, DocumentContext } from "@/types/domain";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
+import { caseOutcome, type CaseOutcome } from "@/utils/runs";
 import RepositoryDocumentsPicker from "@/components/RepositoryDocumentsPicker";
 import AutopilotTestDataPicker, { EMPTY_TEST_DATA_SELECTION, type TestDataSelection } from "@/components/AutopilotTestDataPicker";
 import RepositoryAssetPicker from "@/components/RepositoryAssetPicker";
@@ -916,10 +917,11 @@ function suiteVideoNote(value: unknown) {
 }
 
 function SuiteExecutionResults({
-  jobId, initialRunId, suite, progress, visible, defects, onEvidence, onLogDefect, onRetry, retryDisabled,
+  jobId, initialRunId, initialOutcome, suite, progress, visible, defects, onEvidence, onLogDefect, onRetry, retryDisabled,
 }: {
   jobId: string;
   initialRunId: string;
+  initialOutcome: CaseOutcome | "all";
   suite: SuiteResult | null;
   progress: SuiteRunStatus | null;
   visible: boolean;
@@ -934,7 +936,7 @@ function SuiteExecutionResults({
   const [selectedId, setSelectedId] = useState<string | null>(initialRunId || null);
   const [historyCase, setHistoryCase] = useState<SuiteTestResult | null>(null);
   const [caseOffset, setCaseOffset] = useState(0);
-  const [outcome, setOutcome] = useState<"all" | "passed" | "failed" | "blocked">("all");
+  const [outcome, setOutcome] = useState<CaseOutcome | "all">(initialOutcome);
   const [resultJourney, setResultJourney] = useState("");
   const [resultType, setResultType] = useState("");
   const history = useQuery({
@@ -1209,6 +1211,7 @@ export default function AutopilotPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedJobId = searchParams.get("job") || "";
   const requestedRunId = searchParams.get("run") || "";
+  const requestedOutcome = caseOutcome(searchParams.get("outcome"));
   const jobAlreadyShown = useRef("");
   const queryClient = useQueryClient();
   const { selectedProjectId, selectedProject } = useSelectedProject();
@@ -3753,7 +3756,7 @@ export default function AutopilotPage() {
           <Tab value="plan" label="Test plan" sx={{ minHeight: 40 }} />
         </Tabs>}
         {showResultCases && <Box id="autopilot-results" hidden={visibleCaseView !== "results"} sx={{ scrollMarginTop: 16 }}>
-          <SuiteExecutionResults key={`${analysis.job_id}:${requestedRunId}`} jobId={analysis.job_id} initialRunId={requestedRunId} suite={suite} progress={suiteProgress}
+          <SuiteExecutionResults key={`${analysis.job_id}:${requestedRunId}:${requestedOutcome}`} jobId={analysis.job_id} initialRunId={requestedRunId} initialOutcome={requestedOutcome} suite={suite} progress={suiteProgress}
             visible={casesExpanded && visibleCaseView === "results"} defects={suiteDefects}
             onEvidence={openSuiteEvidence}
             onLogDefect={(test) => { setDefectError(""); setDefectTarget(test); }}

@@ -467,17 +467,15 @@ def _plan_payload(plan: ExecutionPlan) -> dict:
     }
 
 
-def _case_snapshot(test_case: TestCase, plan_id: UUID, index: int, *, only_prepared: bool = False) -> ExecutionPlanCase:
-    # A set that arrives with prepared steps opens with exactly the cases that can run.
+def _case_snapshot(test_case: TestCase, plan_id: UUID, index: int) -> ExecutionPlanCase:
     candidate = bool(test_case.is_automation_candidate)
-    selected = candidate and (bool(test_case.automation) or not only_prepared)
     return ExecutionPlanCase(
         plan_id=plan_id,
         source_test_case_id=test_case.id,
         selection_order=index,
-        selected=selected,
+        selected=candidate,
         execution_mode="automated" if candidate else "manual",
-        readiness="pending" if selected else "not_selected" if candidate else "manual_review",
+        readiness="pending" if candidate else "manual_review",
         test_case_key=test_case.test_case_key,
         requirement_traceability=test_case.requirement_traceability,
         test_type=_value(test_case.test_type),
@@ -869,7 +867,7 @@ async def import_execution_plan(
     # snapshot rows directly instead of appending to an unloaded collection;
     # the subsequent owned reload returns the cases in selection order.
     db.add_all(
-        _case_snapshot(test_case, plan.id, index, only_prepared=any(item.automation for item in run.test_cases))
+        _case_snapshot(test_case, plan.id, index)
         for index, test_case in enumerate(sorted(run.test_cases, key=lambda item: item.created_at))
     )
     await db.commit()

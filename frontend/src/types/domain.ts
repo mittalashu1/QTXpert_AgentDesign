@@ -325,6 +325,8 @@ export interface GenerationRun {
   processing_time_seconds: number | null;
   error_message: string | null;
   created_at: string;
+  version?: number;
+  is_superseded?: boolean;
   test_cases: TestCase[];
 }
 
@@ -341,6 +343,8 @@ export interface GenerationRunSummary {
   first_scenario: string | null;
   test_case_count: number;
   created_at: string;
+  version?: number;
+  is_superseded?: boolean;
 }
 
 export type ExecutionStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
@@ -551,7 +555,29 @@ export interface ExecutionPlan {
   input_references: Record<string, string>;
   fixture_bindings?: Record<string, ExecutionFixtureBinding>;
   input_requirements: ExecutionInputRequirement[];
+  attention?: ExecutionAttention[];
   cases: ExecutionPlanCase[];
+}
+
+/** Cases that need a person, and the one thing to do about them. */
+export interface ExecutionAttention {
+  action: "prepare_steps" | "test_data" | "sign_in" | "approval" | "choose_target" | "edit_case" | "import_again";
+  title: string;
+  detail: string;
+  case_ids: string[];
+  cases: string[];
+}
+
+export interface ExecutionSuggestedTarget {
+  source: "last_run" | "autopilot" | "none";
+  target_kind: ExecutionTargetKind | null;
+  provider: ExecutionProvider | null;
+  app_asset_id: string | null;
+  base_url: string | null;
+  device_name: string | null;
+  platform_version: string | null;
+  local_runner_id: string | null;
+  explored: boolean;
 }
 
 export interface DashboardSummary {

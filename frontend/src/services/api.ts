@@ -15,6 +15,7 @@ import {
   ExecutionFixture,
   ExecutionFixtureBinding,
   ExecutionPlan,
+  ExecutionSuggestedTarget,
   ExecutionSuiteType,
   DashboardSummary,
   AutopilotActivity,
@@ -139,6 +140,8 @@ export const executionPlansApi = {
   saveFixture: (planId: string, payload: {
     target_kind: ExecutionTargetKind; app_asset_id?: string; base_url?: string; input_key: string; value: string;
   }) => apiClient.post<ExecutionPlan>(`/execution-plans/${planId}/fixtures`, payload),
+  suggestedTarget: (planId: string) =>
+    apiClient.get<ExecutionSuggestedTarget>(`/execution-plans/${planId}/suggested-target`),
   prepareAutomation: (planId: string, target: { target_kind: ExecutionTargetKind; app_asset_id?: string; base_url?: string }) =>
     apiClient.post<ExecutionPlan>(`/execution-plans/${planId}/prepare-automation`, target),
   preflight: (planId: string, payload: {
@@ -169,6 +172,7 @@ export const executionPlansApi = {
     auto_grant_permissions?: boolean;
     name?: string;
     browser?: "chromium";
+    ready_only?: boolean;
   }) =>
     apiClient.post<ExecutionRun>(`/execution-plans/${planId}/execute`, payload),
   rerun: (planId: string, sourceExecutionId: string, name?: string) =>

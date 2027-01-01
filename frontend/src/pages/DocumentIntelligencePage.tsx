@@ -113,6 +113,13 @@ function redactContextForStorage(value: string) {
     .slice(0, 8000);
 }
 
+/** Names a test set after the reviewed documents. */
+function testSetTitle(run: DocumentAnalysisRun | null | undefined) {
+  const names = (run?.document_inventory ?? []).map((item) => item.filename.replace(/\.[^.]+$/, ""));
+  if (!names.length) return "Cases from documents";
+  return `${names[0].slice(0, 120)}${names.length > 1 ? ` and ${names.length - 1} more` : ""} · cases from documents`;
+}
+
 export default function DocumentIntelligencePage() {
   const navigate = useNavigate();
   const { selectedProjectId } = useSelectedProject();
@@ -228,7 +235,7 @@ export default function DocumentIntelligencePage() {
   const generateTestsMutation = useMutation({
     mutationFn: (runId: string) => documentIntelligenceApi.generateTests(runId, {
       generation_profile: "feature",
-      test_set_title: "Document Intelligence test design",
+      test_set_title: testSetTitle(latestRunQuery.data),
     }),
     onSuccess: async (response) => {
       setMessage(response.data.message);
@@ -313,7 +320,7 @@ export default function DocumentIntelligencePage() {
             assets={projectAssets}
             assetsLoading={uploadsQuery.isLoading || uploadsQuery.isFetching}
             assetsError={uploadsQuery.isError}
-            onOpenRepository={() => navigate("/test-data/documents")}
+            onOpenRepository={() => navigate("/files")}
           />
           <Stack direction={{ xs: "column", md: "row" }} spacing={1.5} alignItems={{ md: "center" }} sx={{ mt: 2 }}>
             <Button
@@ -365,8 +372,8 @@ export default function DocumentIntelligencePage() {
             <CardContent>
               <Stack direction={{ xs: "column", md: "row" }} spacing={1.5} alignItems={{ md: "center" }} justifyContent="space-between">
                 <Box>
-                  <Typography variant="h6" fontWeight={800}>Downstream delivery</Typography>
-                  <Typography variant="body2" color="text.secondary">Trace this static document baseline into Test Design, Test Execution and runtime reporting.</Typography>
+                  <Typography variant="h6" fontWeight={800}>What to do next</Typography>
+                  <Typography variant="body2" color="text.secondary">Turn the documents into test cases, then run them.</Typography>
                 </Box>
                 <Chip size="small" label={`Last analysis: ${new Date(run.updated_at).toLocaleString()}`} variant="outlined" />
               </Stack>
@@ -381,14 +388,16 @@ export default function DocumentIntelligencePage() {
                   ].map(([label, value, detail]) => <Grid item xs={6} md={3} key={String(label)}><Box sx={{ p: 1.5, bgcolor: "action.hover", borderRadius: 2, height: "100%" }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography variant="h5" fontWeight={800}>{value}</Typography><Typography variant="caption" color="text.secondary">{detail}</Typography></Box></Grid>)}
                 </Grid>
                 <Stack direction={{ xs: "column", md: "row" }} spacing={1} sx={{ mt: 1.5 }}>
-                  {traceability.generation_runs[0] && <Button size="small" variant="outlined" startIcon={<PlayArrowRoundedIcon />} onClick={() => navigate(`/design?run=${traceability.generation_runs[0].id}`)}>Open Test Design</Button>}
-                  <Button size="small" variant="outlined" startIcon={<AutoAwesomeIcon />} onClick={() => navigate(`/autopilot?document_run=${run.id}`)}>Open Autopilot with baseline</Button>
-                  <Button size="small" variant="outlined" startIcon={<AccountTreeOutlinedIcon />} onClick={() => navigate("/execution")}>Open Test Execution</Button>
-                  <Button size="small" variant="outlined" startIcon={<AssessmentOutlinedIcon />} onClick={() => navigate("/reports")}>Open Test Reports</Button>
+                  {traceability.generation_runs[0]
+                    ? <Button variant="contained" startIcon={<PlayArrowRoundedIcon />} onClick={() => navigate(`/design?run=${traceability.generation_runs[0].id}`)}>Next: review the test cases</Button>
+                    : <Button variant="contained" startIcon={<PlayArrowRoundedIcon />} disabled={run.status !== "completed" || generateTestsMutation.isPending} onClick={() => generateTestsMutation.mutate(run.id)}>{generateTestsMutation.isPending ? "Starting…" : "Next: create test cases"}</Button>}
+                  {traceability.generation_runs[0] && <Button variant="outlined" startIcon={<AccountTreeOutlinedIcon />} onClick={() => navigate(`/execution?design=${traceability.generation_runs[0].id}`)}>Run these cases</Button>}
+                  <Button variant="text" startIcon={<AutoAwesomeIcon />} onClick={() => navigate(`/autopilot?document_run=${run.id}`)}>Use in Autopilot</Button>
+                  {traceability.execution_run_count > 0 && <Button variant="text" startIcon={<AssessmentOutlinedIcon />} onClick={() => navigate("/reports")}>See the results</Button>}
                 </Stack>
-                {traceability.next_actions.length > 0 && <Alert severity="info" sx={{ mt: 1.5 }}><Typography variant="body2" fontWeight={700}>Next actions</Typography>{traceability.next_actions.slice(0, 4).map((action) => <Typography variant="body2" key={action}>• {action}</Typography>)}</Alert>}
+                {traceability.next_actions.length > 0 && <Alert severity="info" sx={{ mt: 1.5 }}><Typography variant="body2" fontWeight={700}>Before you go on</Typography>{traceability.next_actions.slice(0, 4).map((action) => <Typography variant="body2" key={action}>• {action}</Typography>)}</Alert>}
               </>}
-              {!traceabilityQuery.isLoading && !traceability && <Alert severity="info" sx={{ mt: 1.5 }}>Downstream traceability will appear when this analysis is available.</Alert>}
+              {!traceabilityQuery.isLoading && !traceability && <Alert severity="info" sx={{ mt: 1.5 }}>The next steps appear when the review is finished.</Alert>}
             </CardContent>
           </Card>
         </>

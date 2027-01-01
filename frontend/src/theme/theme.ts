@@ -3,15 +3,15 @@ import { createTheme, ThemeOptions } from "@mui/material/styles";
 type ThemeMode = "light" | "dark";
 
 export const qtxpertColors = {
-  mainBackground: "#F8FAFF",
-  secondaryBackground: "#F5F3FF",
+  mainBackground: "#F8FAF9",
+  secondaryBackground: "#F4F6F4",
   cardBackground: "#FFFFFF",
-  primary: "#7546E8",
-  primaryHover: "#6335D5",
-  lavender: "#A78BFA",
-  lightLavender: "#EDE5FF",
-  softLilac: "#F3EDFF",
-  iconLilac: "#F0E8FF",
+  primary: "#1F7850",
+  primaryHover: "#185F3F",
+  lavender: "#81C79C",
+  lightLavender: "#D3E9DA",
+  softLilac: "#E6F2EA",
+  iconLilac: "#E6F2EA",
   mint: "#DDF8EC",
   success: "#16A47B",
   successButton: "#E5F8EF",
@@ -36,29 +36,29 @@ export const qtxpertColors = {
   textBody: "#475467",
   textSecondary: "#667085",
   textMuted: "#85879A",
-  border: "#E8E6F2",
-  searchBackground: "#F8F9FE",
+  border: "#D8E1DA",
+  searchBackground: "#F8FAF9",
 } as const;
 
 export const qtxpertEffects = {
   atmosphere:
-    "radial-gradient(ellipse at 12% 8%, rgba(196,181,253,0.38) 0%, transparent 42%), radial-gradient(ellipse at 88% 12%, rgba(221,214,254,0.34) 0%, transparent 40%), radial-gradient(ellipse at 85% 88%, rgba(167,243,208,0.21) 0%, transparent 38%), radial-gradient(ellipse at 58% 52%, rgba(255,255,255,0.46) 0%, transparent 54%), linear-gradient(138deg, rgba(255,255,255,0.12), transparent 40%, rgba(237,229,255,0.24) 76%, rgba(255,255,255,0.16))",
+    "radial-gradient(ellipse at 12% 8%, rgba(191,222,201,0.38) 0%, transparent 42%), radial-gradient(ellipse at 88% 12%, rgba(211,233,218,0.34) 0%, transparent 40%), radial-gradient(ellipse at 85% 88%, rgba(167,243,208,0.21) 0%, transparent 38%), radial-gradient(ellipse at 58% 52%, rgba(255,255,255,0.46) 0%, transparent 54%), linear-gradient(138deg, rgba(255,255,255,0.12), transparent 40%, rgba(230,242,234,0.24) 76%, rgba(255,255,255,0.16))",
   heroGradient:
-    "linear-gradient(110deg, rgba(255,255,255,0.56) 0%, rgba(248,241,255,0.42) 28%, rgba(238,233,255,0.36) 58%, rgba(234,244,255,0.34) 82%, rgba(255,255,255,0.52) 100%)",
+    "linear-gradient(110deg, rgba(255,255,255,0.56) 0%, rgba(244,250,246,0.42) 28%, rgba(235,244,238,0.36) 58%, rgba(238,246,241,0.34) 82%, rgba(255,255,255,0.52) 100%)",
   glassBackground: "rgba(255,255,255,0.48)",
   glassBorder: "rgba(255,255,255,0.94)",
   glassSurfaceLight: "rgba(255,255,255,0.68)",
   glassSurfaceStrongLight: "rgba(255,255,255,0.82)",
-  glassSurfaceDark: "rgba(48,45,58,0.78)",
-  glassSurfaceStrongDark: "rgba(52,49,64,0.88)",
+  glassSurfaceDark: "rgba(39,50,43,0.78)",
+  glassSurfaceStrongDark: "rgba(39,50,43,0.88)",
   glassSheenLight:
-    "linear-gradient(120deg, rgba(255,255,255,0.82) 0%, rgba(248,241,255,0.58) 38%, rgba(234,244,255,0.48) 72%, rgba(255,255,255,0.72) 100%)",
+    "linear-gradient(120deg, rgba(255,255,255,0.82) 0%, rgba(244,250,246,0.58) 38%, rgba(238,246,241,0.48) 72%, rgba(255,255,255,0.72) 100%)",
   glassSheenDark:
-    "linear-gradient(120deg, rgba(69,62,87,0.82) 0%, rgba(52,49,64,0.76) 42%, rgba(43,42,55,0.82) 100%)",
+    "linear-gradient(120deg, rgba(53,66,57,0.82) 0%, rgba(39,50,43,0.76) 42%, rgba(30,38,33,0.82) 100%)",
   glassShadow:
-    "inset 0 1px 0 rgba(255,255,255,0.98), inset 0 -1px 0 rgba(117,70,232,0.10), 0 18px 48px rgba(117,70,232,0.14)",
-  cardShadow: "0 4px 20px rgba(70,50,120,0.035)",
-  cardHoverShadow: "0 8px 28px rgba(117,70,232,0.08)",
+    "inset 0 1px 0 rgba(255,255,255,0.98), inset 0 -1px 0 rgba(31,120,80,0.10), 0 18px 48px rgba(31,120,80,0.14)",
+  cardShadow: "0 4px 20px rgba(39,75,54,0.035)",
+  cardHoverShadow: "0 8px 28px rgba(31,120,80,0.08)",
 } as const;
 
 /**
@@ -128,11 +128,11 @@ const shared: ThemeOptions = {
 const components = (mode: ThemeMode): ThemeOptions["components"] => {
   const dark = mode === "dark";
   const brand = dark ? qtxpertColors.lavender : qtxpertColors.primary;
-  const brandSoft = dark ? "rgba(167,139,250,.16)" : qtxpertColors.lightLavender;
-  const surface = dark ? "#302D3A" : qtxpertColors.cardBackground;
-  const surfaceStrong = dark ? "#343140" : qtxpertColors.cardBackground;
+  const brandSoft = dark ? "rgba(129,199,156,.16)" : qtxpertColors.lightLavender;
+  const surface = dark ? "#27322B" : qtxpertColors.cardBackground;
+  const surfaceStrong = dark ? "#2E3A32" : qtxpertColors.cardBackground;
   const border = dark ? "rgba(255,255,255,.12)" : qtxpertColors.border;
-  const darkBackground = "#24212E";
+  const darkBackground = "#1E2621";
 
   return {
     MuiCssBaseline: {
@@ -160,10 +160,10 @@ const components = (mode: ThemeMode): ThemeOptions["components"] => {
         body: {
           minHeight: "100vh",
           overflowX: "hidden",
-          color: dark ? "#F8FAFF" : qtxpertColors.textPrimary,
+          color: dark ? "#F8FAF9" : qtxpertColors.textPrimary,
           backgroundColor: dark ? darkBackground : qtxpertColors.mainBackground,
           backgroundImage: dark
-            ? "radial-gradient(ellipse at 12% 8%, rgba(167,139,250,.14) 0%, transparent 42%), radial-gradient(ellipse at 88% 12%, rgba(196,181,253,.10) 0%, transparent 40%)"
+            ? "radial-gradient(ellipse at 12% 8%, rgba(129,199,156,.14) 0%, transparent 42%), radial-gradient(ellipse at 88% 12%, rgba(191,222,201,.10) 0%, transparent 40%)"
             : `${qtxpertEffects.atmosphere}, url("/qtxpert-workspace-atmosphere.svg")`,
           backgroundAttachment: "fixed",
           backgroundPosition: "center top",
@@ -172,7 +172,7 @@ const components = (mode: ThemeMode): ThemeOptions["components"] => {
           transition: "background-color 220ms ease, color 220ms ease",
         },
         "::selection": {
-          background: dark ? "rgba(167,139,250,.28)" : "rgba(117,70,232,.16)",
+          background: dark ? "rgba(129,199,156,.28)" : "rgba(31,120,80,.16)",
         },
         ".qtxpert-workspace-main": {
           minWidth: 0,
@@ -183,7 +183,7 @@ const components = (mode: ThemeMode): ThemeOptions["components"] => {
           minHeight: "100vh",
         },
         "*, *::before, *::after": {
-          scrollbarColor: dark ? "#766791 transparent" : "#D8D0ED transparent",
+          scrollbarColor: dark ? "#59586B transparent" : "#A2DDB7 transparent",
           scrollbarWidth: "thin",
         },
         "@media (prefers-reduced-motion: reduce)": {
@@ -199,7 +199,7 @@ const components = (mode: ThemeMode): ThemeOptions["components"] => {
     MuiAppBar: {
       styleOverrides: {
         root: {
-          backgroundColor: dark ? "rgba(48,45,58,.90)" : "rgba(255,255,255,.90)",
+          backgroundColor: dark ? "rgba(39,50,43,.90)" : "rgba(255,255,255,.90)",
           borderBottom: `1px solid ${border}`,
           backdropFilter: "blur(18px) saturate(125%)",
           WebkitBackdropFilter: "blur(18px) saturate(125%)",
@@ -209,7 +209,7 @@ const components = (mode: ThemeMode): ThemeOptions["components"] => {
     MuiDrawer: {
       styleOverrides: {
         paper: {
-          backgroundColor: dark ? "#302D3A" : qtxpertColors.cardBackground,
+          backgroundColor: dark ? "#27322B" : qtxpertColors.cardBackground,
           borderRightColor: border,
           backdropFilter: "blur(14px) saturate(115%)",
           WebkitBackdropFilter: "blur(14px) saturate(115%)",
@@ -258,7 +258,7 @@ const components = (mode: ThemeMode): ThemeOptions["components"] => {
           border: `1px solid ${border}`,
           boxShadow: dark
             ? "0 20px 56px rgba(0,0,0,.30)"
-            : "0 20px 56px rgba(70,50,120,.10)",
+            : "0 20px 56px rgba(39,75,54,.10)",
         },
       },
     },
@@ -276,20 +276,20 @@ const components = (mode: ThemeMode): ThemeOptions["components"] => {
         containedPrimary: {
           color: "#FFFFFF",
           background: qtxpertColors.primary,
-          boxShadow: "0 4px 12px rgba(117,70,232,.16)",
+          boxShadow: "0 4px 12px rgba(31,120,80,.16)",
           "&:hover": {
             background: qtxpertColors.primaryHover,
-            boxShadow: "0 6px 16px rgba(117,70,232,.18)",
+            boxShadow: "0 6px 16px rgba(31,120,80,.18)",
           },
           "&.Mui-disabled": {
             color: dark ? "rgba(255,255,255,.70)" : "#FFFFFF",
-            background: dark ? "rgba(167,139,250,.30)" : "rgba(117,70,232,.40)",
+            background: dark ? "rgba(129,199,156,.30)" : "rgba(31,120,80,.40)",
           },
         },
         outlined: {
-          color: dark ? "#E3D7FF" : qtxpertColors.primary,
-          borderColor: dark ? "rgba(167,139,250,.34)" : "#DDD0FF",
-          backgroundColor: dark ? "rgba(167,139,250,.10)" : qtxpertColors.softLilac,
+          color: dark ? "#A2DDB7" : qtxpertColors.primary,
+          borderColor: dark ? "rgba(129,199,156,.34)" : "#A2DDB7",
+          backgroundColor: dark ? "rgba(129,199,156,.10)" : qtxpertColors.softLilac,
           "&:hover": {
             borderColor: brand,
             backgroundColor: brandSoft,
@@ -326,7 +326,7 @@ const components = (mode: ThemeMode): ThemeOptions["components"] => {
           "& .MuiChip-label": { paddingLeft: 9, paddingRight: 9 },
         },
         outlinedPrimary: {
-          borderColor: dark ? "rgba(167,139,250,.34)" : "#DDD0FF",
+          borderColor: dark ? "rgba(129,199,156,.34)" : "#A2DDB7",
         },
       },
     },
@@ -347,8 +347,8 @@ const components = (mode: ThemeMode): ThemeOptions["components"] => {
           "&:hover": { backgroundColor: dark ? brandSoft : "#F7F3FF" },
           "&.active": {
             color: brand,
-            backgroundColor: dark ? brandSoft : "#F0E8FF",
-            boxShadow: dark ? "inset 3px 0 0 #A78BFA" : "inset 3px 0 0 #7546E8",
+            backgroundColor: dark ? brandSoft : "#E6F2EA",
+            boxShadow: dark ? "inset 3px 0 0 #81C79C" : "inset 3px 0 0 #1F7850",
           },
         },
       },
@@ -357,7 +357,7 @@ const components = (mode: ThemeMode): ThemeOptions["components"] => {
       styleOverrides: {
         root: {
           minWidth: 34,
-          color: dark ? "#C4C0D0" : "#77718F",
+          color: dark ? "#C4C0D0" : "#59586B",
         },
       },
     },
@@ -452,7 +452,7 @@ export const lightTheme = createTheme({
     background: { default: qtxpertColors.mainBackground, paper: qtxpertColors.cardBackground },
     text: { primary: qtxpertColors.textPrimary, secondary: qtxpertColors.textSecondary, disabled: qtxpertColors.textMuted },
     divider: qtxpertColors.border,
-    action: { hover: "#F7F3FF", selected: "#F0E8FF", disabled: qtxpertColors.textMuted },
+    action: { hover: "#F7F3FF", selected: "#E6F2EA", disabled: qtxpertColors.textMuted },
     error: { main: qtxpertColors.error, light: qtxpertColors.errorCard, dark: qtxpertColors.errorText },
     warning: { main: qtxpertColors.warning, light: qtxpertColors.warningCard, dark: qtxpertColors.warningText },
     info: { main: "#648DB8", light: qtxpertColors.paleSkyBlue, dark: "#55779D" },
@@ -465,12 +465,12 @@ export const darkTheme = createTheme({
   components: components("dark"),
   palette: {
     mode: "dark",
-    primary: { main: qtxpertColors.lavender, light: "#CBB9FF", dark: qtxpertColors.primary, contrastText: "#FFFFFF" },
-    secondary: { main: "#CBB9FF", light: "#EDE5FF", dark: qtxpertColors.lavender, contrastText: "#29263D" },
-    background: { default: "#24212E", paper: "#302D3A" },
-    text: { primary: "#F8FAFF", secondary: "#D0CBD9", disabled: "#85879A" },
+    primary: { main: qtxpertColors.lavender, light: "#A2DDB7", dark: qtxpertColors.primary, contrastText: "#FFFFFF" },
+    secondary: { main: "#A2DDB7", light: "#D3E9DA", dark: qtxpertColors.lavender, contrastText: "#29263D" },
+    background: { default: "#1E2621", paper: "#27322B" },
+    text: { primary: "#F8FAF9", secondary: "#D0CBD9", disabled: "#85879A" },
     divider: "rgba(255,255,255,.12)",
-    action: { hover: "rgba(167,139,250,.16)", selected: "rgba(167,139,250,.20)", disabled: "#85879A" },
+    action: { hover: "rgba(129,199,156,.16)", selected: "rgba(129,199,156,.20)", disabled: "#85879A" },
     error: { main: "#F07886", light: "rgba(229,87,104,.20)", dark: qtxpertColors.error },
     warning: { main: "#F0A675", light: "rgba(232,138,82,.20)", dark: qtxpertColors.warning },
     info: { main: "#9CC4E9", light: "rgba(130,181,232,.18)", dark: "#648DB8" },

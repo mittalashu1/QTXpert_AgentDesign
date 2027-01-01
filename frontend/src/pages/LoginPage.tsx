@@ -158,7 +158,7 @@ export default function LoginPage() {
             inset: 0,
             opacity: 0.12,
             backgroundImage:
-              "linear-gradient(rgba(117,70,232,.06) 1px, transparent 1px), linear-gradient(90deg, rgba(117,70,232,.06) 1px, transparent 1px)",
+              "linear-gradient(rgba(31,120,80,.06) 1px, transparent 1px), linear-gradient(90deg, rgba(31,120,80,.06) 1px, transparent 1px)",
             backgroundSize: "56px 56px",
             maskImage: "linear-gradient(to bottom, black, transparent 82%)",
           }}
@@ -362,8 +362,8 @@ export default function LoginPage() {
                       borderRadius: 2.5,
                       fontWeight: 750,
                       textTransform: "none",
-                      boxShadow: "0 4px 12px rgba(117,70,232,.16)",
-                      "&:hover": { boxShadow: "0 6px 16px rgba(117,70,232,.18)" },
+                      boxShadow: "0 4px 12px rgba(31,120,80,.16)",
+                      "&:hover": { boxShadow: "0 6px 16px rgba(31,120,80,.18)" },
                     }}
                   >
                     {isSubmitting ? (

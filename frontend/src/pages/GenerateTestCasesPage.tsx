@@ -23,6 +23,7 @@ import Grid from "@mui/material/Grid2";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { requirementsApi, testCasesApi } from "@/services/api";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
+import { testSetVersion } from "@/utils/testSets";
 import { useUnsavedChanges } from "@/hooks/useUnsavedChanges";
 import { apiErrorMessage as serverErrorMessage } from "@/services/apiError";
 import LoadFailedAlert from "@/components/LoadFailedAlert";
@@ -69,7 +70,7 @@ function withoutBlankSteps(cases: TestCase[]): TestCase[] {
 }
 
 const SOURCES: InputSource[] = [
-  { id: "app", label: "App / APK / IPA", description: "Attach a build, then describe it (up to 300 MB)", kind: "file", accept: ".apk,.ipa,.zip" },
+  { id: "app", label: "App file", description: "QTXpert keeps the file but cannot look inside it. Describe the app below, or explore it in Autopilot.", kind: "file", accept: ".apk,.ipa,.zip" },
   { id: "document", label: "Documents", description: "PDF, DOCX, TXT, CSV", kind: "file", accept: FILE_EXTENSIONS },
   { id: "video", label: "Video walkthrough", description: "Attach a recording, then describe it", kind: "file", accept: ".mp4,.mov,.webm" },
   { id: "jira", label: "Jira", description: "Read a public issue", kind: "link", placeholder: "https://company.atlassian.net/browse/QA-123" },
@@ -276,7 +277,7 @@ function RunRail({ runs, activeId, openingId, renamingId, onSelect, onRename, on
               </Stack>}
               <Stack direction="row" spacing={0.65} alignItems="center" sx={{ mt: 0.35 }}>
                 <Chip size="small" label={opening ? "loading…" : renaming ? "saving…" : status.replaceAll("_", " ")} color={status === "completed" ? "success" : status === "failed" ? "error" : "default"} sx={{ height: 19, "& .MuiChip-label": { px: 0.7, fontSize: ".61rem", lineHeight: 1 } }} />
-                <Typography color="text.secondary" sx={{ fontSize: ".67rem", whiteSpace: "nowrap" }}>{runCaseCount(run)} cases</Typography>
+                <Typography color="text.secondary" sx={{ fontSize: ".67rem", whiteSpace: "nowrap" }}>{runCaseCount(run)} cases{testSetVersion(run)}</Typography>
               </Stack>
             </CardContent>
           </Card>;
@@ -709,7 +710,7 @@ export default function GenerateTestCasesPage() {
         </Box>
         <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
           <Button startIcon={<RefreshOutlinedIcon />} onClick={() => unsaved.guard(() => setResult(null))}>Edit inputs</Button>
-          {run.status === "completed" && !localPreview && <Button variant="outlined" onClick={() => navigate(`/execution?design=${encodeURIComponent(run.id)}`)}>Open in Test Execution</Button>}
+          {run.status === "completed" && !localPreview && <Button variant="outlined" onClick={() => navigate(`/execution?design=${encodeURIComponent(run.id)}`)}>Run these cases</Button>}
           <Button startIcon={<SaveOutlinedIcon />} variant={saved ? "outlined" : "contained"} onClick={saveSuite} disabled={saveMutation.isPending || (run.status !== "completed" && !localPreview)}>{saveMutation.isPending ? "Saving…" : saved ? "Saved" : "Save suite"}</Button>
         </Stack>
       </Stack>
@@ -788,7 +789,7 @@ export default function GenerateTestCasesPage() {
             title="Existing project documents (optional)"
             description="Reuse documents already in this project repository. They stay stored once and can be attached to future Test Design runs."
             compact
-            onOpenRepository={() => navigate("/test-data/documents")}
+            onOpenRepository={() => navigate("/files")}
           />
           <Divider />
           <Box>

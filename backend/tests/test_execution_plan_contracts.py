@@ -1,7 +1,7 @@
 import pytest
 from uuid import uuid4
 
-from app.api.routes.execution_plans import _attention, _case_snapshot, _compact_plan_name, _input_requirements, _plan_payload, _preflight_plan
+from app.api.routes.execution_plans import _attention, _compact_plan_name, _input_requirements, _plan_payload, _preflight_plan
 from app.api.routes.executions import _compile_mobile_steps
 from app.database.models.execution_plan import ExecutionPlan, ExecutionPlanCase
 from app.schemas.execution import ExecutionCreate, ExecutionPlanExecute, ExecutionPlanPreflight
@@ -231,12 +231,3 @@ async def test_cases_that_need_a_person_are_grouped_by_what_to_do():
     groups = _attention(plan)
     assert groups[0]["action"] == "prepare_steps" and len(groups[0]["case_ids"]) == 2
     assert {item["category"] for item in _input_requirements(plan)} == {"automation"}
-
-
-@pytest.mark.parametrize(("automation", "only_prepared", "selected"), [
-    (None, False, True), (None, True, False), ({"target_kind": "android"}, True, True),
-])
-def test_a_set_with_prepared_steps_selects_the_cases_that_can_run(automation, only_prepared, selected):
-    case = _case()
-    case.automation = automation
-    assert _case_snapshot(case, uuid4(), 0, only_prepared=only_prepared).selected is selected

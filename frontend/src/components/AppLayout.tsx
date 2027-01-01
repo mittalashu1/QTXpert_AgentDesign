@@ -1,18 +1,16 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { Alert, AppBar, Avatar, Badge, Box, Button, Chip, CircularProgress, Collapse, Dialog, DialogContent, DialogTitle, Divider, Drawer, IconButton, InputAdornment, List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Snackbar, Stack, TextField, Toolbar, Tooltip, Typography, useMediaQuery, useTheme } from "@mui/material";
+import { Alert, AppBar, Avatar, Badge, Box, Button, Chip, CircularProgress, Dialog, DialogContent, DialogTitle, Divider, Drawer, IconButton, InputAdornment, List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Snackbar, Stack, TextField, Toolbar, Tooltip, Typography, useMediaQuery, useTheme } from "@mui/material";
 import DashboardOutlinedIcon from "@mui/icons-material/DashboardOutlined";
 import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
 import ArchitectureOutlinedIcon from "@mui/icons-material/ArchitectureOutlined";
 import PlayCircleOutlineIcon from "@mui/icons-material/PlayCircleOutline";
 import AssessmentOutlinedIcon from "@mui/icons-material/AssessmentOutlined";
 import AutoAwesomeIcon from "@mui/icons-material/AutoAwesome";
-import StorageOutlinedIcon from "@mui/icons-material/StorageOutlined";
-import CloudUploadOutlinedIcon from "@mui/icons-material/CloudUploadOutlined";
+import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
 import AccountBalanceWalletOutlinedIcon from "@mui/icons-material/AccountBalanceWalletOutlined";
 import SettingsOutlinedIcon from "@mui/icons-material/SettingsOutlined";
-import ExpandLessIcon from "@mui/icons-material/ExpandLess";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import DarkModeOutlinedIcon from "@mui/icons-material/DarkModeOutlined";
 import LightModeOutlinedIcon from "@mui/icons-material/LightModeOutlined";
@@ -71,8 +69,7 @@ const accountPages = [
 
 const searchablePages = [
   ...navigation,
-  { to: "/test-data/uploads", label: "Test data repository", icon: <CloudUploadOutlinedIcon /> },
-  { to: "/test-data/documents", label: "Document repository", icon: <DescriptionOutlinedIcon /> },
+  { to: "/files", label: "Files", icon: <FolderOutlinedIcon /> },
   ...accountPages,
 ];
 
@@ -155,7 +152,6 @@ export default function AppLayout() {
   const [navHovered, setNavHovered] = useState(false);
   const [navFocused, setNavFocused] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [testDataOpen, setTestDataOpen] = useState(location.pathname.startsWith("/test-data"));
   const canViewCosts = user?.role === "admin" && user.email.trim().toLowerCase() === COST_ADMIN_EMAIL;
   const activityQuery = useQuery({
     queryKey: ["autopilot-activity", selectedProjectId],
@@ -206,7 +202,6 @@ export default function AppLayout() {
   useEffect(() => {
     setNavFocused(false);
     setMobileNavOpen(false);
-    if (location.pathname.startsWith("/test-data")) setTestDataOpen(true);
   }, [location.pathname]);
 
   useEffect(() => {
@@ -456,7 +451,6 @@ export default function AppLayout() {
                 {navExpanded && <ListItemText primary={item.label} primaryTypographyProps={navLabelProps} />}
               </ListItemButton>
             ))}
-            {/* Before Repositories: that group opens with the rail and moves what follows it. */}
             {canViewCosts &&
               <ListItemButton component={NavLink} to="/cost-center" title={!navExpanded ? "Cost Center" : undefined}
                 onClick={() => setMobileNavOpen(false)} sx={{ ...navSx, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
@@ -464,23 +458,11 @@ export default function AppLayout() {
                 {navExpanded && <ListItemText primary="Cost Center" primaryTypographyProps={navLabelProps} />}
               </ListItemButton>
             }
-            <ListItemButton onClick={() => setTestDataOpen((open) => !open)} title={!navExpanded ? "Repositories" : undefined} sx={{ height: navRowHeight, borderRadius: 1.5, mb: 0.5, bgcolor: location.pathname.startsWith("/test-data") ? (isDesignModule ? designColors.primarySoft : "action.selected") : undefined, color: location.pathname.startsWith("/test-data") ? (isDesignModule ? designColors.primary : "primary.main") : undefined, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
-              <ListItemIcon sx={{ minWidth: navExpanded ? 38 : "auto", color: "text.secondary", justifyContent: "center" }}><StorageOutlinedIcon /></ListItemIcon>
-              {navExpanded && <ListItemText primary="Repositories" primaryTypographyProps={navLabelProps} />}
-              {navExpanded && (testDataOpen ? <ExpandLessIcon fontSize="small" /> : <ExpandMoreIcon fontSize="small" />)}
+            <ListItemButton component={NavLink} to="/files" title={!navExpanded ? "Files" : undefined}
+              onClick={() => setMobileNavOpen(false)} sx={{ ...navSx, justifyContent: navExpanded ? undefined : "center", px: navExpanded ? undefined : 1 }}>
+              <ListItemIcon sx={{ minWidth: navExpanded ? 38 : "auto", color: "text.secondary", justifyContent: "center" }}><FolderOutlinedIcon /></ListItemIcon>
+              {navExpanded && <ListItemText primary="Files" primaryTypographyProps={navLabelProps} />}
             </ListItemButton>
-            <Collapse in={testDataOpen && navExpanded} timeout="auto" unmountOnExit>
-              <List disablePadding>
-                <ListItemButton component={NavLink} to="/test-data/uploads" onClick={() => setMobileNavOpen(false)} sx={{ ...navSx, pl: 4.6 }}>
-                  <ListItemIcon sx={{ minWidth: 34, color: "text.secondary" }}><CloudUploadOutlinedIcon fontSize="small" /></ListItemIcon>
-                  <ListItemText primary="Test data" primaryTypographyProps={navLabelProps} />
-                </ListItemButton>
-                <ListItemButton component={NavLink} to="/test-data/documents" onClick={() => setMobileNavOpen(false)} sx={{ ...navSx, pl: 4.6 }}>
-                  <ListItemIcon sx={{ minWidth: 34, color: "text.secondary" }}><DescriptionOutlinedIcon fontSize="small" /></ListItemIcon>
-                  <ListItemText primary="Documents" primaryTypographyProps={navLabelProps} />
-                </ListItemButton>
-              </List>
-            </Collapse>
           </List>
         </Box>
       </Drawer>

@@ -210,12 +210,18 @@ export const designDarkTheme = createDesignTheme("dark");
 
 const designRoutePaths = [
   "/",
+  "/autopilot",
+  "/history",
+  "/profile",
+  "/prompt-library",
+  "/help",
+  "/administration",
   "/documents",
   "/design",
   "/execution",
   "/reports",
   "/settings",
-  "/test-data",
+  "/files",
   "/cost-center",
 ];
 
