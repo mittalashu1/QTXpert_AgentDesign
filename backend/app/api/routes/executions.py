@@ -567,8 +567,6 @@ def _mobile_capabilities(
                 "appium:uiautomator2ServerLaunchTimeout": server_launch_timeout_ms,
                 "appium:adbExecTimeout": adb_exec_timeout_ms,
                 "appium:appWaitDuration": adb_exec_timeout_ms,
-                # An opening screen may hand over to the real first screen at once.
-                "appium:appWaitActivity": "*",
             }
         )
         options = UiAutomator2Options().load_capabilities(capabilities)
@@ -683,17 +681,6 @@ def _execute_mobile_sync(
                     action = step["action"]
                     if action == "back":
                         driver.back()
-                        continue
-                    if action == "scroll":
-                        if target_kind == "ios":
-                            driver.execute_script("mobile: swipe", {"direction": "up"})
-                        else:
-                            size = driver.get_window_size()
-                            driver.execute_script("mobile: scrollGesture", {
-                                "left": size["width"] // 10, "top": size["height"] // 5,
-                                "width": size["width"] * 8 // 10, "height": size["height"] * 3 // 5,
-                                "direction": "down", "percent": 0.75,
-                            })
                         continue
                     if action == "assert_text":
                         WebDriverWait(driver, 10).until(
