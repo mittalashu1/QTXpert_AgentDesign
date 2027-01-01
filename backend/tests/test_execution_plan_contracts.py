@@ -1,7 +1,7 @@
 import pytest
 from uuid import uuid4
 
-from app.api.routes.execution_plans import _compact_plan_name, _input_requirements, _plan_payload, _preflight_plan
+from app.api.routes.execution_plans import _attention, _case_snapshot, _compact_plan_name, _input_requirements, _plan_payload, _preflight_plan
 from app.api.routes.executions import _compile_mobile_steps
 from app.database.models.execution_plan import ExecutionPlan, ExecutionPlanCase
 from app.schemas.execution import ExecutionCreate, ExecutionPlanExecute, ExecutionPlanPreflight
@@ -213,3 +213,30 @@ async def test_a_scrolling_case_runs_only_on_a_paired_computer(provider, action,
 
     assert case.readiness == readiness
     assert ("paired computer" in (case.blocker_reason or "")) is (readiness == "blocked")
+
+
+@pytest.mark.asyncio
+async def test_cases_that_need_a_person_are_grouped_by_what_to_do():
+    plan = ExecutionPlan(name="Notes", suite_type="regression", status="draft")
+    # A note app that mentions a password has no sign-in of its own.
+    plan.cases.extend([
+        _case(steps=["Open a note", "Lock the note with a password"]), _case(steps=["Open the settings"]), _case(),
+    ])
+    for case in plan.cases:
+        case.id = uuid4()
+    assert [(group["action"], len(group["cases"])) for group in _attention(plan)] == [("prepare_steps", 2)]
+
+    await _preflight_plan(plan, None, target_kind="android")
+
+    groups = _attention(plan)
+    assert groups[0]["action"] == "prepare_steps" and len(groups[0]["case_ids"]) == 2
+    assert {item["category"] for item in _input_requirements(plan)} == {"automation"}
+
+
+@pytest.mark.parametrize(("automation", "only_prepared", "selected"), [
+    (None, False, True), (None, True, False), ({"target_kind": "android"}, True, True),
+])
+def test_a_set_with_prepared_steps_selects_the_cases_that_can_run(automation, only_prepared, selected):
+    case = _case()
+    case.automation = automation
+    assert _case_snapshot(case, uuid4(), 0, only_prepared=only_prepared).selected is selected

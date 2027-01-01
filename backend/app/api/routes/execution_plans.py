@@ -35,6 +35,7 @@ from app.schemas.execution import (
     ExecutionPlanPreflight,
     ExecutionPlanRerun,
     ExecutionRunOut,
+    ExecutionSuggestedTarget,
     ManualResultsCreate,
 )
 from app.llm.base import LLMProviderError
@@ -200,6 +201,13 @@ def _unsupported_step(case: ExecutionPlanCase) -> str | None:
     return None
 
 
+def _written_for_a_person(case: ExecutionPlanCase) -> bool:
+    """Whether the steps are only prose. What such a case needs is known once its steps are prepared."""
+    return not any(
+        str(raw).strip().lower().startswith(_SUPPORTED_STEP_PREFIXES) for raw in case.steps or []
+    ) and _unsupported_step(case) is not None
+
+
 def _needs_ledger_contract(case: ExecutionPlanCase) -> bool:
     steps = [*case.steps]
     steps.extend(
@@ -255,6 +263,16 @@ def _input_requirements(plan: ExecutionPlan) -> list[dict]:
         text = _case_text(case)
         authored = bool(case.automation)
         ledger = bool((case.automation or {}).get("outcome"))
+        if not authored and _written_for_a_person(case):
+            add(
+                f"case:{case.id}:automation_steps",
+                "Prepare the steps",
+                "automation",
+                "This case is written for a person. Prepare its steps, or set it to Manual.",
+                case,
+                provided=False,
+            )
+            continue
         if not authored and _case_requires_authentication(case):
             add(
                 "authentication_reference",
@@ -314,6 +332,9 @@ def _setup_blockers(plan: ExecutionPlan, case: ExecutionPlanCase, target_kind: s
     refs = plan.runtime_inputs or {}
     text = _case_text(case)
     blockers: list[str] = []
+    if _written_for_a_person(case):
+        label = "Unsupported mobile automation step" if target_kind in {"android", "ios"} else "Unsupported automation step"
+        return [f"{label}: {_unsupported_step(case)!r}. Prepare the steps of this case first"]
     if _case_requires_authentication(case) and not str(refs.get("authentication_reference", "")).strip():
         blockers.append("Authentication setup is required; add a non-production credential reference in Guided setup")
     if _case_requires_test_data(case, text) and not str(refs.get("test_data_reference", "")).strip():
@@ -329,6 +350,50 @@ def _setup_blockers(plan: ExecutionPlan, case: ExecutionPlanCase, target_kind: s
         label = "Unsupported mobile automation step" if target_kind in {"android", "ios"} else "Unsupported automation step"
         blockers.append(f"{label}: {unsupported!r}. Convert it to an explicit supported command")
     return blockers
+
+
+# What a person can do about a case that cannot run yet. The first match wins.
+_ATTENTION_RULES: tuple[tuple[str, str, str, str], ...] = (
+    ("no longer available", "import_again", "The original test case was deleted", "Import the test set again."),
+    ("this case targets", "choose_target", "Written for another platform", "Choose the platform that these cases were written for."),
+    ("runs only on a paired computer", "choose_target", "Needs the phone on your laptop", "These cases scroll, which works only on a phone connected to your laptop."),
+    ("bind a saved credential", "sign_in", "Needs a sign-in", "Choose the saved test account for these cases."),
+    ("bind saved test data", "test_data", "Needs a value to type", "Choose a saved value or type a new one."),
+    ("authentication setup", "sign_in", "Needs a test account", "Say which test account these cases use."),
+    ("synthetic test data", "test_data", "Needs test data", "Say which test data these cases use."),
+    ("environment/reset", "approval", "Needs a test environment", "Say which test environment to use, and how it is reset."),
+    ("approval", "approval", "Changes or deletes something", "Confirm that these cases may run on this app."),
+    ("ledger", "edit_case", "Moves money", "These cases need the test ledger. See Help before you run them."),
+    ("transaction", "edit_case", "Moves money", "These cases need the test ledger. See Help before you run them."),
+    ("unsupported", "prepare_steps", "Steps are not ready yet", "QTXpert can write the steps from what Autopilot saw in the app."),
+)
+
+
+def _attention(plan: ExecutionPlan) -> list[dict]:
+    """Group the selected cases that need a person by the one thing to do about them."""
+    groups: dict[tuple[str, str], dict] = {}
+    for case in sorted(plan.cases, key=lambda item: item.selection_order or 0):
+        if not case.selected or case.execution_mode != "automated" or case.readiness == "ready":
+            continue
+        reason = (case.blocker_reason or "").strip()
+        if reason:
+            lowered = reason.lower()
+            action, title, detail = next(
+                ((action, title, detail) for text, action, title, detail in _ATTENTION_RULES if text in lowered),
+                # Steps that could not be prepared say why. Keep that reason.
+                ("edit_case", "Steps could not be prepared", reason),
+            )
+        elif not case.automation and _written_for_a_person(case):
+            action, title, detail = "prepare_steps", "Steps are not ready yet", _ATTENTION_RULES[-1][3]
+        else:
+            # Nothing is known to be wrong. The check before the run decides.
+            continue
+        group = groups.setdefault((title, detail), {
+            "action": action, "title": title, "detail": detail, "case_ids": [], "cases": [],
+        })
+        group["case_ids"].append(case.id)
+        group["cases"].append(case.scenario)
+    return sorted(groups.values(), key=lambda group: -len(group["case_ids"]))
 
 
 def _reject_sensitive_reference(value: str) -> str:
@@ -397,19 +462,22 @@ def _plan_payload(plan: ExecutionPlan) -> dict:
         "input_references": dict(plan.runtime_inputs or {}),
         "fixture_bindings": dict(plan.fixture_bindings or {}),
         "input_requirements": _input_requirements(plan),
+        "attention": _attention(plan),
         "cases": sorted(plan.cases, key=lambda item: item.selection_order),
     }
 
 
-def _case_snapshot(test_case: TestCase, plan_id: UUID, index: int) -> ExecutionPlanCase:
+def _case_snapshot(test_case: TestCase, plan_id: UUID, index: int, *, only_prepared: bool = False) -> ExecutionPlanCase:
+    # A set that arrives with prepared steps opens with exactly the cases that can run.
     candidate = bool(test_case.is_automation_candidate)
+    selected = candidate and (bool(test_case.automation) or not only_prepared)
     return ExecutionPlanCase(
         plan_id=plan_id,
         source_test_case_id=test_case.id,
         selection_order=index,
-        selected=candidate,
+        selected=selected,
         execution_mode="automated" if candidate else "manual",
-        readiness="pending" if candidate else "manual_review",
+        readiness="pending" if selected else "not_selected" if candidate else "manual_review",
         test_case_key=test_case.test_case_key,
         requirement_traceability=test_case.requirement_traceability,
         test_type=_value(test_case.test_type),
@@ -470,7 +538,8 @@ def _authored_blockers(
         return [f"This case targets {automation.target_kind}. Select that platform to run it."]
     keys = fixture_keys(automation)
     blockers = [f"Bind saved Test Data for {key} on the selected target" for key in sorted(keys - bound_keys)]
-    if _case_requires_authentication(case) and not (keys & credential_keys):
+    # A case that types nothing does not sign in, even if it mentions a password.
+    if keys and _case_requires_authentication(case) and not (keys & credential_keys):
         blockers.append("Bind a saved credential for the authored sign-in steps")
     if provider != "local_runner" and any(step.action == "scroll" for step in automation.steps):
         blockers.append("This case scrolls, which runs only on a paired computer. Select your paired computer to run it")
@@ -611,6 +680,7 @@ async def _queue_plan_execution(
     appium_app: str | None = None,
     target_metadata: dict | None = None,
     settings: Settings | None = None,
+    ready_only: bool = False,
 ) -> ExecutionRun:
     settings = settings or get_settings()
     bound_keys, credential_keys, ledger_identity = await _authored_setup(
@@ -637,6 +707,8 @@ async def _queue_plan_execution(
             status_code=status.HTTP_409_CONFLICT,
             detail="No selected test case is runnable. Resolve the preflight blockers or choose another case.",
         )
+    if ready_only:
+        automated = ready
     unready = [case for case in automated if case.readiness != "ready"]
     if unready:
         names = ", ".join(case.test_case_key for case in unready[:12])
@@ -797,7 +869,7 @@ async def import_execution_plan(
     # snapshot rows directly instead of appending to an unloaded collection;
     # the subsequent owned reload returns the cases in selection order.
     db.add_all(
-        _case_snapshot(test_case, plan.id, index)
+        _case_snapshot(test_case, plan.id, index, only_prepared=any(item.automation for item in run.test_cases))
         for index, test_case in enumerate(sorted(run.test_cases, key=lambda item: item.created_at))
     )
     await db.commit()
@@ -813,6 +885,59 @@ async def get_execution_plan(
 ):
     await _close_interrupted_runs(db, plan_id, user.id, settings)
     return _plan_payload(await _load_plan(db, plan_id, user.id))
+
+
+@router.get("/execution-plans/{plan_id}/suggested-target", response_model=ExecutionSuggestedTarget)
+async def suggest_execution_target(
+    plan_id: UUID,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    user: Annotated[User, Depends(get_current_user)],
+):
+    """Say what to run the plan on: what it ran on last, else what Autopilot explored to write it."""
+    plan = await _load_plan(db, plan_id, user.id)
+    last_run = await db.scalar(
+        select(ExecutionRun)
+        .where(ExecutionRun.execution_plan_id == plan.id, ExecutionRun.provider != "manual")
+        .order_by(ExecutionRun.created_at.desc()).limit(1)
+    )
+    if last_run is not None:
+        return ExecutionSuggestedTarget(
+            source="last_run", target_kind=last_run.target_kind, provider=last_run.provider,
+            app_asset_id=last_run.app_asset_id, base_url=last_run.base_url, device_name=last_run.device_name,
+            platform_version=last_run.platform_version,
+            local_runner_id=(last_run.target_metadata or {}).get("selected_runner_id"),
+        )
+    owned = (AutopilotJob.owner_id == user.id, AutopilotJob.project_id == plan.project_id)
+    job = None
+    linked = {
+        str((case.test_data or {}).get("autopilot_job_id")) for case in plan.cases
+        if (case.test_data or {}).get("autopilot_job_id")
+    }
+    if linked:
+        job = await db.scalar(
+            select(AutopilotJob).where(*owned, AutopilotJob.job_id.in_(linked))
+            .order_by(AutopilotJob.updated_at.desc()).limit(1)
+        )
+    if job is None:
+        kinds = {(case.automation or {}).get("target_kind") for case in plan.cases if case.automation}
+        job = await db.scalar(
+            select(AutopilotJob).where(
+                *owned, AutopilotJob.status != "superseded",
+                *([AutopilotJob.target_kind.in_(kinds)] if kinds else []),
+            ).order_by(AutopilotJob.updated_at.desc()).limit(1)
+        )
+    if job is None:
+        return ExecutionSuggestedTarget(source="none")
+    explored = job.discovery if isinstance(job.discovery, dict) else {}
+    return ExecutionSuggestedTarget(
+        source="autopilot", target_kind=job.target_kind or "android",
+        provider="playwright" if job.target_kind == "web"
+        else explored.get("provider") if explored.get("provider") in {"local_runner", "browserstack"} else None,
+        app_asset_id=job.repository_asset_id, base_url=job.target_url if job.target_kind == "web" else None,
+        device_name=explored.get("device_name") if job.target_kind != "web" else None,
+        local_runner_id=explored.get("local_runner_id"),
+        explored=bool(explored.get("screens")),
+    )
 
 
 @router.patch("/execution-plans/{plan_id}/cases", response_model=ExecutionPlanOut)
@@ -1157,6 +1282,7 @@ async def execute_execution_plan(
             "input_references": dict(plan.runtime_inputs or {}),
         },
         settings=settings,
+        ready_only=payload.ready_only,
     )
 
 

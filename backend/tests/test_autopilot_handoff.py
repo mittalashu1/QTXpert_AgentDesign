@@ -52,3 +52,18 @@ def test_a_web_case_is_not_given_mobile_steps():
             "target_kind": "web",
             "steps": [{"action": "scroll"}, {"action": "assert_text", "value": "Next"}],
         })
+
+
+_LINK = {"locator_strategy": "css", "locator_value": "#pricing", "locator_confidence": 0.95, "screen_id": "home"}
+
+
+def test_a_web_case_opens_its_page_and_keeps_the_observed_controls():
+    case = _case([_step("launch_app", screen_id="home"), _step("click", **_LINK), _step("assert_visible", **_LINK)])
+    prepared = prepared_steps(case, "web", {"home": "https://example.com/shop?page=2"})
+    assert [step["action"] for step in prepared["steps"]] == ["navigate", "tap", "assert_visible"]
+    assert prepared["steps"][0]["value"] == "/shop?page=2"
+
+
+def test_a_web_control_known_only_by_its_tag_gets_no_steps():
+    weak = {**_LINK, "locator_confidence": 0.4}
+    assert prepared_steps(_case([_step("click", **weak), _step("assert_visible", **_LINK)]), "web", {"home": "https://example.com"}) is None

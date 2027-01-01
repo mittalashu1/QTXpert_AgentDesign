@@ -106,7 +106,34 @@ class ExecutionPlanPreflight(BaseModel):
     auto_grant_permissions: bool = True
 
 
+class ExecutionSuggestedTarget(BaseModel):
+    """What to fill in on Test execution, so that a person only has to confirm it."""
+
+    source: Literal["last_run", "autopilot", "none"]
+    target_kind: ExecutionTargetKind | None = None
+    provider: ExecutionProvider | None = None
+    app_asset_id: UUID | None = None
+    base_url: str | None = None
+    device_name: str | None = None
+    platform_version: str | None = None
+    local_runner_id: str | None = None
+    # Whether Autopilot has seen the app, so that steps can be prepared.
+    explored: bool = True
+
+
+class ExecutionAttentionOut(BaseModel):
+    """Cases that need a person, and the one thing to do about them."""
+
+    action: Literal["prepare_steps", "test_data", "sign_in", "approval", "choose_target", "edit_case", "import_again"]
+    title: str
+    detail: str
+    case_ids: list[UUID]
+    cases: list[str]
+
+
 class ExecutionPlanExecute(BaseModel):
+    # Run the cases that are ready and leave the others for later.
+    ready_only: bool = False
     target_kind: ExecutionTargetKind = "web"
     provider: ExecutionProvider = "playwright"
     base_url: str | None = Field(default=None, max_length=2048)
@@ -294,6 +321,7 @@ class ExecutionPlanOut(BaseModel):
     input_references: dict[str, str] = Field(default_factory=dict)
     fixture_bindings: dict[str, FixtureBinding] = Field(default_factory=dict)
     input_requirements: list[ExecutionInputRequirementOut] = Field(default_factory=list)
+    attention: list[ExecutionAttentionOut] = Field(default_factory=list)
     cases: list[ExecutionPlanCaseOut] = Field(default_factory=list)
 
 

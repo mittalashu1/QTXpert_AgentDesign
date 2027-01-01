@@ -86,6 +86,8 @@ class GenerationRunRepository:
                 "requirement_summary": run.requirement_summary,
                 "first_scenario": scenario,
                 "test_case_count": int(count or 0),
+                "version": run.version,
+                "is_superseded": run.is_superseded,
                 "created_at": run.created_at,
             })
         return summaries

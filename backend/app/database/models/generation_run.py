@@ -3,7 +3,7 @@ import enum
 import uuid
 from typing import TYPE_CHECKING, List, Optional
 
-from sqlalchemy import Enum, Float, ForeignKey, JSON, String
+from sqlalchemy import Boolean, Enum, Float, ForeignKey, Integer, JSON, String
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -56,6 +56,12 @@ class GenerationRun(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # document/query at creation time so the run rail never depends on a
     # later LLM summary being available.
     title: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+
+    # Autopilot hands over its cases each time they change. The newest version
+    # is current; earlier ones stay for the runs that used them.
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
+    source_signature: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    is_superseded: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
 
     requirement_summary: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     business_rules: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)

@@ -97,6 +97,8 @@ class GenerationRunOut(BaseModel):
     risk_analysis: Optional[dict[str, Any]]
     processing_time_seconds: Optional[float]
     error_message: Optional[str]
+    version: int = 1
+    is_superseded: bool = False
     created_at: datetime
     test_cases: List[TestCaseOut] = Field(default_factory=list)
 
@@ -118,6 +120,8 @@ class GenerationRunSummaryOut(BaseModel):
     title: Optional[str] = None
     requirement_summary: Optional[str] = None
     first_scenario: Optional[str] = None
+    version: int = 1
+    is_superseded: bool = False
     test_case_count: int = 0
     created_at: datetime
 

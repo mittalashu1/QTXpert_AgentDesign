@@ -1485,8 +1485,10 @@ async def create_defect(result_id: UUID, payload: DefectCreate, db: Annotated[As
 async def dashboard(project_id: UUID, db: Annotated[AsyncSession, Depends(get_db_session)], user: Annotated[User, Depends(get_current_user)]):
     await _owned_project(db, project_id, user.id)
     requirements = await db.scalar(select(func.count(Requirement.id)).where(Requirement.project_id == project_id)) or 0
-    test_cases = await db.scalar(select(func.count(TestCase.id)).join(GenerationRun).where(GenerationRun.project_id == project_id)) or 0
-    automation = await db.scalar(select(func.count(TestCase.id)).join(GenerationRun).where(GenerationRun.project_id == project_id, TestCase.is_automation_candidate.is_(True))) or 0
+    # Earlier versions of a test set hold the same cases as the current one.
+    current_cases = (GenerationRun.project_id == project_id, GenerationRun.is_superseded.is_(False))
+    test_cases = await db.scalar(select(func.count(TestCase.id)).join(GenerationRun).where(*current_cases)) or 0
+    automation = await db.scalar(select(func.count(TestCase.id)).join(GenerationRun).where(*current_cases, TestCase.is_automation_candidate.is_(True))) or 0
     run_count = await db.scalar(select(func.count(ExecutionRun.id)).where(ExecutionRun.project_id == project_id)) or 0
     status_rows = (await db.execute(
         select(ExecutionResult.status, func.count(ExecutionResult.id))
@@ -1543,7 +1545,9 @@ async def dashboard(project_id: UUID, db: Annotated[AsyncSession, Depends(get_db
     copied_cases = await db.scalar(
         select(func.count(TestCase.id))
         .join(AutopilotJob, AutopilotJob.shared_generation_run_id == TestCase.generation_run_id)
+        .join(GenerationRun, GenerationRun.id == TestCase.generation_run_id)
         .where(
+            GenerationRun.is_superseded.is_(False),
             AutopilotJob.project_id == project_id, AutopilotJob.owner_id == user_id,
             AutopilotJob.status != "superseded",
         )
