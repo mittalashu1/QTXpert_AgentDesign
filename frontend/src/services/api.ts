@@ -31,6 +31,8 @@ import {
   ManualCaseResult,
   ExecutionTargetKind,
   Defect,
+  DefectStatus,
+  ProjectDefect,
   JiraConnection,
   IntegrationCatalogItem,
   IntegrationConnection,
@@ -106,6 +108,8 @@ export const autopilotDefectsApi = {
 };
 
 export const defectsApi = {
+  list: (projectId: string) => apiClient.get<ProjectDefect[]>("/defects", { params: { project_id: projectId } }),
+  setStatus: (defectId: string, status: DefectStatus) => apiClient.patch<Defect>(`/defects/${defectId}`, { status }),
   sendToJira: (defectId: string) => apiClient.post<Defect>(`/defects/${defectId}/jira`, undefined, { timeout: 120_000 }),
 };
 

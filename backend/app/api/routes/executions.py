@@ -13,7 +13,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only, selectinload
 
@@ -38,9 +38,11 @@ from app.schemas.execution import (
     DashboardSummary,
     DefectCreate,
     DefectOut,
+    DefectUpdate,
     ExecutionCreate,
     ExecutionResultOut,
     ExecutionRunOut,
+    ProjectDefectOut,
 )
 from app.services.autopilot import AutopilotPrototypeService
 from app.services.autopilot_suite_history import recent_project_runs
@@ -1386,6 +1388,64 @@ async def get_execution(run_id: UUID, db: Annotated[AsyncSession, Depends(get_db
     if run is None:
         raise HTTPException(status_code=404, detail="Execution run not found")
     return run
+
+
+def _project_defects(project_ids, user_id: UUID):
+    """Defects of the given projects, from Test execution and from Autopilot."""
+    from_runs = (
+        select(ExecutionResult.id).join(ExecutionRun, ExecutionResult.execution_run_id == ExecutionRun.id)
+        .where(ExecutionRun.project_id.in_(project_ids))
+    )
+    from_autopilot = select(AutopilotJob.id).where(
+        AutopilotJob.project_id.in_(project_ids), AutopilotJob.owner_id == user_id,
+    )
+    return select(Defect).where(or_(
+        Defect.execution_result_id.in_(from_runs), Defect.autopilot_job_id.in_(from_autopilot),
+    ))
+
+
+@router.get("/defects", response_model=list[ProjectDefectOut])
+async def list_project_defects(
+    project_id: UUID,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    user: Annotated[User, Depends(get_current_user)],
+):
+    """The defects behind the Dashboard number, open ones first."""
+    await _owned_project(db, project_id, user.id)
+    still_open = Defect.status.in_([DefectStatus.OPEN, DefectStatus.IN_PROGRESS])
+    defects = (await db.scalars(
+        _project_defects([project_id], user.id).order_by(still_open.desc(), Defect.created_at.desc()).limit(200)
+    )).all()
+    run_ids = dict((await db.execute(select(ExecutionResult.id, ExecutionResult.execution_run_id).where(
+        ExecutionResult.id.in_([defect.execution_result_id for defect in defects if defect.execution_result_id])
+    ))).all())
+    jobs = dict((await db.execute(select(AutopilotJob.id, AutopilotJob.job_id).where(
+        AutopilotJob.id.in_([defect.autopilot_job_id for defect in defects if defect.autopilot_job_id])
+    ))).all())
+    return [
+        ProjectDefectOut.model_validate(defect).model_copy(update={
+            "execution_run_id": run_ids.get(defect.execution_result_id), "job_id": jobs.get(defect.autopilot_job_id),
+        })
+        for defect in defects
+    ]
+
+
+@router.patch("/defects/{defect_id}", response_model=DefectOut)
+async def update_defect(
+    defect_id: UUID,
+    payload: DefectUpdate,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    user: Annotated[User, Depends(get_current_user)],
+):
+    """Move a defect on, for example to resolved when it has been fixed."""
+    owned = select(Project.id).where(Project.owner_id == user.id)
+    defect = await db.scalar(_project_defects(owned, user.id).where(Defect.id == defect_id))
+    if defect is None:
+        raise HTTPException(status_code=404, detail="Defect not found")
+    defect.status = DefectStatus(payload.status)
+    await db.commit()
+    await db.refresh(defect)
+    return defect
 
 
 @router.post("/defects/{defect_id}/jira", response_model=DefectOut)

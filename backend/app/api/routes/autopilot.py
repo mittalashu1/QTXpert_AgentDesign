@@ -8381,6 +8381,8 @@ async def create_autopilot_defect(
             Defect.autopilot_job_id == record.id,
             Defect.autopilot_test_id == payload.test_id,
             Defect.logged_by_id == user.id,
+            # A case that fails again after its defect was closed is a new defect.
+            Defect.status.in_([DefectStatus.OPEN, DefectStatus.IN_PROGRESS]),
         )
         .order_by(Defect.created_at.desc())
     )

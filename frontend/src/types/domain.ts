@@ -404,6 +404,14 @@ export interface Defect {
   created_at?: string | null;
 }
 
+export type DefectStatus = "open" | "in_progress" | "resolved" | "closed";
+
+export interface ProjectDefect extends Defect {
+  /** The Test execution run, or the Autopilot analysis, where it was found. */
+  execution_run_id?: string | null;
+  job_id?: string | null;
+}
+
 export interface JiraConnection {
   /** The last check with Jira succeeded. */
   connected: boolean;

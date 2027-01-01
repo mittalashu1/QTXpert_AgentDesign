@@ -217,6 +217,18 @@ class DefectOut(BaseModel):
     external_issue_url: str | None = None
     created_at: datetime | None = None
 
+
+class ProjectDefectOut(DefectOut):
+    """A defect with the run or the analysis where it was found."""
+
+    execution_run_id: UUID | None = None
+    job_id: str | None = None
+
+
+class DefectUpdate(BaseModel):
+    status: Literal["open", "in_progress", "resolved", "closed"]
+
+
 class ExecutionResultOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID

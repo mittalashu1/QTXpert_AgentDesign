@@ -38,6 +38,7 @@ import LaptopConnection from "@/components/LaptopConnection";
 import { useLaptops } from "@/hooks/useLaptops";
 import { repositoryAssetExtension, useRepositoryAssets } from "@/components/repositoryAssets";
 import DefectIssue from "@/components/DefectIssue";
+import { isDefectOpen } from "@/utils/defects";
 import DefectLogDialog, { type DefectSubmission } from "@/components/DefectLogDialog";
 import AutopilotFixtureDialog from "@/components/AutopilotFixtureDialog";
 import { FieldHint } from "@/components/FieldHint";
@@ -1102,7 +1103,7 @@ function SuiteExecutionResults({
             const assets = suiteEvidenceAssets(test);
             const videoNote = suiteVideoNote(test.evidence?.video_status);
             const issue = test.status === "passed" ? "" : test.error || test.dependency;
-            const logged = defects.find((defect) => defect.autopilot_test_id === test.test_id);
+            const logged = defects.find((defect) => defect.autopilot_test_id === test.test_id && isDefectOpen(defect));
             return <TableRow key={test.test_id}>
               <TableCell>
                 <Typography variant="body2" fontWeight={700}>{test.title}</Typography>
@@ -1237,6 +1238,7 @@ export default function AutopilotPage() {
   const requestedJobId = searchParams.get("job") || "";
   const requestedRunId = searchParams.get("run") || "";
   const requestedOutcome = caseOutcome(searchParams.get("outcome"));
+  const planRequested = searchParams.get("view") === "plan";
   const jobAlreadyShown = useRef("");
   const queryClient = useQueryClient();
   const { selectedProjectId, selectedProject } = useSelectedProject();
@@ -3381,6 +3383,14 @@ export default function AutopilotPage() {
     setResultSections((current) => ({ ...current, "autopilot-cases": true }));
     window.setTimeout(() => document.getElementById("autopilot-cases")?.scrollIntoView({ behavior: "smooth", block: "start" }), 300);
   }, [analysis, requestedRunId, suiteProgress?.run_id, workspaceActivity]);
+  const shownPlanJob = useRef("");
+  useEffect(() => {
+    if (!planRequested || !analysis || shownPlanJob.current === analysis.job_id || (requestedJobId && requestedJobId !== analysis.job_id)) return;
+    shownPlanJob.current = analysis.job_id;
+    setCaseView("plan");
+    setResultSections((current) => ({ ...current, "autopilot-cases": true }));
+    window.setTimeout(() => document.getElementById("autopilot-cases")?.scrollIntoView({ behavior: "smooth", block: "start" }), 300);
+  }, [analysis, planRequested, requestedJobId]);
   const openCoverageGroup = (filter: Exclude<TestBucketFilter, "all" | TestBucket>) => {
     setTestBucketFilter(filter);
     setJourneyFilter("all");
