@@ -39,7 +39,10 @@ function Install-Archive {
     New-Item -ItemType Directory -Path $work | Out-Null
     $archive = Join-Path $work "a.zip"
     Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $archive
-    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $Sha256) { throw "The download of $Name was damaged. Open the QTXpert file again." }
+    # Get-FileHash is missing when PowerShell 7 started this window.
+    $stream = [IO.File]::OpenRead($archive)
+    try { $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($stream)) -replace "-" } finally { $stream.Dispose() }
+    if ($hash -ne $Sha256) { throw "The download of $Name was damaged. Open the QTXpert file again." }
     [IO.Compression.ZipFile]::ExtractToDirectory($archive, (Join-Path $work "x"))
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
     if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
