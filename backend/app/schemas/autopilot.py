@@ -919,6 +919,9 @@ class QTXIRStep(BaseModel):
         "check_pages",
         "check_links",
         "check_missing_page",
+        # One step of a main job, such as "delete the note". ``value`` names it.
+        "main_job",
+        "assert_main_job",
     ]
     description: str
     target: Optional[str] = None
@@ -1315,6 +1318,8 @@ class AutopilotSuiteRequest(AutopilotExecutionRequest):
     execution_mode: AutopilotSuiteMode = "functional"
     # Automated regression can select the entire case set.
     run_all_eligible: bool = False
+    # A quick check: the most important cases first, and no new case after this time.
+    time_limit_minutes: Optional[int] = Field(default=None, ge=1, le=240)
     discover_first: bool = False
     coverage_modules: List[str] = Field(default_factory=list, max_length=250)
     full_application: bool = False
@@ -1341,6 +1346,8 @@ class AutopilotSuiteRunStatus(BaseModel):
     # The run waits, with its browser closed, until the server has memory again.
     resting: bool = False
     seconds_left: Optional[int] = None
+    # The time left is a limit, not an estimate, such as at the start of exploring.
+    seconds_left_is_limit: bool = False
     # Server restarts that the run survived, and its finished cases at the last one.
     restarts: int = Field(default=0, ge=0)
     cases_at_restart: int = Field(default=0, ge=0)
@@ -1432,6 +1439,9 @@ class AutopilotSuiteResult(BaseModel):
     discovery_update: Optional[AutopilotDiscoveryResult] = Field(default=None, exclude=True)
     continuation_token: Optional[str] = None
     remaining_count: int = Field(default=0, ge=0)
+    # A quick check ends on time. These cases are left for a full run, and are not a fault.
+    time_limit_minutes: Optional[int] = None
+    left_for_full_run: int = Field(default=0, ge=0)
     sign_in_required: bool = False
     unstarted_test_ids: List[str] = Field(default_factory=list, exclude=True)
 
@@ -1446,6 +1456,7 @@ class AutopilotSuiteSelection(BaseModel):
     include_deferred: bool = True
     execution_mode: AutopilotSuiteMode = "functional"
     run_all_eligible: bool = False
+    time_limit_minutes: Optional[int] = None
     coverage_modules: List[str] = Field(default_factory=list)
     include_transaction_submissions: Optional[bool] = None
 

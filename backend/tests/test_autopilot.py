@@ -687,18 +687,24 @@ def test_runtime_discovery_expands_cases_from_observed_controls(tmp_path):
     expanded = service.expand_discovered_coverage(analysis, discovery)
     buckets = {test.bucket for test in expanded.tests}
 
-    assert len(expanded.tests) > len(baseline)
-    # A credential field is a concrete runtime checkpoint, so the deeper UAT
-    # and SIT queues become eligible only in this observed branch. The engine
-    # must not create a negative credential case from a username-only screen.
-    assert {"functional_positive", "uat", "sit"}.issubset(buckets)
+    # A credential field is a concrete runtime checkpoint, so the UAT queue
+    # becomes eligible only in this observed branch. The engine must not
+    # create a negative credential case from a username-only screen.
+    assert {"page_level", "accessibility", "uat"}.issubset(buckets)
+    # Nobody asked for a service or performance test, which QTXpert cannot perform by itself.
+    assert not {"sit", "performance", "compatibility"} & buckets
+    asked = analysis.model_copy(update={"scope": analysis.scope.model_copy(
+        update={"requested_test_types": ["Functional", "SIT", "Performance", "UAT"]},
+    )})
+    assert {"sit", "performance", "uat"}.issubset(
+        {test.bucket for test in service.expand_discovered_coverage(asked, discovery).tests}
+    )
     assert not any(
         "username" in test.title.casefold()
         and test.bucket in {"functional_negative", "ui_negative"}
         for test in expanded.tests
     )
     assert any("Sign in" in test.title for test in expanded.tests)
-    assert any(test.requires_test_data for test in expanded.tests)
     assert any("Runtime Discovery refreshed" in item for item in expanded.analysis_basis)
 
 
@@ -815,7 +821,7 @@ def test_runtime_discovery_back_case_targets_unique_observed_predecessor(tmp_pat
     analysis = analysis.model_copy(update={"tests": [*analysis.tests, stale_back_case]})
 
     expanded = service.expand_discovered_coverage(analysis, discovery)
-    back_case = next(test for test in expanded.tests if "activate Back" in test.title)
+    back_case = next(test for test in expanded.tests if test.id.startswith("QT-RUNTIME-FUNC-POS-") and "\u201cBack\u201d" in test.title)
     compiled = AutopilotIRCompiler().compile_bundle(
         AutopilotAnalysis.model_validate(expanded.model_dump()),
         discovery,
@@ -831,7 +837,7 @@ def test_runtime_discovery_back_case_targets_unique_observed_predecessor(tmp_pat
     assert next(step for step in executable_back.steps if step.target == "Back").expected_resulting_screen_id == "screen-001"
 
 
-def test_runtime_expansion_keeps_unobserved_destinations_without_crashing_or_promoting(tmp_path):
+def test_runtime_expansion_leaves_out_a_button_with_an_unknown_result(tmp_path):
     service = _service(tmp_path)
     analysis = AutopilotAnalysis(
         job_id="66666666-6666-6666-6666-666666666666",
@@ -864,13 +870,9 @@ def test_runtime_expansion_keeps_unobserved_destinations_without_crashing_or_pro
         AutopilotAnalysis.model_validate(expanded.model_dump()), discovery,
     )
 
-    case = next(test for test in expanded.tests if "activate Back" in test.title)
-    ir_case = next(test for test in compiled.tests if test.test_id == case.id)
-    assert case.autonomous_candidate is False
-    assert "has not observed" in case.dependency
-    assert case.steps[-1] == "Tap Back"
-    assert ir_case.readiness == "discovery_required"
-    assert "has not observed" in ir_case.readiness_reason
+    # A button that discovery did not press has no known result, so there is nothing to check yet.
+    assert not any(test.id.startswith("QT-RUNTIME-FUNC-POS-") for test in expanded.tests)
+    assert not any("Tap Back" in (step.description or "") for test in compiled.tests for step in test.steps)
 
 
 def test_runtime_discovery_keeps_all_observed_cases_without_fixed_cap(tmp_path):
@@ -1164,7 +1166,11 @@ def test_runtime_expansion_promotes_deterministic_observed_cases(tmp_path, obser
 
     assert bundle.discovery_used is True
     assert bundle.promoted_count >= 2
-    functional_case = next(item for item in bundle.tests if item.test_id.startswith("QT-RUNTIME-FUNC-POS-"))
+    functional_case = next((item for item in bundle.tests if item.test_id.startswith("QT-RUNTIME-FUNC-POS-")), None)
+    if observed_destination != "help":
+        # Without a page that Help really opened, there is no result to check.
+        assert functional_case is None
+        return
     assert (functional_case.readiness == "executable") is (observed_destination == "help")
     assert any(item.bucket == "accessibility" and item.readiness == "executable" for item in bundle.tests)
 

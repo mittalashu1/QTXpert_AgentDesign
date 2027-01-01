@@ -39,6 +39,7 @@ from app.schemas.autopilot import (
 )
 from app.services.autopilot_field_probes import visible_copy_issue
 from app.services.autopilot import AutopilotPrototypeService
+from app.services.autopilot_quick_check import ended_on_time
 from app.services.memory_limit import is_small_server, memory_used_share, release_unused_memory
 from app.services.child_processes import Process, end_leftovers, with_descendants
 from app.services.autopilot_stop import record_discovered_screens, stop_requested
@@ -46,7 +47,7 @@ from app.services.appium_compat import ProviderLifecycleUnavailable
 from app.services.autopilot_instructions import is_transit, matches_module, route_path, scope_allows_navigation
 from app.services.autopilot_web_transactions import WebTransactionExplorer
 from app.services.autopilot_labels import (
-    distinct_page_title, field_label_from_name, observed_journey_label, observed_page_label,
+    SAME_LINK, SIMILAR_PAGE, page_family, distinct_page_title, field_label_from_name, observed_journey_label, observed_page_label,
 )
 
 logger = logging.getLogger(__name__)
@@ -276,6 +277,10 @@ def _looks_together(tests: Iterable[QTXTestIR]) -> list[QTXTestIR]:
     return [test for group in groups.values() for test in group]
 
 
+# Pages made from one template, such as products, that discovery opens.
+_PAGES_OF_A_KIND = 3
+
+
 def _page_key(address: str) -> str:
     """One key for a folder and its index page, such as / and /index.html."""
     parts = urlparse(address.removesuffix("#"))
@@ -421,7 +426,14 @@ def _redact_html(html: str) -> str:
     return redacted
 
 
-_NAMED_ROLE = re.compile(r'^\s*-\s+\S+\s+"(?:[^"\\]|\\.)+"(?=\s|:|$)')
+_WAITING_PAGE = re.compile(r"^\s*(?:one|just a) moment\b", re.I)
+_WAIT_WHEN_ASKED_SECONDS = 5
+_ASKED_TO_WAIT = (
+    "The website showed a waiting page instead of some of its pages, because it received many requests. "
+    "Those pages are not in the map. Explore again later to add them."
+)
+# The entry is in single quotes when the name has a colon.
+_NAMED_ROLE = re.compile(r"""^\s*-\s+'?[^\s']+\s+"(?:[^"\\]|\\.)+"(?=[\s:']|$)""")
 
 
 # Rendering a very long page as one picture needs several hundred megabytes and
@@ -793,6 +805,11 @@ class AutopilotWebService:
         view_links: set[str] = set()
         observed_pages: dict[str, DiscoveredScreen] = {}
         pending_links: dict[str, list[tuple[str, DiscoveredControl]]] = {}
+        families: dict[str, set[str]] = {}
+        similar_left = 0
+        for screen in screens:
+            if screen.url and (family := page_family(screen.url)):
+                families.setdefault(family, set()).add(urldefrag(screen.url)[0])
         # A view such as a category is not opened again, so its links come from the previous pass.
         known_controls = {(screen.screen_id, item.control_id): item for screen in screens for item in screen.controls}
         unopened: list[str] = []
@@ -1037,15 +1054,43 @@ class AutopilotWebService:
                     control_label=control.semantic_label, duplicate_state=source_id == destination.screen_id,
                 ))
 
+            named_links: set[str] = set()
+
+            def is_one_too_many(href: str) -> bool:
+                """A few products stand for all of them. The rest would take hours and find nothing new."""
+                nonlocal similar_left
+                family = page_family(href)
+                if family is None or href in visited or href in observed_pages:
+                    return False
+                opened = families.setdefault(family, set())
+                if href in opened:
+                    return False
+                if len(opened) >= _PAGES_OF_A_KIND:
+                    similar_left += 1
+                    return True
+                opened.add(href)
+                return False
+
             def queue_links(current: DiscoveredScreen) -> None:
                 nonlocal actions
                 link_items: list[tuple[str, str]] = []
                 targets = link_targets.get(current.screen_id, {})
+                named_links.update(
+                    targets[control.control_id] for control in current.controls
+                    if targets.get(control.control_id) and any(locator.confidence >= 0.90 for locator in control.locators)
+                )
                 for control in current.controls:
                     href = targets.get(control.control_id)
                     if not href:
                         continue
                     label = control.semantic_label
+                    if href in named_links and not any(locator.confidence >= 0.90 for locator in control.locators):
+                        # A picture and a name often open one product. The name stands for both.
+                        control.risk_reason = SAME_LINK
+                        continue
+                    if is_one_too_many(href):
+                        control.risk_reason = SIMILAR_PAGE
+                        continue
                     if modules and (matches_module(modules, label, _module_route(href)) or not is_transit(label)):
                         module_urls.add(href)
                     if any(locator.confidence >= 0.90 for locator in control.locators):
@@ -1099,6 +1144,12 @@ class AutopilotWebService:
                         ):
                             refusal = refused
                             return
+                        if _WAITING_PAGE.match(await page.title()):
+                            # The website is slowing visitors down. This is not one of its pages.
+                            if _ASKED_TO_WAIT not in warnings:
+                                warnings.append(_ASKED_TO_WAIT)
+                            await asyncio.sleep(_WAIT_WHEN_ASKED_SECONDS)
+                            continue
                         page_served = page_served or status_code is None or status_code < 400
                         current, _ = await append_screen(status_code=status_code)
                         if (status_code is None or status_code < 400) and same_page(urldefrag(page.url)[0]) == current_url:
@@ -1263,6 +1314,12 @@ class AutopilotWebService:
                         break
                 if ended and not stop_requested():
                     stop_override = ended
+                if similar_left:
+                    warnings[:] = [item for item in warnings if not item.startswith("Opened up to ")]
+                    warnings.append(
+                        f"Opened up to {_PAGES_OF_A_KIND} pages of each kind, such as products. "
+                        "The links to more pages of the same kind were left out."
+                    )
                 reached_budget = bool(memory_is_short and queue) or ended == _CRAWL_LOW_MEMORY or len(screens) >= screen_limit or actions >= request.max_actions or time.perf_counter() >= crawl_deadline
                 stop_reason = refusal or stop_override or (
                     "Observe-only discovery captured the initial page"
@@ -1488,6 +1545,7 @@ class AutopilotWebService:
         on_rest: Callable[[bool], None] | None = None,
         on_results: Callable[[AutopilotSuiteResult], Awaitable[AutopilotSuiteResult | None]] | None = None,
         earlier: AutopilotSuiteResult | None = None,
+        run_deadline: float | None = None,
     ) -> AutopilotSuiteResult:
         """Execute non-mutating web checks and retain per-case evidence."""
         job = await self.prototype.load_job(job_id)
@@ -1527,6 +1585,7 @@ class AutopilotWebService:
         postponed: set[str] = set()
         without_pictures = False
         paused: Optional[str] = None
+        out_of_time = False
         videos = 0
         looked_at: _LookedAtPage | None = None
         if earlier is not None:
@@ -1620,6 +1679,9 @@ class AutopilotWebService:
                     # If the server is lost now, nobody can tell whether the transaction was sent.
                     await on_results(summary(sending=test))
                 if stop_requested() or (sign_in_unavailable and not request.skip_sign_in):
+                    break
+                if run_deadline is not None and results and time.perf_counter() >= run_deadline:
+                    out_of_time = True
                     break
                 test_started = time.perf_counter()
                 status_value = "passed"
@@ -2016,20 +2078,25 @@ class AutopilotWebService:
                         page_source_path.write_text(_redact_html(await page.content()), encoding="utf-8")
                         evidence["page_source_path"] = str(page_source_path)
                     if test.bucket == "accessibility":
+                        # An earlier plan has a case for each control. Its last step names that control.
                         target_selector = next((
                             step.locator_value for step in reversed(test.steps)
                             if step.action == "assert_visible" and step.locator_strategy == "css" and step.locator_value
-                        ), None)
+                        ), None) if not test.title.startswith("Everything on ") else None
                         elements = await page.locator(f"{target_selector} >> visible=true" if target_selector else
                             "a:visible,button:visible,input:visible,select:visible,textarea:visible,[role=button]:visible,[role=tab]:visible"
                         ).all()
-                        unnamed = sum(
-                            not _NAMED_ROLE.match(snapshot)
-                            for snapshot in [await element.aria_snapshot(timeout=3000) for element in elements]
-                        )
-                        evidence["unnamed_controls"] = int(unnamed)
+                        unnamed = [
+                            element for element in elements if not _NAMED_ROLE.match(await element.aria_snapshot(timeout=3000))
+                        ]
+                        evidence["unnamed_controls"] = len(unnamed)
                         if unnamed:
-                            raise AssertionError(f"{unnamed} interactive control(s) have no accessible name")
+                            examples = [
+                                _redact_html(await element.evaluate("el => el.cloneNode(false).outerHTML"))[:120] for element in unnamed[:3]
+                            ]
+                            raise AssertionError(
+                                f"{len(unnamed)} interactive control(s) have no accessible name: {', '.join(examples)}"
+                            )
                     if test.bucket == "security":
                         if response is None:
                             raise ProviderLifecycleUnavailable(
@@ -2179,6 +2246,9 @@ class AutopilotWebService:
                 if on_case_progress is not None:
                     on_case_progress(len(results))
             await stop_looking()
+        if out_of_time:
+            finished = summary()
+            return ended_on_time(finished, finished.remaining_count, request.time_limit_minutes)
         return summary()
 
     async def _check_site(

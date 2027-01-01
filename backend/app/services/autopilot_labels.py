@@ -38,6 +38,12 @@ _JOURNEY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 _HTML_TAGS = {"h1", "a", "button", "input", "select", "textarea", "div", "span", "li"}
 
+# Names that developers give to the parts of a page, such as "main coordinator" or "dialog scrollview".
+_LAYOUT_WORD = re.compile(
+    r"\b(?:coordinator|(?:nested ?)?scroll ?view|(?:frame|linear|relative|constraint|drawer|app ?bar)? ?layout|holder|wrapper|"
+    r"recycler(?: ?view)?|view ?(?:pager|group|holder)|app ?bar|container|parent ?panel|content ?(?:panel|frame)|compose ?view)\b"
+)
+
 _GENERIC_SCREEN_TOKENS = {
     "screen", "page", "view", "activity", "mainactivity", "launchscreen", "splash",
     "root", "container", "unknown", "untitled", "android", "ios",
@@ -56,7 +62,7 @@ def _normalized(value: str | None) -> str:
 
 def _meaningful(value: str | None) -> bool:
     candidate = _clean(value)
-    if not candidate or candidate.startswith(("http://", "https://")):
+    if not candidate or candidate.startswith(("http://", "https://")) or re.fullmatch(r"\S+@\S+", candidate):
         return False
     compact = re.sub(r"[^a-z0-9]+", "", candidate.casefold())
     # Ignore clipped two-letter fragments (for example, "EM" from an icon or
@@ -67,6 +73,39 @@ def _meaningful(value: str | None) -> bool:
         and bool(re.search(r"[a-zA-Z]", candidate))
         and compact not in _GENERIC_SCREEN_TOKENS
     )
+
+
+# Set on a link that discovery left out because it had opened enough pages of the same kind.
+SIMILAR_PAGE = "Leads to a page like others that were opened."
+# Set on a second link to the same page, such as the picture of a product beside its name.
+SAME_LINK = "Another link opens the same page."
+
+
+def page_family(address: str) -> str | None:
+    """One key for pages made from one template, such as the products of a shop. None for a page of its own.
+
+    Such an address ends in a number, as in /product/17, /books/olio_984/index.html, page-3.html or ?id=17.
+    """
+    parts = urlparse(address)
+    path = re.sub(r"/(?:index\.\w+)?$", "", unquote(parts.path))
+    folder, _, page = path.rpartition("/")
+    numbered = re.sub(r"\.\w{2,5}$", "", page)
+    values = parse_qsl(parts.query)
+    if any(value.isdigit() for _, value in values):
+        # Two keys with the same names stand for the same kind of page.
+        return f"{parts.netloc}{path}?{'&'.join(sorted(name for name, _ in values))}"
+    if re.fullmatch(r"(?:.*[^a-z0-9])?\d+", numbered, re.I):
+        return f"{parts.netloc}{folder}/#"
+    return None
+
+
+def is_technical_label(value: str | None) -> bool:
+    """Whether a name was written for developers, so that no person would call the control that."""
+    shown = _clean(value)
+    if re.fullmatch(r"(?:[\w.]+:)?id/\w+", shown):
+        return True
+    # A name from the code has no capital at the start. "Shipping container" is text that people read.
+    return bool(shown) and shown == shown.casefold() and bool(_LAYOUT_WORD.search(_normalized(shown)))
 
 
 def _web_page_evidence(screen: DiscoveredScreen) -> list[str]:
@@ -80,7 +119,9 @@ def _web_page_evidence(screen: DiscoveredScreen) -> list[str]:
         control.semantic_label for control in screen.controls
         if control.input_capable and control.input_kind == "credential"
     ]
-    return [screen.title or "", *headings, *fields]
+    # The name of a product or an article can hold any word, such as "Triangular Trade". Short names tell the page.
+    names = [name for name in (screen.title or "", *headings) if len(name.split()) <= 4]
+    return [*names, *fields]
 
 
 def _is_web_page(screen: DiscoveredScreen) -> bool:
@@ -202,15 +243,23 @@ def observed_journey_label(screen: DiscoveredScreen, index: int = 1) -> str:
     # screen hash. It remains an observation, not a product capability claim.
     for control in screen.controls[:24]:
         label = _clean(control.semantic_label)
-        if _meaningful(label):
+        if _meaningful(label) and not is_technical_label(label):
             return label[:80]
     return f"Observed journey {max(1, index)}"
+
+
+def _without_site_name(title: str, url: str | None) -> str:
+    """Websites put their own name in every title, such as "Book Shop - Contact us"."""
+    host = (urlparse(url or "").hostname or "").removeprefix("www.").split(".")[0].replace("-", "")
+    parts = re.split(r"\s+[|·—–-]\s+", title)
+    kept = [part for part in parts if re.sub(r"[\W_]+", "", part).casefold() != host]
+    return " - ".join(kept) if host and kept and len(kept) < len(parts) else title
 
 
 def observed_page_label(screen: DiscoveredScreen, index: int = 1) -> str:
     """Return the best observed page/screen label without exposing an URL."""
 
-    title = _clean(screen.title)
+    title = _without_site_name(_clean(screen.title), screen.url)
     if _meaningful(title):
         title = re.sub(r"\s*[|·—-]\s*(?:qtxpert|investnation|app|website)\s*$", "", title, flags=re.I)
         if _meaningful(title):

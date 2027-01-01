@@ -242,6 +242,15 @@ type Discovery = {
   last_attempt_screens?: DiscoveredScreen[];
   screens: DiscoveredScreen[]; transitions?: unknown[]; runtime_prompts?: RuntimePrompt[]; input_requests?: AutopilotInputRequest[]; warnings: string[]; error?: string | null;
 };
+// Exploring stops here. "Continue discovery" goes on from the saved map.
+const EXPLORE_LIMIT_MINUTES = 60;
+const QUICK_CHECK_MINUTES = 10;
+const minutesLeft = (seconds: number) => Math.max(1, Math.round(seconds / 60));
+const exploreTimeLeft = (map: Discovery | null) => {
+  // Each pass says how long its actions took and how many links are left. New pages can add links.
+  if (!map?.can_continue || !map.actions_attempted || !map.unvisited_edge_count) return null;
+  return minutesLeft(Math.min(EXPLORE_LIMIT_MINUTES * 60, map.duration_seconds / map.actions_attempted * map.unvisited_edge_count));
+};
 const discoveryAdvanced = (previous: Discovery, next: Discovery) =>
   next.screen_count > previous.screen_count
   || next.control_count > previous.control_count
@@ -274,7 +283,7 @@ type SuiteRunStatus = {
   stop_requested?: boolean;
   request_id?: string | null;
   activity?: "discovery" | "execution";
-  updated_at: string; completed_cases: number; remaining_cases: number; cases_checked?: number; total_cases?: number; waiting_cases?: number; resting?: boolean; seconds_left?: number | null; error?: string | null;
+  updated_at: string; completed_cases: number; remaining_cases: number; cases_checked?: number; total_cases?: number; waiting_cases?: number; resting?: boolean; seconds_left?: number | null; seconds_left_is_limit?: boolean; error?: string | null;
 };
 type SuiteResult = {
   job_id: string; status: "passed" | "failed" | "partial" | "blocked";
@@ -284,6 +293,7 @@ type SuiteResult = {
   executed_count: number; deferred_count?: number; passed_count: number; failed_count: number; skipped_count: number;
   promoted_count: number; bucket_counts?: Record<string, number>; error?: string | null; tests: SuiteTestResult[];
   execution_counts?: Record<string, number>;
+  time_limit_minutes?: number | null; left_for_full_run?: number;
 };
 type TestSystemStatus = {
   target_kind: TargetKind; identity: string | null; confirmed: boolean; set_by_server: boolean; confirmed_at: string | null;
@@ -291,7 +301,7 @@ type TestSystemStatus = {
 type SuiteSelection = {
   test_ids: string[]; buckets: TestBucket[]; coverage_modules: string[]; max_tests: number;
   prompt_only: boolean; include_deferred: boolean; execution_mode: SuiteMode; run_all_eligible: boolean;
-  include_transaction_submissions?: boolean | null;
+  include_transaction_submissions?: boolean | null; time_limit_minutes?: number | null;
 };
 type SuiteIteration = {
   run_id: string; job_id: string; iteration: number; status: SuiteRunStatus["status"];
@@ -774,9 +784,21 @@ function SavedAnalyses({ reportTabs, profiles, activeReportTabKey, loading, onSe
 
 function RuntimeScreenPreview({ screen }: { screen: DiscoveredScreen }) {
   const [imageUrl, setImageUrl] = useState("");
+  const [seen, setSeen] = useState(false);
+  const frame = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    // A map can hold a hundred pictures. Load each one when it comes into view.
+    if (seen || !frame.current) return undefined;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting && entry.boundingClientRect.height > 0)) setSeen(true);
+    }, { rootMargin: "200px" });
+    observer.observe(frame.current);
+    return () => observer.disconnect();
+  }, [seen]);
   useEffect(() => {
     let active = true;
     let objectUrl = "";
+    if (!seen) return undefined;
     if (!screen.screenshot_asset_id) { setImageUrl(""); return () => { active = false; }; }
     uploadsApi.download(screen.screenshot_asset_id).then((response) => {
       if (!active) return;
@@ -787,9 +809,9 @@ function RuntimeScreenPreview({ screen }: { screen: DiscoveredScreen }) {
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [screen.screenshot_asset_id]);
+  }, [screen.screenshot_asset_id, seen]);
   return <Card variant="outlined" sx={{ height: "100%" }}><CardContent>
-    <Box sx={{ height: 220, display: "flex", alignItems: "center", justifyContent: "center", bgcolor: "action.hover", borderRadius: 2, overflow: "hidden" }}>
+    <Box ref={frame} sx={{ height: 220, display: "flex", alignItems: "center", justifyContent: "center", bgcolor: "action.hover", borderRadius: 2, overflow: "hidden" }}>
       {imageUrl ? <Box component="img" src={imageUrl} alt={screen.screen_id} sx={{ width: "100%", height: "100%", objectFit: "contain" }} /> : <Typography variant="caption" color="text.secondary">Screenshot evidence pending</Typography>}
     </Box>
     <Stack direction="row" spacing={.75} alignItems="center" sx={{ mt: 1 }}>
@@ -2628,11 +2650,12 @@ export default function AutopilotPage() {
       });
       // Crawl in short passes, so that progress shows and Stop acts quickly,
       // until the app is mapped, input is needed, or a pass finds nothing new.
+      const exploreUntil = Date.now() + EXPLORE_LIMIT_MINUTES * 60_000;
       let discovered = await discover(continuationToken);
       if (activeProjectId.current !== discoveringProjectId) return;
       setDiscovery(discovered);
       const cursors = new Set(continuationToken ? [continuationToken] : []);
-      while (!discoveryStopped.current && discovered.can_continue && discovered.exploration_cursor
+      while (!discoveryStopped.current && Date.now() < exploreUntil && discovered.can_continue && discovered.exploration_cursor
         && !cursors.has(discovered.exploration_cursor)
         // A website's guest pages come first. The sign-in is asked for once they are mapped.
         && (selectedTarget.target_kind === "web" || discovered.authenticated_surface_observed
@@ -2669,6 +2692,9 @@ export default function AutopilotPage() {
         setSetupOpen(true);
       }
       await Promise.all([refreshAutomation(jobId), refreshReport(jobId), refreshWorkflow(jobId)]);
+      if (Date.now() >= exploreUntil && discovered.can_continue) {
+        setContextNotice(`Exploring stopped after ${EXPLORE_LIMIT_MINUTES} minutes. The map is saved, and Continue discovery goes on from there.`);
+      }
       if (!discoveryVerifiedForExecution(discovered) && !discoverySupportsPromptReplay(discovered, latestJob.data.analysis?.tests)) {
         setContextNotice(discovered.checkpoint_message || discovered.last_attempt_reason
           || discovered.target_identity_reason || discovered.error || discovered.stop_reason);
@@ -2825,7 +2851,7 @@ export default function AutopilotPage() {
       ?? (options.testIds ? options.retrySelection?.include_transaction_submissions : completeTransactions);
     const includeTransactions = Boolean(!options.scopedSmoke && !options.bucket && options.review
       && requestedTransactions && testSystem.data?.confirmed
-      && (options.repeat || options.testIds || options.scope === "complete" || coverageReview.coverage !== "quick")
+      && (options.repeat || options.testIds || coverageReview.coverage !== "quick")
       && (!discovery?.skip_sign_in || discovery.target_kind === "web"));
     const executionMode: SuiteMode = options.repeat?.execution_mode
       || (options.scopedSmoke ? "safe_navigation" : "functional");
@@ -2862,11 +2888,11 @@ export default function AutopilotPage() {
         && (Boolean(options.testIds?.length) || previousSuite.executed_count === 0);
       const promptOnly = options.repeat?.prompt_only ?? (options.bucket === "permissions"
         && discoverySupportsPromptReplay(latestDiscovery, latestJob.analysis?.tests));
-      const quick = Boolean(options.review && options.scope !== "complete" && !options.repeat && !options.testIds && coverageReview.coverage === "quick");
+      const quick = Boolean(options.review && !options.scopedSmoke && !options.repeat && !options.testIds && coverageReview.coverage === "quick");
       const selectedBuckets = options.review && !options.repeat && !options.testIds ? TEST_BUCKETS.filter((bucket) =>
         (bucket !== "uat" || coverageReview.includeUat || includeTransactions)
         && (!["sit", "integration"].includes(bucket) || coverageReview.includeSit)
-        && (coverageReview.coverage === "regression" || options.scope === "complete" && coverageReview.coverage === "quick"
+        && (coverageReview.coverage === "regression"
           || !["performance", "security", "compatibility"].includes(bucket)),
       ) : [];
       const modules = options.repeat?.coverage_modules
@@ -2897,19 +2923,20 @@ export default function AutopilotPage() {
       const run = await startAutopilotOperation<SuiteRunStatus>(`/autopilot/${jobId}/suite/start`, {
         ...selectedTarget,
         ...(!options.target ? runtimeTestData(!options.repeat && !options.testIds) : {}),
-        ...(options.repeat ? { max_tests: options.repeat.max_tests } : options.scopedSmoke ? { max_tests: 1 } : quick ? { max_tests: 12 } : {}),
+        ...(options.repeat ? { max_tests: options.repeat.max_tests } : options.scopedSmoke ? { max_tests: 1 } : {}),
+        time_limit_minutes: options.repeat ? options.repeat.time_limit_minutes ?? null : quick ? QUICK_CHECK_MINUTES : null,
         test_ids: options.repeat?.test_ids ?? options.testIds ?? [],
         buckets: options.repeat?.buckets ?? (options.bucket && !promptOnly ? [options.bucket] : selectedBuckets),
         coverage_modules: modules,
         skip_sign_in: latestDiscovery?.skip_sign_in ?? false,
         include_transaction_submissions: includeTransactions,
         confirm_isolated_uat: includeTransactions,
-        include_deferred: options.repeat?.include_deferred ?? true,
+        include_deferred: options.repeat?.include_deferred ?? !quick,
         prompt_only: promptOnly,
         execution_mode: executionMode,
-        run_all_eligible: options.repeat?.run_all_eligible ?? (!options.scopedSmoke && !promptOnly && !quick),
+        run_all_eligible: options.repeat?.run_all_eligible ?? (!options.scopedSmoke && !promptOnly),
         discover_first: expandCoverage,
-        full_application: completeApp,
+        full_application: completeApp && !quick,
       }, {
         timeout: 20000,
         onReconnect: reconnecting,
@@ -3123,6 +3150,11 @@ export default function AutopilotPage() {
   const activeActivity = currentActivity && ["queued", "analyzing", "discovering", "running", "stopping"].includes(currentActivity.state)
     ? currentActivity : null;
   const liveDiscovery = activeActivity?.discovery;
+  const exploreMinutes = discoveryBusy ? exploreTimeLeft(discovery) : null;
+  const exploreTime = suiteActive && suiteProgress?.activity === "discovery" && suiteProgress.seconds_left != null
+    ? `${suiteProgress.seconds_left_is_limit ? "At most" : "About"} ${minutesLeft(suiteProgress.seconds_left)} min left to explore`
+    : exploreMinutes ? `About ${exploreMinutes} min left to explore`
+      : discoveryBusy ? `At most ${EXPLORE_LIMIT_MINUTES} min to explore` : "";
   const analysisMilestone = analysisMilestones[activeActivity?.stage || analysisStage] || "Analyzing the target";
   const stopTarget = suiteProgress && suiteActive
     ? { jobId: suiteProgress.jobId, runId: suiteProgress.run_id }
@@ -3298,7 +3330,7 @@ export default function AutopilotPage() {
   const planReady = Boolean(analysis && (discoveryVerifiedForExecution(discovery) || discoverySupportsPromptReplay(discovery, analysis.tests)));
   const completeTransactions = Boolean(testSystem.data?.confirmed) && transactionsSkippedJobId !== analysis?.job_id;
   const transactionsUnavailable = runSafeSmokeOnly || Boolean(discovery?.skip_sign_in && discovery.target_kind !== "web")
-    || (runScope === "modules" && coverageReview.coverage === "quick");
+    || (runScope !== "repeat" && coverageReview.coverage === "quick");
   const saveTestSystem = async () => {
     const jobId = analysis?.job_id;
     const identity = testSystem.data?.identity;
@@ -3317,7 +3349,8 @@ export default function AutopilotPage() {
   const activeSafeSmoke = runSafeSmokeOnly && runScope !== "repeat";
   const startReviewLabel = activeSafeSmoke ? "Run smoke check"
     : runScope === "repeat" ? "Repeat last run"
-      : runScope === "modules" ? "Run selected modules" : "Run complete app";
+      : coverageReview.coverage === "quick" ? "Run quick check"
+        : runScope === "modules" ? "Run selected modules" : "Run complete app";
   const scrollToSection = (sectionId: string) => {
     if (sectionId === "autopilot-test-coverage") setCaseView("plan");
     if (sectionId === "autopilot-results" || sectionId === "autopilot-smoke") setCaseView("results");
@@ -3604,9 +3637,9 @@ export default function AutopilotPage() {
               : uploadProgress || (busy && analysisStage === "reconnecting") ? targetName
               : suiteActive && suiteProgress?.activity === "execution" && (suiteProgress.cases_checked || suiteProgress.total_cases)
               ? `${(suiteProgress.cases_checked ?? 0) + (suiteProgress.waiting_cases ?? 0)} ${suiteProgress.total_cases ? `of ${suiteProgress.total_cases + (suiteProgress.waiting_cases ?? 0)} ` : ""}cases checked${suiteProgress.waiting_cases ? ` · ${suiteProgress.waiting_cases} of them need setup` : ""}${suiteProgress.seconds_left ? ` · About ${Math.max(1, Math.round(suiteProgress.seconds_left / 60))} min left` : ""} · ${suiteProgress.resting ? "Waiting for the server to free memory, then the run continues by itself" : "Results are saved during the run"}`
-              : liveDiscovery ? `${liveDiscovery.screen_count} ${liveDiscovery.screen_count === 1 ? "screen" : "screens"} observed`
-              : suiteActive ? targetName
-              : activeActivity?.state === "discovering" || discoveryBusy ? targetName
+              : liveDiscovery ? `${liveDiscovery.screen_count} ${liveDiscovery.screen_count === 1 ? "screen" : "screens"} observed${exploreTime ? ` · ${exploreTime}` : ""}`
+              : suiteActive || activeActivity?.state === "discovering" || discoveryBusy
+              ? [targetName, exploreTime].filter(Boolean).join(" · ")
               : busy && !suiteProgress ? `${Math.min(99, activeActivity?.percent ?? analysisProgress)}% · ${targetName}`
               : targetName}
           </Typography>
@@ -3648,11 +3681,7 @@ export default function AutopilotPage() {
           <FormControl>
             <Typography id="autopilot-run-scope-label" variant="subtitle2">Test scope</Typography>
             <RadioGroup row aria-labelledby="autopilot-run-scope-label" value={runScope}
-              onChange={(event) => {
-                const next = event.target.value as RunScope;
-                setRunScope(next);
-                if (next === "complete") setCoverageReview((current) => current.coverage === "quick" ? { ...current, coverage: "regression" } : current);
-              }}>
+              onChange={(event) => setRunScope(event.target.value as RunScope)}>
               <FormControlLabel value="complete" control={<Radio size="small" />} label="Complete app" />
               <FormControlLabel value="modules" control={<Radio size="small" />} label="Select modules" disabled={!moduleOptions.length} />
               {repeatSelection && <FormControlLabel value="repeat" control={<Radio size="small" />} label="Repeat last run" />}
@@ -3664,6 +3693,22 @@ export default function AutopilotPage() {
               : `${repeatSelection.test_ids.length} recorded ${repeatSelection.test_ids.length === 1 ? "case" : "cases"}`}
             {repeatSelection.include_transaction_submissions && testSystem.data?.confirmed ? " · Completes transactions" : ""}
           </Typography>}
+          {runScope !== "repeat" && !runSafeSmokeOnly && <FormControl>
+            <Typography id="autopilot-run-length-label" variant="subtitle2">Time</Typography>
+            <RadioGroup row aria-labelledby="autopilot-run-length-label" value={coverageReview.coverage === "quick" ? "quick" : "full"}
+              onChange={(event) => {
+                const quick = event.target.value === "quick";
+                setCoverageReview((current) => ({ ...current, coverage: quick ? "quick" : current.coverage === "quick" ? "regression" : current.coverage }));
+              }}>
+              <FormControlLabel value="quick" control={<Radio size="small" />} label={`Quick check (about ${QUICK_CHECK_MINUTES} minutes)`} />
+              <FormControlLabel value="full" control={<Radio size="small" />} label="Full run" />
+            </RadioGroup>
+            <Typography variant="body2" color="text.secondary">
+              {coverageReview.coverage === "quick"
+                ? "Runs the app's main jobs and most important checks first, on the saved map."
+                : "Explores the app again, then runs every case. The time left shows once it is known."}
+            </Typography>
+          </FormControl>}
           {runScope === "modules" && <FormControl fullWidth size="small">
             <InputLabel id="autopilot-module-label" shrink>Modules</InputLabel>
             <Select<string[]> multiple displayEmpty labelId="autopilot-module-label" label="Modules" value={reviewModules}
@@ -3693,10 +3738,10 @@ export default function AutopilotPage() {
           {runScope !== "repeat" && <Box component="details">
           <Typography component="summary" variant="body2" sx={{ cursor: "pointer" }}>Run options</Typography>
           <TextField select size="small" fullWidth label="Coverage" sx={{ mt: 1, maxWidth: 280 }}
-            value={runScope === "complete" && coverageReview.coverage === "quick" ? "regression" : coverageReview.coverage}
-            disabled={runSafeSmokeOnly}
+            value={coverageReview.coverage}
+            disabled={runSafeSmokeOnly || coverageReview.coverage === "quick"}
             onChange={(event) => setCoverageReview((current) => ({ ...current, coverage: event.target.value as RunCoverage }))}>
-            {runScope === "modules" && <MenuItem value="quick">Quick check</MenuItem>}
+            {coverageReview.coverage === "quick" && <MenuItem value="quick">Quick check</MenuItem>}
             <MenuItem value="functional">Full functional</MenuItem>
             <MenuItem value="regression">Regression</MenuItem>
           </TextField>
@@ -3756,6 +3801,10 @@ export default function AutopilotPage() {
           <Tab value="plan" label="Test plan" sx={{ minHeight: 40 }} />
         </Tabs>}
         {showResultCases && <Box id="autopilot-results" hidden={visibleCaseView !== "results"} sx={{ scrollMarginTop: 16 }}>
+          {Boolean(suite?.left_for_full_run) && !suiteActive && <Alert severity="info" sx={{ my: 1 }}>
+            The quick check ended after its {suite?.time_limit_minutes} minutes, with the most important cases first.
+            {` ${suite?.left_for_full_run} more ${suite?.left_for_full_run === 1 ? "case is" : "cases are"} part of a full run.`}
+          </Alert>}
           <SuiteExecutionResults key={`${analysis.job_id}:${requestedRunId}:${requestedOutcome}`} jobId={analysis.job_id} initialRunId={requestedRunId} initialOutcome={requestedOutcome} suite={suite} progress={suiteProgress}
             visible={casesExpanded && visibleCaseView === "results"} defects={suiteDefects}
             onEvidence={openSuiteEvidence}

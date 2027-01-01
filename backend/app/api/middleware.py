@@ -64,6 +64,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._settings = settings
         self._limiter = _InMemoryLimiter(settings.RATE_LIMIT_PER_MINUTE)
         self._runner_limiter = _InMemoryLimiter(settings.LOCAL_RUNNER_RATE_LIMIT_PER_MINUTE)
+        # A page of screenshots must not use up the allowance that the page itself needs.
+        self._picture_limiter = _InMemoryLimiter(settings.RATE_LIMIT_PER_MINUTE * 3)
+        self._picture = re.compile(rf"{re.escape(settings.API_V1_PREFIX)}/uploads/{_UUID}/content")
         self._runner_rpc = re.compile(
             rf"{re.escape(settings.API_V1_PREFIX)}/local-runners/{_UUID}/"
             rf"(?:heartbeat|jobs/claim|jobs/{_UUID}/(?:heartbeat|artifact|complete|fail)"
@@ -90,7 +93,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         is_runner_rpc = self._runner_rpc.fullmatch(request.url.path) and _RUNNER_BEARER.fullmatch(
             request.headers.get("authorization", "")
         )
-        limiter = self._runner_limiter if is_runner_rpc else self._limiter
+        is_picture = request.method == "GET" and self._picture.fullmatch(request.url.path)
+        limiter = self._runner_limiter if is_runner_rpc else self._picture_limiter if is_picture else self._limiter
         if not limiter.allow(self._key(request)):
             return Response(
                 content='{"detail":"Rate limit exceeded"}',
