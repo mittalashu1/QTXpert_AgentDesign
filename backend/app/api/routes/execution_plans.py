@@ -463,7 +463,6 @@ async def _authored_setup(
 def _authored_blockers(
     plan: ExecutionPlan, case: ExecutionPlanCase, target_kind: str, base_url: str | None,
     bound_keys: set[str], credential_keys: set[str], ledger_identity: str | None, ledger_configured: bool,
-    provider: str,
 ) -> list[str]:
     automation = AuthoredAutomation.model_validate(case.automation)
     if automation.target_kind != target_kind:
@@ -472,8 +471,6 @@ def _authored_blockers(
     blockers = [f"Bind saved Test Data for {key} on the selected target" for key in sorted(keys - bound_keys)]
     if _case_requires_authentication(case) and not (keys & credential_keys):
         blockers.append("Bind a saved credential for the authored sign-in steps")
-    if provider != "local_runner" and any(step.action == "scroll" for step in automation.steps):
-        blockers.append("This case scrolls, which runs only on a paired computer. Select your paired computer to run it")
     for step in automation.steps:
         if step.action == "navigate":
             try:
@@ -509,7 +506,6 @@ async def _preflight_plan(
     credential_keys: set[str] | None = None,
     ledger_identity: str | None = None,
     ledger_configured: bool = False,
-    provider: str = "playwright",
 ) -> None:
     """Compile selected cases and surface every setup action explicitly."""
     for case in plan.cases:
@@ -530,7 +526,7 @@ async def _preflight_plan(
         if case.automation:
             blockers = _authored_blockers(
                 plan, case, target_kind, base_url, bound_keys or set(), credential_keys or set(),
-                ledger_identity, ledger_configured, provider,
+                ledger_identity, ledger_configured,
             )
             case.readiness = "blocked" if blockers else "ready"
             case.blocker_reason = "; ".join(blockers) if blockers else None
@@ -617,7 +613,7 @@ async def _queue_plan_execution(
         db, plan, user.id, target_kind, app_asset_id, base_url, settings,
     )
     await _preflight_plan(
-        plan, base_url, case_ids=case_ids, target_kind=target_kind, provider=provider, bound_keys=bound_keys,
+        plan, base_url, case_ids=case_ids, target_kind=target_kind, bound_keys=bound_keys,
         credential_keys=credential_keys, ledger_identity=ledger_identity,
         ledger_configured=len((settings.UAT_LEDGER_VERIFICATION_KEY or "").strip()) >= 32,
     )
@@ -1097,7 +1093,7 @@ async def preflight_execution_plan(
         db, plan, user.id, target["target_kind"], target["app_asset_id"], target["base_url"], settings,
     )
     await _preflight_plan(
-        plan, target["base_url"], target_kind=target["target_kind"], provider=target["provider"], bound_keys=bound_keys,
+        plan, target["base_url"], target_kind=target["target_kind"], bound_keys=bound_keys,
         credential_keys=credential_keys, ledger_identity=ledger_identity,
         ledger_configured=len((settings.UAT_LEDGER_VERIFICATION_KEY or "").strip()) >= 32,
     )
