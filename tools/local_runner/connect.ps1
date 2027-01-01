@@ -137,7 +137,10 @@ if (-not (Test-Path -LiteralPath (Join-Path $env:APPIUM_HOME "node_modules\appiu
 Write-Host "4 of 4  Starting the runner"
 $start = Join-Path $runnerDir "start.ps1"
 $atSignIn = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$start`" -AtSignIn"
-New-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "QTXpert runner" -Value $atSignIn -PropertyType String -Force | Out-Null
+$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+# A new Windows account does not have this key yet.
+if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey | Out-Null }
+New-ItemProperty -Path $runKey -Name "QTXpert runner" -Value $atSignIn -PropertyType String -Force | Out-Null
 & $start -AtSignIn
 Write-Host ""
 Write-Host "Done. This laptop is connected to all your QTXpert projects, and reconnects by itself when you sign in to Windows."

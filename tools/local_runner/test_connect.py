@@ -70,6 +70,7 @@ def main() -> None:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     site = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        folder = str(Path(folder).resolve())
         environment = {**os.environ, "LOCALAPPDATA": folder, "QTXPERT_CODE": CODE}
         for name in ("ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "APPIUM_HOME"):
             environment.pop(name, None)
