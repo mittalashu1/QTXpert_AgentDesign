@@ -47,7 +47,8 @@ import RepositoryAssetPicker from "@/components/RepositoryAssetPicker";
 import ManualResultsDialog from "@/components/ManualResultsDialog";
 import NewFixtureValue from "@/components/NewFixtureValue";
 import LaptopConnection from "@/components/LaptopConnection";
-import { useLaptops } from "@/hooks/useLaptops";
+import { useLaptops, usePhoneName } from "@/hooks/useLaptops";
+import { executionOutcome } from "@/utils/runs";
 import { repositoryAssetExtension, useRepositoryAssets } from "@/components/repositoryAssets";
 import type {
   AuthoredAutomation, ExecutionFixtureBinding, ExecutionPlan, ExecutionPlanCase, ExecutionProvider, ExecutionRun,
@@ -133,16 +134,9 @@ function readinessColor(readiness: string): "success" | "error" | "warning" | "i
   return "default";
 }
 
-function runStatusColor(status: string): "success" | "error" | "warning" | "info" {
-  if (status === "completed") return "success";
-  if (status === "failed") return "error";
-  if (status === "queued") return "warning";
-  return "info";
-}
-
-function executionTargetLabel(run: ExecutionRun) {
+function executionTargetLabel(run: ExecutionRun, phoneName: ReturnType<typeof usePhoneName>) {
   if (run.provider === "manual") return "Run by a person";
-  if (run.target_kind === "android") return `Android · ${run.device_name || "device"}${run.platform_version ? ` · ${run.platform_version}` : ""}`;
+  if (run.target_kind === "android") return `Android · ${phoneName(run.provider, run.device_name) || "device"}${run.platform_version ? ` · ${run.platform_version}` : ""}`;
   if (run.target_kind === "ios") return `iOS · ${run.device_name || "device"}${run.platform_version ? ` · ${run.platform_version}` : ""}`;
   return `Web · ${run.base_url || "target unavailable"}`;
 }
@@ -153,6 +147,7 @@ function executionRunDate(run: ExecutionRun) {
 
 export default function TestExecutionPage() {
   const { selectedProjectId, selectedProject } = useSelectedProject();
+  const phoneName = usePhoneName();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
@@ -535,9 +530,9 @@ export default function TestExecutionPage() {
     const search = runSearch.trim().toLowerCase();
     return [...(runs.data ?? [])]
       .filter((run) => runFilter === "all" || run.status === runFilter)
-      .filter((run) => !search || `${run.name} ${executionTargetLabel(run)} ${run.provider}`.toLowerCase().includes(search))
+      .filter((run) => !search || `${run.name} ${executionTargetLabel(run, phoneName)} ${run.provider}`.toLowerCase().includes(search))
       .sort((left, right) => new Date(right.completed_at || right.created_at).getTime() - new Date(left.completed_at || left.created_at).getTime());
-  }, [runFilter, runSearch, runs.data]);
+  }, [runFilter, runSearch, runs.data, phoneName]);
 
   const selectedAutomated = currentCases.filter((item) => selection[item.id] && (modes[item.id] ?? item.execution_mode) === "automated");
   const selectedManual = currentCases.filter((item) => item.selected && item.execution_mode === "manual");
@@ -1015,8 +1010,8 @@ export default function TestExecutionPage() {
           <Stack spacing={0.8} sx={{ maxHeight: 300, overflowY: "auto" }}>
             {filteredExecutionRuns.map((run) => <Box key={run.id} onClick={() => navigate(`/reports?run=${run.id}`)} sx={{ p: 1.1, border: "1px solid", borderColor: "divider", borderRadius: 2, cursor: "pointer", transition: "border-color .15s, background-color .15s", "&:hover": { borderColor: "primary.main", bgcolor: "action.hover" } }}>
               <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }}>
-                <Box sx={{ minWidth: 0, flex: 1 }}><Typography variant="body2" fontWeight={800} noWrap>{run.name}</Typography><Typography variant="caption" color="text.secondary" noWrap>{executionTargetLabel(run)} · {run.provider}</Typography></Box>
-                <Chip size="small" label={run.status} color={runStatusColor(run.status)} />
+                <Box sx={{ minWidth: 0, flex: 1 }}><Typography variant="body2" fontWeight={800} noWrap>{run.name}</Typography><Typography variant="caption" color="text.secondary" noWrap>{executionTargetLabel(run, phoneName)} · {run.provider}</Typography></Box>
+                <Chip size="small" {...executionOutcome(run)} />
                 <Typography variant="caption" sx={{ whiteSpace: "nowrap" }}>{run.passed_tests}/{run.total_tests} passed</Typography>
                 <Typography variant="caption" color="text.secondary" sx={{ whiteSpace: "nowrap" }}>{executionRunDate(run)}</Typography>
                 <Button size="small" onClick={(event) => { event.stopPropagation(); navigate(`/reports?run=${run.id}`); }}>View</Button>

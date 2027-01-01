@@ -1466,6 +1466,7 @@ class AutopilotSuiteIterationSummary(BaseModel):
     passed_count: int = 0
     failed_count: int = 0
     skipped_count: int = 0
+    blocked_count: int = 0
     selection: Optional[AutopilotSuiteSelection] = None
     error: Optional[str] = None
     case_result: Optional[AutopilotSuiteTestResult] = None

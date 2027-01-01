@@ -2,6 +2,7 @@
 
 from collections import Counter
 from datetime import datetime, timezone
+from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +17,10 @@ from app.schemas.autopilot import (
     AutopilotSuiteSelection,
     AutopilotSuiteTestResult,
 )
+from app.schemas.execution import DashboardRun
+
+
+_ENDED = frozenset({"completed", "failed", "stopped"})
 
 
 def queued_suite_iteration(job_id: str, run_id: str, request: AutopilotSuiteRequest) -> AutopilotSuiteIteration:
@@ -78,6 +83,51 @@ def _history_scope(record: AutopilotJob):
     return AutopilotSuiteIteration.job_id.in_(report_jobs)
 
 
+def case_counts(summary: dict) -> dict[str, int]:
+    """Split a run's cases so that the parts always add up to the total."""
+    def count(field: str) -> int:
+        value = summary.get(field)
+        return max(0, value) if isinstance(value, int) else 0
+
+    passed, failed = count("passed_count"), count("failed_count")
+    total = max(count("selected_count"), passed + failed)
+    # A run saves blocked cases in its skipped count.
+    blocked = min(count("skipped_count"), total - passed - failed)
+    return {
+        "total": total, "passed": passed, "failed": failed, "blocked": blocked,
+        "not_run": total - passed - failed - blocked,
+    }
+
+
+async def recent_project_runs(
+    db: AsyncSession, owner_id: UUID, project_id: UUID, *, limit: int,
+) -> list[DashboardRun]:
+    """The project's newest Autopilot runs, without their case results."""
+    iteration = AutopilotSuiteIteration
+    rows = (await db.execute(
+        select(
+            iteration.run_id, iteration.job_id, iteration.started_at, iteration.status, iteration.summary,
+            AutopilotJob.filename, AutopilotJob.target_url,
+        )
+        .join(AutopilotJob, AutopilotJob.job_id == iteration.job_id)
+        .where(AutopilotJob.owner_id == owner_id, AutopilotJob.project_id == project_id)
+        .order_by(iteration.started_at.desc(), iteration.run_id.desc())
+        .limit(limit)
+    )).mappings().all()
+    return [DashboardRun(
+        source="autopilot",
+        run_id=row["run_id"],
+        job_id=row["job_id"],
+        name=row["target_url"] or row["filename"],
+        status=row["status"],
+        started_at=row["started_at"],
+        finished_at=row["summary"].get("finished_at") if row["status"] in _ENDED else None,
+        provider=row["summary"].get("provider"),
+        device_name=row["summary"].get("device_name"),
+        **case_counts(row["summary"]),
+    ) for row in rows]
+
+
 async def list_suite_iterations(
     db: AsyncSession, record: AutopilotJob, *, limit: int, offset: int, case_id: str | None = None,
 ) -> AutopilotSuiteHistory:
@@ -109,8 +159,10 @@ async def list_suite_iterations(
             "iteration": row["position"],
             "status": row["status"],
             "outcome": summary.get("status"),
-            "started_at": summary.get("started_at") or row["started_at"].isoformat(),
-            "finished_at": summary.get("finished_at") if row["status"] in {"completed", "failed"} else None,
+            # The result starts at the first case. The run started before that, to explore the app.
+            "started_at": row["started_at"].isoformat(),
+            "finished_at": summary.get("finished_at") if row["status"] in _ENDED else None,
+            "blocked_count": case_counts(summary)["blocked"],
             "case_result": case_result,
         }))
     total = rows[0]["total"] if rows else 0

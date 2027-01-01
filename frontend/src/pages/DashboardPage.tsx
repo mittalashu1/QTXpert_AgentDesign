@@ -45,7 +45,9 @@ import { dashboardApi, documentIntelligenceApi } from "@/services/api";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
 import { useAuth } from "@/contexts/AuthContext";
 import { PROJECT_CREATE_EVENT } from "@/components/ProjectSelector";
-import type { AutopilotDashboardSummary, DocumentAnalysisRun, ExecutionRun } from "@/types/domain";
+import { usePhoneName } from "@/hooks/useLaptops";
+import { passPercent, runOutcome, runPath } from "@/utils/runs";
+import type { AutopilotDashboardSummary, DashboardRun, DocumentAnalysisRun } from "@/types/domain";
 
 type MetricKey =
   | "active_work"
@@ -94,10 +96,10 @@ const defaultPreferences = (): DashboardPreferences => ({
 });
 
 const metricDefinitions: Array<{ key: MetricKey; helper: string }> = [
-  { key: "active_work", helper: "execution runs and Autopilot analyses currently in progress" },
-  { key: "test_cases", helper: "test cases saved for the selected project" },
+  { key: "active_work", helper: "test runs and Autopilot analyses that are in progress now" },
+  { key: "test_cases", helper: "test cases designed in Test Design and Autopilot, each counted once" },
   { key: "attention_areas", helper: "unresolved defects recorded for the selected project" },
-  { key: "pass_rate", helper: "observed pass rate for recorded execution results; not a coverage measure" },
+  { key: "pass_rate", helper: "passed cases out of all cases in the latest run; not a coverage measure" },
 ];
 
 const metricIcons: Record<MetricKey, ReactNode> = {
@@ -108,7 +110,7 @@ const metricIcons: Record<MetricKey, ReactNode> = {
 };
 
 const metricRoutes: Record<MetricKey, string> = {
-  active_work: "/execution",
+  active_work: "/autopilot",
   test_cases: "/design",
   attention_areas: "/reports",
   pass_rate: "/reports",
@@ -117,7 +119,7 @@ const metricRoutes: Record<MetricKey, string> = {
 const widgetDefinitions: Array<{ key: WidgetKey; label: string; description: string }> = [
   { key: "metrics", label: "Test results", description: "The result cards at the top of the dashboard." },
   { key: "posture", label: "Coverage results", description: "Observed coverage and completion rates." },
-  { key: "execution", label: "Last run", description: "The latest saved execution run and its test counts." },
+  { key: "execution", label: "Last run", description: "The latest runs and their test counts." },
   { key: "signals", label: "Action required", description: "Counts of items that need follow-up." },
   { key: "documentation", label: "Documentation quality gate", description: "Early findings from Document Intelligence before test design." },
   { key: "autopilot", label: "Autopilot activity", description: "Generated cases, safe-suite execution and evidence for this project." },
@@ -162,14 +164,6 @@ function copyPreferences(preferences: DashboardPreferences): DashboardPreference
 function formatDate(value: string | null | undefined) {
   if (!value) return "No activity yet";
   return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
-}
-
-function runColor(status: string): "success" | "error" | "warning" | "info" | "default" {
-  if (status === "completed") return "success";
-  if (status === "failed") return "error";
-  if (status === "running") return "info";
-  if (status === "cancelled") return "warning";
-  return "default";
 }
 
 function displayDocumentStatus(status: string) {
@@ -266,18 +260,19 @@ export default function DashboardPage() {
 
   const actionItems = useMemo<ActionItem[]>(() => {
     if (!data) return [];
-    const failedTests = data.recent_runs.reduce((total, run) => total + run.failed_tests, 0);
-    const blockedTests = data.recent_runs.reduce((total, run) => total + run.blocked_tests, 0);
+    const failedTests = data.latest_run?.failed ?? 0;
+    const blockedTests = data.latest_run?.blocked ?? 0;
+    const latestRunPath = data.latest_run ? runPath(data.latest_run) : "/reports";
     const awaitingAutomation = Math.max(data.test_cases - data.automation_candidates, 0);
     const items: ActionItem[] = [];
     if (data.open_defects > 0) {
       items.push({ key: "open-defects", count: data.open_defects, title: "Open defects", detail: "Review and triage the recorded defects.", route: "/reports" });
     }
     if (failedTests > 0) {
-      items.push({ key: "failed-tests", count: failedTests, title: "Failed tests", detail: "Open the results and review failed checks.", route: "/reports" });
+      items.push({ key: "failed-tests", count: failedTests, title: "Failed in the latest run", detail: "Open the run and review its failed cases.", route: latestRunPath });
     }
     if (blockedTests > 0) {
-      items.push({ key: "blocked-tests", count: blockedTests, title: "Blocked tests", detail: "Resolve prerequisites and rerun blocked checks.", route: "/execution" });
+      items.push({ key: "blocked-tests", count: blockedTests, title: "Blocked in the latest run", detail: "Open the run to see what blocked these cases.", route: latestRunPath });
     }
     if (awaitingAutomation > 0) {
       items.push({ key: "automation", count: awaitingAutomation, title: "Tests awaiting automation", detail: "Select cases and decide how they should run.", route: "/execution" });
@@ -288,30 +283,40 @@ export default function DashboardPage() {
     if (autopilotActivity.deferred_tests > 0) {
       items.push({ key: "autopilot-deferred", count: autopilotActivity.deferred_tests, title: "Autopilot checks awaiting setup", detail: "Open Autopilot to resolve discovery, data or approval dependencies.", route: "/autopilot" });
     }
-    if (data.execution_runs === 0) {
-      items.push({ key: "first-execution", count: 1, title: "Execution run", detail: "Run the selected test cases to populate results.", route: "/execution" });
+    if (!data.recent_activity.length) {
+      items.push({ key: "first-execution", count: 1, title: "First test run", detail: "Run the designed cases to see results.", route: "/autopilot" });
     }
     return items;
   }, [autopilotActivity.deferred_tests, autopilotActivity.waiting_for_input_jobs, data]);
-  const activeWorkCount = (data?.recent_runs.filter((run) => run.status === "running").length ?? 0) + autopilotActivity.active_jobs;
+  const activeWorkCount = (data?.recent_runs.filter((run) => ["queued", "running"].includes(run.status)).length ?? 0) + autopilotActivity.active_jobs;
   const actionRequiredCount = actionItems.length;
+  const latestRun = data?.latest_run ?? null;
+  const passRate = latestRun ? passPercent(latestRun) : null;
   const metricValues = useMemo<Record<MetricKey, number | string>>(() => ({
     active_work: data ? activeWorkCount : "—",
-    test_cases: data?.test_cases ?? "—",
+    test_cases: data?.designed_cases ?? "—",
     attention_areas: data?.open_defects ?? "—",
-    pass_rate: data?.total_execution_tests ? `${data.pass_rate}%` : "—",
-  }), [activeWorkCount, data]);
-  const autopilotExecutionProgress = autopilotActivity.selected_tests > 0
-    ? progressValue(autopilotActivity.executed_tests, autopilotActivity.selected_tests)
-    : null;
-  const latestRun = data?.recent_runs[0];
-  const latestEvidenceAt = [autopilotActivity.last_run_at, latestRun?.created_at]
+    pass_rate: passRate === null ? "—" : `${passRate}%`,
+  }), [activeWorkCount, data, passRate]);
+  const metricCaptions: Record<MetricKey, string> = {
+    active_work: "Running now",
+    test_cases: "Designed",
+    attention_areas: "To triage",
+    pass_rate: latestRun ? `${latestRun.passed} of ${latestRun.total} in latest run` : "No results yet",
+  };
+  const latestAutopilotRun = data?.recent_activity.find((run) => run.source === "autopilot" && run.total > 0);
+  const autopilotCases = latestAutopilotRun?.total ?? autopilotActivity.selected_tests;
+  const autopilotChecked = latestAutopilotRun
+    ? latestAutopilotRun.total - latestAutopilotRun.not_run
+    : autopilotActivity.executed_tests;
+  const autopilotExecutionProgress = autopilotCases > 0 ? progressValue(autopilotChecked, autopilotCases) : null;
+  const latestEvidenceAt = [autopilotActivity.last_run_at, latestRun?.finished_at ?? latestRun?.started_at]
     .filter((value): value is string => Boolean(value))
     .reduce<string | null>((latest, value) => !latest || Date.parse(value) > Date.parse(latest) ? value : latest, null);
   const autopilotStages = useMemo<WorkflowStage[]>(() => {
     const generated = autopilotActivity.generated_test_cases;
-    const selected = autopilotActivity.selected_tests;
-    const executed = autopilotActivity.executed_tests;
+    const selected = autopilotCases;
+    const executed = autopilotChecked;
     const reportCount = autopilotActivity.report_tabs;
     return [
       {
@@ -352,7 +357,7 @@ export default function DashboardPage() {
         to: "/execution",
         icon: <PlayArrowRoundedIcon />,
         state: executed > 0 ? "ready" : "pending",
-        stateLabel: executed > 0 ? `${executed} executed` : selected > 0 ? `${selected} selected` : "Not run",
+        stateLabel: executed > 0 ? `${executed} checked` : selected > 0 ? `${selected} selected` : "Not run",
       },
       {
         key: "validate",
@@ -375,7 +380,7 @@ export default function DashboardPage() {
         stateLabel: reportCount > 0 ? `${reportCount} reports` : "Pending",
       },
     ];
-  }, [autopilotActivity]);
+  }, [autopilotActivity, autopilotCases, autopilotChecked]);
 
   const openCustomize = () => {
     setDraftPreferences(copyPreferences(preferences));
@@ -424,7 +429,6 @@ export default function DashboardPage() {
 
   const greeting = new Date().getHours() < 12 ? "morning" : new Date().getHours() < 18 ? "afternoon" : "evening";
   const firstName = user?.full_name.trim().split(/\s+/)[0] || "there";
-  const passRate = data?.total_execution_tests ? Math.max(0, Math.min(100, Number(data.pass_rate))) : null;
   const automationReady = data?.test_cases ? progressValue(data.automation_candidates, data.test_cases) : null;
 
   return (
@@ -573,10 +577,8 @@ export default function DashboardPage() {
             const tone = key === "pass_rate" ? "success.main" : key === "attention_areas" ? "warning.main" : "primary.main";
             const iconTone = key === "test_cases" ? "info.main" : tone;
             const iconSurface = key === "test_cases" ? "var(--design-neutral-soft)" : key === "attention_areas" ? "var(--design-warning-soft)" : key === "pass_rate" ? "var(--design-healthy-soft)" : "var(--design-primary-soft)";
-            const metricHelper = key === "pass_rate" && data
-              ? data.total_execution_tests
-                ? `${data.passed_tests} passed · ${data.executed_tests} executed checks`
-                : "No execution denominator is available yet."
+            const metricHelper = key === "test_cases" && data
+              ? `${autopilotActivity.generated_test_cases} designed by Autopilot and ${Math.max(0, data.designed_cases - autopilotActivity.generated_test_cases)} more in Test Design`
               : helper;
             return (
               <Grid key={key} size={{ xs: 6, md: 3 }}>
@@ -589,6 +591,7 @@ export default function DashboardPage() {
                           <Box sx={{ minWidth: 0, flex: 1 }}>
                             <Typography variant="caption" color="text.secondary" noWrap sx={{ display: "block" }}>{preferences.metricLabels[key]}</Typography>
                             <Typography variant="h5" sx={{ mt: 0.1, color: tone, lineHeight: 1.05, fontWeight: 800 }}>{summary.isError ? "—" : value}</Typography>
+                            <Typography variant="caption" color="text.secondary" noWrap sx={{ display: "block" }}>{summary.isError ? "" : metricCaptions[key]}</Typography>
                           </Box>
                           <Tooltip title={metricHelper} placement="top-end">
                             <Box component="span" tabIndex={0} aria-label={`${preferences.metricLabels[key]}: ${metricHelper}`} sx={{ display: "flex", color: "text.secondary", p: 0.4, flexShrink: 0 }}><InfoOutlinedIcon fontSize="small" /></Box>
@@ -613,7 +616,7 @@ export default function DashboardPage() {
                 <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={0.6}>
                   <Stack direction="row" spacing={0.45} alignItems="center">
                     <Typography variant="subtitle2" fontWeight={800}>Execution health</Typography>
-                    <Tooltip title="Observed pass rate from saved execution results. It does not measure full application coverage."><InfoOutlinedIcon fontSize="small" color="action" /></Tooltip>
+                    <Tooltip title="Cases in the latest run, from Autopilot or Test Execution. It does not measure full application coverage."><InfoOutlinedIcon fontSize="small" color="action" /></Tooltip>
                   </Stack>
                   <AssessmentOutlinedIcon color="primary" fontSize="small" />
                 </Stack>
@@ -625,10 +628,10 @@ export default function DashboardPage() {
                   </Box>
                   <Stack spacing={0.45} sx={{ minWidth: 0, flex: 1 }}>
                     {[
-                      { label: "Passed", count: data?.passed_tests ?? "—", color: "success.main" },
-                      { label: "Failed", count: data?.failed_tests ?? "—", color: "error.main" },
-                      { label: "Blocked", count: data?.blocked_tests ?? "—", color: "warning.main" },
-                      { label: "Pending", count: data?.pending_tests ?? "—", color: "text.secondary" },
+                      { label: "Passed", count: latestRun?.passed ?? "—", color: "success.main" },
+                      { label: "Failed", count: latestRun?.failed ?? "—", color: "error.main" },
+                      { label: "Blocked", count: latestRun?.blocked ?? "—", color: "warning.main" },
+                      { label: "Not run", count: latestRun?.not_run ?? "—", color: "text.secondary" },
                     ].map((item) => (
                       <Stack key={item.label} direction="row" justifyContent="space-between" alignItems="center" spacing={0.5}>
                         <Typography variant="caption" color="text.secondary" noWrap>{item.label}</Typography>
@@ -637,7 +640,7 @@ export default function DashboardPage() {
                     ))}
                   </Stack>
                 </Stack>
-                <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.9 }}>{data?.total_execution_tests ? `${data.executed_tests} of ${data.total_execution_tests} checks executed` : "No execution results recorded"}</Typography>
+                <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.9 }}>{latestRun ? `${latestRun.total} cases · ${latestRun.source === "autopilot" ? "Autopilot" : "Test Execution"} · ${formatDate(latestRun.started_at)}` : "No results recorded yet"}</Typography>
               </CardContent>
             </Card>
           </Grid>
@@ -682,7 +685,7 @@ export default function DashboardPage() {
                 <Stack direction="row" justifyContent="space-between" spacing={1}>
                   <Typography variant="caption" color="text.secondary">Requirements</Typography>
                   <Typography variant="caption" fontWeight={800}>{data?.requirements ?? "—"}</Typography>
-                  <Typography variant="caption" color="text.secondary">Cases</Typography>
+                  <Typography variant="caption" color="text.secondary">Test Design cases</Typography>
                   <Typography variant="caption" fontWeight={800}>{data?.test_cases ?? "—"}</Typography>
                 </Stack>
               </CardContent>
@@ -696,16 +699,16 @@ export default function DashboardPage() {
                   <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={0.7} sx={{ mb: 0.7 }}>
                     <Stack direction="row" spacing={0.5} alignItems="center">
                       <Typography variant="subtitle2" fontWeight={800}>Recent activity</Typography>
-                      <Tooltip title="Latest saved execution runs. Open one to inspect its outcome and evidence."><InfoOutlinedIcon fontSize="small" color="action" /></Tooltip>
+                      <Tooltip title="Latest Autopilot and Test Execution runs. Open one to see its cases and evidence."><InfoOutlinedIcon fontSize="small" color="action" /></Tooltip>
                     </Stack>
-                    <Button component={RouterLink} to="/execution" size="small" endIcon={<ArrowForwardRoundedIcon />} sx={{ whiteSpace: "nowrap" }}>All runs</Button>
+                    <Button component={RouterLink} to="/reports" size="small" endIcon={<ArrowForwardRoundedIcon />} sx={{ whiteSpace: "nowrap" }}>All runs</Button>
                   </Stack>
-                  {summary.isFetching ? <Stack spacing={0.55}><Skeleton variant="rounded" height={42} /><Skeleton variant="rounded" height={42} /></Stack> : data?.recent_runs.length ? (
-                    <Stack spacing={0.55}>{data.recent_runs.slice(0, 3).map((run) => <ExecutionRow key={run.id} run={run} />)}</Stack>
+                  {summary.isFetching ? <Stack spacing={0.55}><Skeleton variant="rounded" height={42} /><Skeleton variant="rounded" height={42} /></Stack> : data?.recent_activity.length ? (
+                    <Stack spacing={0.55}>{data.recent_activity.slice(0, 3).map((run) => <ActivityRow key={run.run_id} run={run} />)}</Stack>
                   ) : (
                     <Stack direction="row" alignItems="center" spacing={1} sx={{ py: 2, color: "text.secondary" }}>
                       <HistoryOutlinedIcon />
-                      <Typography variant="body2">No execution runs yet.</Typography>
+                      <Typography variant="body2">No test runs yet.</Typography>
                     </Stack>
                   )}
                 </CardContent>
@@ -748,7 +751,7 @@ export default function DashboardPage() {
                   </Stack>
                   <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1} sx={{ mt: 0.55, mb: 0.45 }}>
                     <Typography variant="caption" color="text.secondary" noWrap>
-                      {autopilotExecutionProgress === null ? "No selected checks" : `${autopilotActivity.executed_tests} of ${autopilotActivity.selected_tests} selected checks executed`}
+                      {autopilotExecutionProgress === null ? "No cases run yet" : `${autopilotChecked} of ${autopilotCases} cases checked in the latest run`}
                     </Typography>
                     <Typography variant="caption" fontWeight={800}>{autopilotExecutionProgress === null ? "—" : `${autopilotExecutionProgress}%`}</Typography>
                   </Stack>
@@ -880,27 +883,28 @@ export default function DashboardPage() {
   );
 }
 
-function ExecutionRow({ run }: { run: ExecutionRun }) {
+function ActivityRow({ run }: { run: DashboardRun }) {
+  const phoneName = usePhoneName();
+  const counts = run.total
+    ? `${run.passed} passed · ${run.failed} failed · ${run.blocked} blocked · ${run.not_run} not run`
+    : "No cases run yet";
   return (
     <Box
       component={RouterLink}
-      to="/execution"
-      aria-label={"Open execution run " + run.name}
+      to={runPath(run)}
+      aria-label={`Open the run of ${run.name}`}
       sx={{ p: 0.7, borderRadius: 1.5, bgcolor: "action.hover", color: "text.primary", textDecoration: "none", "&:hover": { bgcolor: "action.selected" } }}
     >
       <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={0.8}>
         <Box sx={{ minWidth: 0 }}>
           <Typography variant="body2" fontWeight={700} noWrap>{run.name}</Typography>
+          <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>{counts}</Typography>
           <Typography variant="caption" color="text.secondary" noWrap sx={{ display: "block" }}>
-            {formatDate(run.created_at)} · {run.passed_tests} passed · {run.failed_tests} failed · {run.blocked_tests} blocked
+            {[formatDate(run.started_at), phoneName(run.provider, run.device_name)].filter(Boolean).join(" · ")}
           </Typography>
         </Box>
-        <Chip label={run.status} size="small" color={runColor(run.status)} sx={{ flexShrink: 0 }} />
+        <Chip size="small" {...runOutcome(run)} sx={{ flexShrink: 0 }} />
       </Stack>
     </Box>
   );
 }
-
-
-
-

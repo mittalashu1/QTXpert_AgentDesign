@@ -15,9 +15,10 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import load_only, selectinload
 
 from app.api.deps.auth_deps import get_current_user
+from app.api.routes.autopilot import _ACTIVE_SUITE_STATUSES, _suite_run_state, _workspace_activity
 from app.config import Settings, get_settings
 from app.database.models.autopilot_execution import AutopilotExecution
 from app.database.models.autopilot_job import AutopilotJob, job_list_options
@@ -33,6 +34,7 @@ from app.schemas.autopilot import AutopilotExecutionRequest
 from app.schemas.authored_execution import SignedLedgerEvidence
 from app.schemas.execution import (
     AutopilotDashboardSummary,
+    DashboardRun,
     DashboardSummary,
     DefectCreate,
     DefectOut,
@@ -41,6 +43,7 @@ from app.schemas.execution import (
     ExecutionRunOut,
 )
 from app.services.autopilot import AutopilotPrototypeService
+from app.services.autopilot_suite_history import recent_project_runs
 from app.services.appium_compat import validate_target_surface
 from app.services.authored_execution import (
     authored_url, native_text_visible, origin_of, prepare_authored_cases, record_ui_outcome, verified_ledger_outcome,
@@ -52,6 +55,8 @@ from app.services.upload_repository import UploadRepositoryService
 
 router = APIRouter(tags=["execution"])
 logger = logging.getLogger(__name__)
+
+_ACTIVE_STATES = frozenset({"analyzing", "discovering", "queued", "running", "stopping"})
 
 
 async def _owned_project(db: AsyncSession, project_id: UUID, user_id: UUID) -> Project:
@@ -163,6 +168,7 @@ def _parse_activity_datetime(value: object) -> datetime | None:
 def _autopilot_dashboard_summary(
     jobs: list[AutopilotJob],
     executions: list[AutopilotExecution],
+    active_jobs: int = 0,
 ) -> AutopilotDashboardSummary:
     """Summarize active Autopilot report tabs without double-counting Test Design.
 
@@ -171,7 +177,6 @@ def _autopilot_dashboard_summary(
     copying JSON plans into the legacy TestCase/ExecutionRun tables.
     """
 
-    active_statuses = {"uploaded", "queued", "analyzing", "running"}
     waiting_statuses = {"waiting_for_input"}
     generated = suite_runs = selected = executed = passed = failed = blocked = deferred = skipped = 0
     timestamps: list[datetime] = []
@@ -211,7 +216,7 @@ def _autopilot_dashboard_summary(
 
     return AutopilotDashboardSummary(
         report_tabs=len(jobs),
-        active_jobs=sum(str(job.status or "") in active_statuses for job in jobs),
+        active_jobs=active_jobs,
         waiting_for_input_jobs=sum(str(job.status or "") in waiting_statuses for job in jobs),
         generated_test_cases=generated,
         suite_runs=suite_runs,
@@ -268,7 +273,47 @@ async def _load_autopilot_dashboard_summary(
         except Exception as exc:  # pragma: no cover - protects older/degraded deployments
             await db.rollback()
             logger.warning("Autopilot smoke activity read skipped: %s", exc)
-    return _autopilot_dashboard_summary(jobs, executions)
+    # A job stays "analyzed" while its run explores the app or tests it, so ask
+    # for the activity that the header shows.
+    now = datetime.now(timezone.utc)
+    activities = [_workspace_activity(job, now) for job in jobs]
+    active = sum(activity is not None and activity.state in _ACTIVE_STATES for activity in activities)
+    return _autopilot_dashboard_summary(jobs, executions, active)
+
+
+def _execution_dashboard_run(run: ExecutionRun) -> DashboardRun:
+    total = max(run.total_tests or 0, len(run.results))
+    passed, failed, blocked = run.passed_tests or 0, run.failed_tests or 0, run.blocked_tests or 0
+    return DashboardRun(
+        source="execution", run_id=str(run.id), name=run.name, status=getattr(run.status, "value", run.status),
+        started_at=run.started_at or run.created_at, finished_at=run.completed_at,
+        provider=run.provider, device_name=run.device_name,
+        total=total, passed=passed, failed=failed, blocked=blocked,
+        not_run=max(0, total - passed - failed - blocked),
+    )
+
+
+async def _load_recent_autopilot_runs(db: AsyncSession, user_id: UUID, project_id: UUID) -> list[DashboardRun]:
+    try:
+        runs = await recent_project_runs(db, user_id, project_id, limit=20)
+        open_ids = {run.run_id: run.job_id for run in runs if run.status in _ACTIVE_SUITE_STATUSES}
+        if not open_ids:
+            return runs
+        records = await db.scalars(
+            select(AutopilotJob)
+            .options(load_only(AutopilotJob.suite_run, AutopilotJob.stop_requested))
+            .where(AutopilotJob.job_id.in_(open_ids.values()))
+        )
+        states = {state.run_id: state.status for state in map(_suite_run_state, records) if state}
+    except Exception as exc:  # pragma: no cover - protects older/degraded deployments
+        await db.rollback()
+        logger.warning("Autopilot run history read skipped: %s", exc)
+        return []
+    # A run that was lost in a restart stays "running" in its history entry.
+    return [
+        run.model_copy(update={"status": states.get(run.run_id, "failed")}) if run.run_id in open_ids else run
+        for run in runs
+    ]
 
 
 async def _validate_execution_target(
@@ -1485,7 +1530,24 @@ async def dashboard(project_id: UUID, db: Annotated[AsyncSession, Depends(get_db
         selectinload(ExecutionRun.results).selectinload(ExecutionResult.test_case),
         selectinload(ExecutionRun.results).selectinload(ExecutionResult.defects),
     ).where(ExecutionRun.project_id == project_id).order_by(ExecutionRun.created_at.desc()).limit(5))).unique().all()
-    autopilot = await _load_autopilot_dashboard_summary(db, user.id, project_id)
+    recent_executions = [_execution_dashboard_run(run) for run in recent]
+    user_id = user.id
+    autopilot = await _load_autopilot_dashboard_summary(db, user_id, project_id)
+    autopilot_runs = await _load_recent_autopilot_runs(db, user_id, project_id)
+    recent_activity = sorted(
+        [*recent_executions, *autopilot_runs], key=lambda run: run.started_at, reverse=True,
+    )
+    # A run that is still exploring, or never reached a case, has no results to show.
+    latest_run = next((run for run in recent_activity if run.total), None)
+    # Approving Autopilot cases copies them to Test Design. Count them once.
+    copied_cases = await db.scalar(
+        select(func.count(TestCase.id))
+        .join(AutopilotJob, AutopilotJob.shared_generation_run_id == TestCase.generation_run_id)
+        .where(
+            AutopilotJob.project_id == project_id, AutopilotJob.owner_id == user_id,
+            AutopilotJob.status != "superseded",
+        )
+    ) or 0
     # Use every result row as the denominator.  This keeps blocked, pending,
     # and skipped tests visible instead of reporting 100% when only one test
     # from a larger execution set has passed.
@@ -1505,6 +1567,9 @@ async def dashboard(project_id: UUID, db: Annotated[AsyncSession, Depends(get_db
         blocked_tests=blocked,
         skipped_tests=skipped,
         pending_tests=pending,
+        designed_cases=max(0, test_cases - copied_cases) + autopilot.generated_test_cases,
+        latest_run=latest_run,
+        recent_activity=recent_activity[:5],
         autopilot=autopilot,
     )
 

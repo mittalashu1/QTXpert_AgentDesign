@@ -1858,6 +1858,11 @@ def test_native_safe_tab_position_suffix_is_not_treated_as_a_risky_action(label)
     assert reason is None
 
 
+@pytest.mark.parametrize("label", ["Donate", "Make a donation", "Contribute", "Sponsor us", "Leave a tip"])
+def test_giving_money_is_never_explored(label):
+    assert AutopilotDiscoveryService._risk(label, {})[0] == "blocked"
+
+
 def test_send_money_bottom_tab_is_mapped_only_when_transaction_journey_discovery_is_enabled():
     risk, reason = AutopilotDiscoveryService._risk("Send Money Tab 4 of 4", {})
 

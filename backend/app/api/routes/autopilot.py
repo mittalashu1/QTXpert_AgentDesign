@@ -248,6 +248,9 @@ def _workspace_activity(record: AutopilotJob, now: datetime) -> AutopilotActivit
     if run and run.status in _ACTIVE_SUITE_STATUSES:
         checked = max(run.completed_cases, _SUITE_CASES_CHECKED.get(run.run_id, 0))
         selected = _SUITE_CASES_TOTAL.get(run.run_id) or run.completed_cases + run.remaining_cases
+        # Cases that need setup belong to the run and are already blocked.
+        waiting = _SUITE_CASES_WAITING.get(run.run_id, 0)
+        checked, selected = checked + waiting, selected + waiting
         return AutopilotActivityStatus(
             job_id=record.job_id,
             run_id=run.run_id,
@@ -7532,6 +7535,9 @@ async def _save_suite_run_progress(
                     return saved
             snapshot = saved or _strip_suite_evidence_paths(result).model_copy(update={"run_id": run_id})
             record.suite_execution = snapshot.model_dump(mode="json")
+            _SUITE_CASES_WAITING.setdefault(
+                run_id, max(0, result.selected_count - result.executed_count - result.remaining_count),
+            )
             await save_suite_iteration(db, job_id, run_id, "running", result=snapshot)
             record.suite_run = current.model_copy(update={
                 "completed_cases": result.executed_count,
@@ -7937,7 +7943,7 @@ async def get_autopilot_suite_run(
     if run and run.status == "running":
         return run.model_copy(update={
             "cases_checked": max(run.completed_cases, _SUITE_CASES_CHECKED.get(run.run_id, 0)),
-            "total_cases": _SUITE_CASES_TOTAL.get(run.run_id, 0),
+            "total_cases": _SUITE_CASES_TOTAL.get(run.run_id) or run.completed_cases + run.remaining_cases,
             "waiting_cases": _SUITE_CASES_WAITING.get(run.run_id, 0),
             "resting": _SUITE_RESTING.get(run.run_id, False),
             "seconds_left": _suite_seconds_left(run.run_id),

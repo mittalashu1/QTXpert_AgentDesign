@@ -966,6 +966,13 @@ function SuiteExecutionResults({
   const blocked = result?.tests.filter((test) => test.status === "blocked") || [];
   const resultJourneys = [...new Set(result?.tests.flatMap((test) => test.journey ? [test.journey] : []) ?? [])].sort();
   const resultTypes = [...new Set(result?.tests.map(normalizedBucket) ?? [])];
+  const notRun = Math.max(0, (result?.selected_count ?? 0) - (result?.passed_count ?? 0) - (result?.failed_count ?? 0) - blocked.length);
+  // A link can open a run that is older than the first page of runs.
+  const findRequestedRun = Boolean(initialRunId) && selectedId === initialRunId && Boolean(history.data)
+    && !iterations.some((run) => run.run_id === initialRunId) && offset + pageSize < (history.data?.total || 0);
+  useEffect(() => {
+    if (findRequestedRun) setOffset((current) => current + pageSize);
+  }, [findRequestedRun, offset]);
   const shownTests = result?.tests.filter((test) => (
     (outcome === "all" || test.status === outcome)
     && (!resultJourneys.includes(resultJourney) || test.journey === resultJourney)
@@ -1024,8 +1031,9 @@ function SuiteExecutionResults({
             variant={outcome === status ? "filled" : "outlined"} aria-pressed={outcome === status}
             onClick={() => setOutcome((current) => current === status ? "all" : status)} />
         ))}
+        <Typography variant="body2" color="text.secondary">{notRun} not run · {result.selected_count} cases in this run</Typography>
         <FieldHint label="Run totals">
-          {result.selected_count} cases selected · {Math.round(result.duration_seconds)} seconds
+          {Math.round(result.duration_seconds)} seconds
           {result.execution_counts && Object.keys(result.execution_counts).length > 0 && <>
             <br />{result.execution_counts.reused_sign_in_cases || 0} cases reused sign-in · {result.execution_counts.application_resets || 0} app resets
             {(result.execution_counts.phone_sessions || 0) > 0 && ` · ${result.execution_counts.phone_sessions} phone sessions`}
@@ -3280,7 +3288,7 @@ export default function AutopilotPage() {
     run_all_eligible: true, include_transaction_submissions: false,
   } satisfies SuiteSelection : null);
   const observedCheckpoint = checkpointWaiting && !discovery?.skip_sign_in;
-  const hasResults = Boolean(suite || execution || workflowPhase === "failed" || workflowPhase === "partial");
+  const hasResults = Boolean(suite || execution || requestedRunId || workflowPhase === "failed" || workflowPhase === "partial");
   const showResultCases = hasResults || suiteActive || executionHistory.length > 0;
   const visibleCaseView = showResultCases ? caseView ?? "results" : "plan";
   const casesExpanded = resultSections["autopilot-cases"] ?? showResultCases;
@@ -3322,6 +3330,16 @@ export default function AutopilotPage() {
     if (accordionIds.length) setResultSections((current) => accordionIds.reduce((next, id) => ({ ...next, [id]: true }), current));
     window.requestAnimationFrame(() => window.requestAnimationFrame(() => document.getElementById(sectionId)?.scrollIntoView({ behavior: "smooth", block: "start" })));
   };
+  // "Open run" on a finished run goes to its cases, also while another run is active.
+  const shownRunId = useRef("");
+  useEffect(() => {
+    if (!analysis || !requestedRunId || shownRunId.current === requestedRunId || workspaceActivity === undefined) return;
+    shownRunId.current = requestedRunId;
+    if (requestedRunId === suiteProgress?.run_id || requestedRunId === workspaceActivity?.run_id) return;
+    setCaseView("results");
+    setResultSections((current) => ({ ...current, "autopilot-cases": true }));
+    window.setTimeout(() => document.getElementById("autopilot-cases")?.scrollIntoView({ behavior: "smooth", block: "start" }), 300);
+  }, [analysis, requestedRunId, suiteProgress?.run_id, workspaceActivity]);
   const openCoverageGroup = (filter: Exclude<TestBucketFilter, "all" | TestBucket>) => {
     setTestBucketFilter(filter);
     setJourneyFilter("all");
@@ -3582,7 +3600,7 @@ export default function AutopilotPage() {
               ? `${uploadProgress.percent}% uploaded`
               : uploadProgress || (busy && analysisStage === "reconnecting") ? targetName
               : suiteActive && suiteProgress?.activity === "execution" && (suiteProgress.cases_checked || suiteProgress.total_cases)
-              ? `${suiteProgress.cases_checked ?? 0} ${suiteProgress.total_cases ? `of ${suiteProgress.total_cases} ` : ""}cases checked${suiteProgress.waiting_cases ? ` · ${suiteProgress.waiting_cases} more need setup` : ""}${suiteProgress.seconds_left ? ` · About ${Math.max(1, Math.round(suiteProgress.seconds_left / 60))} min left` : ""} · ${suiteProgress.resting ? "Waiting for the server to free memory, then the run continues by itself" : "Results are saved during the run"}`
+              ? `${(suiteProgress.cases_checked ?? 0) + (suiteProgress.waiting_cases ?? 0)} ${suiteProgress.total_cases ? `of ${suiteProgress.total_cases + (suiteProgress.waiting_cases ?? 0)} ` : ""}cases checked${suiteProgress.waiting_cases ? ` · ${suiteProgress.waiting_cases} of them need setup` : ""}${suiteProgress.seconds_left ? ` · About ${Math.max(1, Math.round(suiteProgress.seconds_left / 60))} min left` : ""} · ${suiteProgress.resting ? "Waiting for the server to free memory, then the run continues by itself" : "Results are saved during the run"}`
               : liveDiscovery ? `${liveDiscovery.screen_count} ${liveDiscovery.screen_count === 1 ? "screen" : "screens"} observed`
               : suiteActive ? targetName
               : activeActivity?.state === "discovering" || discoveryBusy ? targetName

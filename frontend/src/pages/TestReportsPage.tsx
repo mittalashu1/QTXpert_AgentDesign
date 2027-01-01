@@ -34,7 +34,11 @@ import { useSelectedProject } from "@/hooks/useSelectedProject";
 import LoadFailedAlert from "@/components/LoadFailedAlert";
 import PageHeader from "@/components/PageHeader";
 import DefectLogDialog, { DefectSubmission } from "@/components/DefectLogDialog";
+import { usePhoneName } from "@/hooks/useLaptops";
+import { executionOutcome, isRunActive, passPercent, runOutcome } from "@/utils/runs";
 import type { ExecutionResult, ExecutionRun } from "@/types/domain";
+
+type PhoneName = ReturnType<typeof usePhoneName>;
 
 type RunFilter = "all" | ExecutionRun["status"];
 type ResultFilter = "all" | ExecutionResult["status"];
@@ -64,28 +68,19 @@ type AutopilotRun = {
   executed_count: number;
   passed_count: number;
   failed_count: number;
+  blocked_count: number;
   error?: string | null;
 };
 type AutopilotRunHistory = { iterations: AutopilotRun[]; total: number };
 
 const AUTOPILOT_RUNS_SHOWN = 10;
 
-const autopilotRunStatus: Record<AutopilotRun["status"], { label: string; color: "success" | "error" | "warning" | "info" }> = {
-  queued: { label: "Queued", color: "info" },
-  running: { label: "Running", color: "info" },
-  completed: { label: "Finished", color: "success" },
-  failed: { label: "Ended early", color: "error" },
-  stopped: { label: "Stopped", color: "warning" },
-  waiting_for_input: { label: "Waiting for input", color: "warning" },
-};
-
-function isAutopilotRunActive(run: AutopilotRun) {
-  return run.status === "queued" || run.status === "running";
-}
-
-/** Cases that ended without a pass or a fail: blocked, or never reached. */
-function autopilotCasesWithoutResult(run: AutopilotRun) {
-  return Math.max(0, run.selected_count - run.passed_count - run.failed_count);
+function autopilotRunCounts(run: AutopilotRun) {
+  return {
+    status: run.status, total: run.selected_count, passed: run.passed_count, failed: run.failed_count,
+    blocked: run.blocked_count,
+    notRun: Math.max(0, run.selected_count - run.passed_count - run.failed_count - run.blocked_count),
+  };
 }
 
 function autopilotRunDuration(run: AutopilotRun) {
@@ -107,13 +102,6 @@ function ledgerDetails(result: ExecutionResult): string | null {
   return details.filter(Boolean).join(" · ") || null;
 }
 
-function statusColor(status: string): "success" | "error" | "warning" | "info" | "default" {
-  if (status === "completed") return "success";
-  if (status === "failed") return "error";
-  if (status === "queued") return "warning";
-  return "info";
-}
-
 function resultColor(status: string): "success" | "error" | "warning" | "info" | "default" {
   if (status === "passed") return "success";
   if (status === "failed") return "error";
@@ -126,10 +114,10 @@ function displayStatus(value: string) {
   return value.replace(/[_-]+/g, " ").replace(/\b\w/g, (character) => character.toUpperCase());
 }
 
-function targetLabel(run: ExecutionRun) {
+function targetLabel(run: ExecutionRun, phoneName: PhoneName) {
   if (run.provider === "manual") return "Run by a person";
   const targetKind = run.target_kind || "web";
-  if (targetKind === "android") return `Android · ${run.device_name || "device"}${run.platform_version ? ` · ${run.platform_version}` : ""}`;
+  if (targetKind === "android") return `Android · ${phoneName(run.provider, run.device_name) || "device"}${run.platform_version ? ` · ${run.platform_version}` : ""}`;
   if (targetKind === "ios") return `iOS · ${run.device_name || "device"}${run.platform_version ? ` · ${run.platform_version}` : ""}`;
   return `Web · ${run.base_url || "target unavailable"}`;
 }
@@ -185,12 +173,12 @@ function defectEvidenceLabels(result: ExecutionResult) {
   return labels;
 }
 
-function defaultDefectDescription(run: ExecutionRun, result: ExecutionResult) {
+function defaultDefectDescription(run: ExecutionRun, result: ExecutionResult, phoneName: PhoneName) {
   const evidence = defectEvidenceLabels(result);
   return [
     `Observed failure in ${result.test_case_key}: ${result.scenario}`,
     `Failure: ${result.error_message || "The execution runner returned a failed status without a message."}`,
-    `Target: ${targetLabel(run)}`,
+    `Target: ${targetLabel(run, phoneName)}`,
     `Provider: ${providerLabel(run)}`,
     `Run: ${run.name || "Untitled run"} · ${runDate(run)}`,
     `Duration: ${durationLabel(result.duration_ms)}`,
@@ -221,6 +209,7 @@ function OverviewCount({ color, label, value }: { color: string; label: string; 
 }
 
 function RunOverview({ run, counts }: { run: ExecutionRun; counts: ReturnType<typeof resultCounts> }) {
+  const phoneName = usePhoneName();
   const total = Math.max(counts.total, 1);
   const passedStop = counts.passed / total * 100;
   const failedStop = passedStop + counts.failed / total * 100;
@@ -229,13 +218,13 @@ function RunOverview({ run, counts }: { run: ExecutionRun; counts: ReturnType<ty
   const background = `conic-gradient(var(--design-healthy) 0% ${passedStop}%, var(--design-attention) ${passedStop}% ${failedStop}%, var(--design-warning) ${failedStop}% ${blockedStop}%, var(--design-neutral) ${blockedStop}% ${skippedStop}%, var(--design-border) ${skippedStop}% 100%)`;
   return <Card variant="outlined" sx={{ height: "100%" }}>
     <CardContent>
-      <Stack direction="row" justifyContent="space-between" alignItems="center"><Typography variant="h6" fontWeight={800}>Run overview</Typography><Chip size="small" label={displayStatus(run.status)} color={statusColor(run.status)} /></Stack>
+      <Stack direction="row" justifyContent="space-between" alignItems="center"><Typography variant="h6" fontWeight={800}>Run overview</Typography><Chip size="small" {...executionOutcome(run)} /></Stack>
       <Box sx={{ width: 164, height: 164, borderRadius: "50%", background, position: "relative", mx: "auto", my: 2.25, display: "grid", placeItems: "center" }} aria-label={`${counts.passed} passed, ${counts.failed} failed, ${counts.blocked} blocked, ${counts.pending} pending`}>
         <Box sx={{ width: 112, height: 112, borderRadius: "50%", bgcolor: "background.paper", display: "grid", placeItems: "center", alignContent: "center" }}><Typography variant="h4" fontWeight={800}>{counts.total}</Typography><Typography variant="caption" color="text.secondary">tests</Typography></Box>
       </Box>
       <Stack spacing={0.9}><OverviewCount color="var(--design-healthy)" label="Passed" value={counts.passed} /><OverviewCount color="var(--design-attention)" label="Failed" value={counts.failed} /><OverviewCount color="var(--design-warning)" label="Blocked" value={counts.blocked} /><OverviewCount color="var(--design-neutral)" label="Skipped / pending" value={counts.skipped + counts.pending} /></Stack>
       <Divider sx={{ my: 2 }} />
-      <Stack spacing={1.25}><Box><Typography variant="caption" color="text.secondary">Target</Typography><Typography variant="body2" fontWeight={700}>{targetLabel(run)}</Typography></Box><Box><Typography variant="caption" color="text.secondary">Provider</Typography><Typography variant="body2" fontWeight={700}>{providerLabel(run)}</Typography></Box><Box><Typography variant="caption" color="text.secondary">Started</Typography><Typography variant="body2" fontWeight={700}>{run.started_at ? new Date(run.started_at).toLocaleString() : "Not started"}</Typography></Box><Box><Typography variant="caption" color="text.secondary">Duration</Typography><Typography variant="body2" fontWeight={700}>{runDuration(run)}</Typography></Box></Stack>
+      <Stack spacing={1.25}><Box><Typography variant="caption" color="text.secondary">Target</Typography><Typography variant="body2" fontWeight={700}>{targetLabel(run, phoneName)}</Typography></Box><Box><Typography variant="caption" color="text.secondary">Provider</Typography><Typography variant="body2" fontWeight={700}>{providerLabel(run)}</Typography></Box><Box><Typography variant="caption" color="text.secondary">Started</Typography><Typography variant="body2" fontWeight={700}>{run.started_at ? new Date(run.started_at).toLocaleString() : "Not started"}</Typography></Box><Box><Typography variant="caption" color="text.secondary">Duration</Typography><Typography variant="body2" fontWeight={700}>{runDuration(run)}</Typography></Box></Stack>
       <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 2 }}>Pass rate is calculated as passed tests ÷ total tests. Pending and blocked cases remain visible until conclusive evidence is available.</Typography>
     </CardContent>
   </Card>;
@@ -246,6 +235,9 @@ export default function TestReportsPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const queryClient = useQueryClient();
+  const phoneName = usePhoneName();
+  // Until a person picks a run, the totals are those of the newest run, as on the Dashboard.
+  const [runPicked, setRunPicked] = useState(Boolean(searchParams.get("run")));
   const [selectedRunId, setSelectedRunId] = useState(searchParams.get("run") || "");
   const [runSearch, setRunSearch] = useState("");
   const [runFilter, setRunFilter] = useState<RunFilter>("all");
@@ -260,6 +252,7 @@ export default function TestReportsPage() {
     queryKey: ["dashboard", selectedProjectId],
     queryFn: () => dashboardApi.summary(selectedProjectId!).then((response) => response.data),
     enabled: Boolean(selectedProjectId),
+    refetchInterval: (query) => query.state.data?.recent_activity.some(isRunActive) ? 10_000 : false,
   });
   const runs = useQuery({
     queryKey: ["executions", selectedProjectId],
@@ -283,7 +276,7 @@ export default function TestReportsPage() {
       params: { limit: AUTOPILOT_RUNS_SHOWN },
     }).then((response) => response.data),
     enabled: Boolean(latestAutopilotJob.data?.job_id),
-    refetchInterval: (query) => query.state.data?.iterations.some(isAutopilotRunActive) ? 10_000 : false,
+    refetchInterval: (query) => query.state.data?.iterations.some(isRunActive) ? 10_000 : false,
   });
   const importLedger = useMutation({
     mutationFn: async ({ resultId, file }: { resultId: string; file: File }) => {
@@ -308,9 +301,9 @@ export default function TestReportsPage() {
     const search = runSearch.trim().toLowerCase();
     return [...(runs.data ?? [])]
       .filter((run) => runFilter === "all" || run.status === runFilter)
-      .filter((run) => !search || `${run.name} ${targetLabel(run)} ${providerLabel(run)}`.toLowerCase().includes(search))
+      .filter((run) => !search || `${run.name} ${targetLabel(run, phoneName)} ${providerLabel(run)}`.toLowerCase().includes(search))
       .sort((left, right) => new Date(right.completed_at || right.started_at || right.created_at).getTime() - new Date(left.completed_at || left.started_at || left.created_at).getTime());
-  }, [runFilter, runSearch, runs.data]);
+  }, [runFilter, runSearch, runs.data, phoneName]);
 
   const selectedRun = useMemo(() => (runs.data ?? []).find((run) => run.id === selectedRunId) ?? null, [runs.data, selectedRunId]);
   const selectedCounts = useMemo(() => selectedRun ? resultCounts(selectedRun) : null, [selectedRun]);
@@ -326,7 +319,10 @@ export default function TestReportsPage() {
 
   useEffect(() => {
     const queryRun = searchParams.get("run");
-    if (queryRun && queryRun !== selectedRunId) setSelectedRunId(queryRun);
+    if (queryRun && queryRun !== selectedRunId) {
+      setSelectedRunId(queryRun);
+      setRunPicked(true);
+    }
   }, [searchParams, selectedRunId]);
 
   useEffect(() => {
@@ -334,7 +330,8 @@ export default function TestReportsPage() {
     if (!selectedRunId || !runs.data.some((run) => run.id === selectedRunId)) {
       const latest = [...runs.data].sort((left, right) => new Date(right.completed_at || right.started_at || right.created_at).getTime() - new Date(left.completed_at || left.started_at || left.created_at).getTime())[0];
       setSelectedRunId(latest.id);
-      setSearchParams({ run: latest.id }, { replace: true });
+      setRunPicked(false);
+      if (selectedRunId) setSearchParams({}, { replace: true });
     }
   }, [runs.data, selectedRunId, setSearchParams]);
 
@@ -346,6 +343,7 @@ export default function TestReportsPage() {
     onSuccess: (created) => {
       queryClient.invalidateQueries({ queryKey: ["executions", selectedProjectId] });
       setSelectedRunId(created.id);
+      setRunPicked(true);
       setSearchParams({ run: created.id });
     },
   });
@@ -367,6 +365,7 @@ export default function TestReportsPage() {
 
   const chooseRun = (run: ExecutionRun) => {
     setSelectedRunId(run.id);
+    setRunPicked(true);
     setSearchParams({ run: run.id });
     setResultSearch("");
     setResultFilter("all");
@@ -395,11 +394,11 @@ export default function TestReportsPage() {
   const summaryTotal = summary.data?.total_execution_tests ?? 0;
   const summaryPassed = summary.data?.passed_tests ?? 0;
   const summaryPassRate = summaryTotal > 0 ? Math.round(summaryPassed / summaryTotal * 100) : summary.data?.pass_rate ?? 0;
-  const latestAutopilotRun = autopilotRuns.data?.iterations[0];
-  const metricCards = selectedRun && selectedCounts
+  const latestRun = summary.data?.latest_run;
+  const metricCards = selectedRun && selectedCounts && (runPicked || !latestRun)
     ? [["Tests in run", selectedCounts.total, "Selected execution snapshot"], ["Pass rate", `${Math.round(selectedCounts.passed / Math.max(selectedCounts.total, 1) * 100)}%`, "Passed ÷ total tests"], ["Failed", selectedCounts.failed, "Needs triage"], ["No clear result", selectedCounts.blocked + selectedCounts.pending + selectedCounts.skipped, "Blocked, skipped or pending"]]
-    : latestAutopilotRun
-      ? [["Cases in latest run", latestAutopilotRun.selected_count, "Autopilot"], ["Pass rate", `${Math.round(latestAutopilotRun.passed_count / Math.max(latestAutopilotRun.selected_count, 1) * 100)}%`, "Passed ÷ cases in the run"], ["Failed", latestAutopilotRun.failed_count, "Needs triage"], ["No clear result", autopilotCasesWithoutResult(latestAutopilotRun), "Blocked or not reached"]]
+    : latestRun
+      ? [["Cases in latest run", latestRun.total, latestRun.source === "autopilot" ? "Autopilot" : "Test execution"], ["Pass rate", `${passPercent(latestRun)}%`, `${latestRun.passed} passed ÷ ${latestRun.total} cases in the run`], ["Failed", latestRun.failed, "Needs triage"], ["No clear result", latestRun.blocked + latestRun.not_run, `${latestRun.blocked} blocked · ${latestRun.not_run} not run`]]
       : [["Tests executed", summaryTotal, "Across recorded runs"], ["Pass rate", `${summaryPassRate}%`, "Passed ÷ total tests"], ["Execution runs", summary.data?.execution_runs ?? 0, "Recorded cycles"], ["Open defects", summary.data?.open_defects ?? 0, "Requiring triage"]];
 
   return <Box>
@@ -427,18 +426,21 @@ export default function TestReportsPage() {
           </Stack>
           {autopilotRuns.isError && !autopilotRuns.data && <Box sx={{ mt: 1.25 }}><LoadFailedAlert what="Autopilot runs" onRetry={autopilotRuns.refetch} /></Box>}
           {(autopilotRuns.data?.iterations ?? []).map((run) => {
-            const active = isAutopilotRunActive(run);
-            const withoutResult = autopilotCasesWithoutResult(run);
-            const details = [run.device_name || run.provider, new Date(run.started_at).toLocaleString(), autopilotRunDuration(run)];
+            const counts = autopilotRunCounts(run);
+            const details = [phoneName(run.provider, run.device_name), new Date(run.started_at).toLocaleString(), autopilotRunDuration(run)];
             return <Box key={run.run_id} sx={{ mt: 1.25, p: 1.25, border: "1px solid", borderColor: "divider", borderRadius: 1.75 }}>
               <Stack direction={{ xs: "column", md: "row" }} spacing={1} justifyContent="space-between" alignItems={{ md: "center" }}>
                 <Box sx={{ minWidth: 0 }}>
                   <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
                     <Typography variant="body2" fontWeight={800}>Run {run.iteration}</Typography>
-                    <Chip size="small" label={autopilotRunStatus[run.status].label} color={autopilotRunStatus[run.status].color} />
-                    <Chip size="small" variant="outlined" color="success" label={`${run.passed_count} passed`} />
-                    <Chip size="small" variant="outlined" color="error" label={`${run.failed_count} failed`} />
-                    <Chip size="small" variant="outlined" color="warning" label={active ? `${withoutResult} without a result yet` : `${withoutResult} without a result`} />
+                    <Chip size="small" {...runOutcome(counts)} />
+                    {counts.total === 0 ? <Chip size="small" variant="outlined" label="No cases run yet" /> : <>
+                      <Chip size="small" variant="outlined" label={`${counts.total} cases`} />
+                      <Chip size="small" variant="outlined" color="success" label={`${counts.passed} passed`} />
+                      <Chip size="small" variant="outlined" color="error" label={`${counts.failed} failed`} />
+                      <Chip size="small" variant="outlined" color="warning" label={`${counts.blocked} blocked`} />
+                      <Chip size="small" variant="outlined" label={isRunActive(run) ? `${counts.notRun} not run yet` : `${counts.notRun} not run`} />
+                    </>}
                   </Stack>
                   <Typography variant="caption" color="text.secondary">{details.filter(Boolean).join(" · ")}</Typography>
                   {run.error && <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>{run.error}</Typography>}
@@ -457,7 +459,7 @@ export default function TestReportsPage() {
                   <Typography variant="body2" fontWeight={800}>Autopilot smoke</Typography>
                   <Chip size="small" label={displayStatus(execution.status)} color={resultColor(execution.status)} />
                 </Stack>
-                <Typography variant="caption" color="text.secondary">{execution.provider} · {execution.device_name} · {new Date(execution.created_at).toLocaleString()} · {durationLabel(execution.duration_seconds * 1000)}</Typography>
+                <Typography variant="caption" color="text.secondary">{phoneName(execution.provider, execution.device_name)} · {new Date(execution.created_at).toLocaleString()} · {durationLabel(execution.duration_seconds * 1000)}</Typography>
               </Box>
               <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
                 {execution.screenshot_asset_id && <Button size="small" startIcon={<DownloadOutlinedIcon />} onClick={() => void downloadEvidence(execution.screenshot_asset_id!, `autopilot-${execution.execution_id}-screenshot.png`)}>Screenshot</Button>}
@@ -482,8 +484,8 @@ export default function TestReportsPage() {
             {runs.data && !filteredRuns.length && <Alert severity="info">{runs.data.length ? "No runs match this filter." : "No runs from Test execution yet. Autopilot runs are listed above."}</Alert>}
             <Stack spacing={0.75} sx={{ maxHeight: { xs: 300, lg: "calc(100vh - 350px)" }, overflowY: "auto", pr: 0.25 }}>
               {filteredRuns.map((run) => <Box key={run.id} role="button" tabIndex={0} onClick={() => chooseRun(run)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); chooseRun(run); } }} sx={{ p: 1.1, border: "1px solid", borderColor: run.id === selectedRunId ? "primary.main" : "divider", borderRadius: 1.75, cursor: "pointer", bgcolor: run.id === selectedRunId ? "action.selected" : "background.paper", transition: "border-color .15s, background-color .15s", "&:hover": { borderColor: "primary.main" }, "&:focus-visible": { outline: "2px solid", outlineColor: "primary.main", outlineOffset: 1 } }}>
-                <Stack direction="row" spacing={0.75} alignItems="center"><Typography variant="body2" fontWeight={800} noWrap sx={{ minWidth: 0, flex: 1 }}>{run.name || "Untitled run"}</Typography><Chip size="small" label={displayStatus(run.status)} color={statusColor(run.status)} sx={{ height: 21, "& .MuiChip-label": { px: 0.75, fontSize: ".66rem" } }} /></Stack>
-                <Typography variant="caption" color="text.secondary" noWrap display="block" sx={{ mt: 0.35 }}>{targetLabel(run)}</Typography>
+                <Stack direction="row" spacing={0.75} alignItems="center"><Typography variant="body2" fontWeight={800} noWrap sx={{ minWidth: 0, flex: 1 }}>{run.name || "Untitled run"}</Typography><Chip size="small" {...executionOutcome(run)} sx={{ height: 21, "& .MuiChip-label": { px: 0.75, fontSize: ".66rem" } }} /></Stack>
+                <Typography variant="caption" color="text.secondary" noWrap display="block" sx={{ mt: 0.35 }}>{targetLabel(run, phoneName)}</Typography>
                 <Stack direction="row" justifyContent="space-between" sx={{ mt: 0.65 }}><Typography variant="caption">{run.passed_tests}/{run.total_tests} passed</Typography><Typography variant="caption" color="text.secondary">{runDate(run)}</Typography></Stack>
               </Box>)}
             </Stack>
@@ -496,8 +498,8 @@ export default function TestReportsPage() {
           <CardContent>
             {!selectedRun || !selectedCounts ? <Alert severity="info">Select a run to inspect its results.</Alert> : <>
               <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" spacing={1.25}>
-                <Box sx={{ minWidth: 0 }}><Stack direction="row" spacing={0.75} alignItems="center"><TimelineOutlinedIcon color="primary" /><Typography variant="h6" fontWeight={800} noWrap>{selectedRun.name || "Untitled run"}</Typography></Stack><Typography variant="body2" color="text.secondary" sx={{ mt: 0.35 }}>{targetLabel(selectedRun)} · {providerLabel(selectedRun)} · {runDate(selectedRun)}</Typography></Box>
-                <Stack direction="row" spacing={0.8} alignItems="center"><Chip label={displayStatus(selectedRun.status)} color={statusColor(selectedRun.status)} /><Button size="small" variant="outlined" startIcon={<ReplayOutlinedIcon />} disabled={selectedRun.provider === "manual" || !selectedRun.execution_plan_id || rerun.isPending || ["queued", "running"].includes(selectedRun.status)} onClick={() => rerun.mutate(selectedRun)}>Rerun</Button></Stack>
+                <Box sx={{ minWidth: 0 }}><Stack direction="row" spacing={0.75} alignItems="center"><TimelineOutlinedIcon color="primary" /><Typography variant="h6" fontWeight={800} noWrap>{selectedRun.name || "Untitled run"}</Typography></Stack><Typography variant="body2" color="text.secondary" sx={{ mt: 0.35 }}>{targetLabel(selectedRun, phoneName)} · {providerLabel(selectedRun)} · {runDate(selectedRun)}</Typography></Box>
+                <Stack direction="row" spacing={0.8} alignItems="center"><Chip {...executionOutcome(selectedRun)} /><Button size="small" variant="outlined" startIcon={<ReplayOutlinedIcon />} disabled={selectedRun.provider === "manual" || !selectedRun.execution_plan_id || rerun.isPending || ["queued", "running"].includes(selectedRun.status)} onClick={() => rerun.mutate(selectedRun)}>Rerun</Button></Stack>
               </Stack>
               {rerun.isError && <Alert severity="error" sx={{ mt: 2 }}>{rerun.error instanceof Error ? rerun.error.message : "The run could not be queued again."}</Alert>}
               <Divider sx={{ my: 2 }} />
@@ -554,7 +556,7 @@ export default function TestReportsPage() {
       testTitle={defectTarget?.result.scenario || ""}
       sourceLabel="execution result"
       failure={defectTarget?.result.error_message || ""}
-      defaultDescription={defectTarget ? defaultDefectDescription(defectTarget.run, defectTarget.result) : ""}
+      defaultDescription={defectTarget ? defaultDefectDescription(defectTarget.run, defectTarget.result, phoneName) : ""}
       evidenceLabels={defectTarget ? defectEvidenceLabels(defectTarget.result) : []}
       busy={createDefect.isPending}
       error={defectError}

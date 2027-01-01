@@ -569,7 +569,30 @@ export interface DashboardSummary {
   blocked_tests: number;
   skipped_tests: number;
   pending_tests: number;
+  /** Every designed case, in Test Design or Autopilot, counted once. */
+  designed_cases: number;
+  /** The newest run that has cases, from Test Execution or Autopilot. */
+  latest_run: DashboardRun | null;
+  recent_activity: DashboardRun[];
   autopilot?: AutopilotDashboardSummary;
+}
+
+/** One run. The four counts always add up to the total. */
+export interface DashboardRun {
+  source: "execution" | "autopilot";
+  run_id: string;
+  job_id: string | null;
+  name: string;
+  status: string;
+  started_at: string;
+  finished_at: string | null;
+  provider: string | null;
+  device_name: string | null;
+  total: number;
+  passed: number;
+  failed: number;
+  blocked: number;
+  not_run: number;
 }
 
 export interface AutopilotDashboardSummary {

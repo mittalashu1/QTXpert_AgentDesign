@@ -61,8 +61,13 @@ export const autopilotActivityApi = {
 };
 
 export const dashboardApi = {
-  summary: (projectId: string) =>
-    apiClient.get<DashboardSummary>("/dashboard", { params: { project_id: projectId } }),
+  summary: async (projectId: string) => {
+    const response = await apiClient.get<DashboardSummary>("/dashboard", { params: { project_id: projectId } });
+    // The website and the server deploy separately, so the server can be one version behind.
+    response.data.recent_activity ??= [];
+    response.data.designed_cases ??= response.data.test_cases;
+    return response;
+  },
   aiCosts: (days = 30) =>
     apiClient.get<AICostSummary>("/admin/ai-costs", { params: { days } }),
 };
