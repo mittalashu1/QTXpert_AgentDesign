@@ -49,6 +49,8 @@ from app.services.authored_execution import (
     authored_url, native_text_visible, origin_of, prepare_authored_cases, record_ui_outcome, verified_ledger_outcome,
 )
 from app.services.browserstack_errors import upload_error_message
+from app.services.autopilot_input_store import AutopilotInputStoreError
+from app.services.jira_connection import JiraError, account_from, create_issue, jira_connection
 from app.services.defect_logging import safe_target_reference, secret_safe_text
 from app.services.execution_recovery import close_interrupted_executions, execution_heartbeat
 from app.services.upload_repository import UploadRepositoryService
@@ -1384,6 +1386,33 @@ async def get_execution(run_id: UUID, db: Annotated[AsyncSession, Depends(get_db
     if run is None:
         raise HTTPException(status_code=404, detail="Execution run not found")
     return run
+
+
+@router.post("/defects/{defect_id}/jira", response_model=DefectOut)
+async def send_defect_to_jira(
+    defect_id: UUID,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    user: Annotated[User, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+):
+    """Create a Jira issue for one defect, because the person asked for it."""
+    # The lock makes a double click wait, and then find the issue of the first one.
+    defect = await db.scalar(
+        select(Defect).where(Defect.id == defect_id, Defect.logged_by_id == user.id).with_for_update()
+    )
+    if defect is None:
+        raise HTTPException(status_code=404, detail="Defect not found")
+    if defect.external_issue_key:
+        return defect
+    try:
+        key, address = await create_issue(account_from(await jira_connection(db, user.id), settings), defect)
+    except (JiraError, AutopilotInputStoreError) as error:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error)) from None
+    defect.integration_provider, defect.integration_status = "jira", "sent"
+    defect.external_issue_key, defect.external_issue_url = key, address
+    await db.commit()
+    await db.refresh(defect)
+    return defect
 
 
 def _execution_evidence_assets(evidence: object) -> list[dict]:

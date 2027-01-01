@@ -52,6 +52,7 @@ import {
 } from "@/types/domain";
 import { useNavigate } from "react-router-dom";
 import PageHeader from "@/components/PageHeader";
+import JiraConnectionForm from "@/components/JiraConnectionForm";
 
 type SettingsTab = "overview" | "integrations" | "preferences" | "access";
 
@@ -233,13 +234,6 @@ export default function SettingsPage() {
     }, {});
   }, [catalog]);
 
-  const openCreate = (provider: IntegrationProvider) => {
-    setEditing(null);
-    setTestResult(null);
-    setForm(emptyForm(catalog, provider));
-    setFormOpen(true);
-  };
-
   const openEdit = (connection: IntegrationConnection) => {
     setEditing(connection);
     setTestResult(null);
@@ -290,7 +284,8 @@ export default function SettingsPage() {
     }
   };
 
-  const connections = connectionsQuery.data ?? [];
+  // Jira has its own card. The others only keep details that were saved earlier.
+  const connections = (connectionsQuery.data ?? []).filter((item) => item.provider !== "jira");
   const configuredCount = overviewQuery.data?.configured_connection_count ?? connections.filter((item) => item.status === "configured" || item.status === "ready_for_test").length;
   const busy = createMutation.isPending || updateMutation.isPending;
 
@@ -334,7 +329,6 @@ export default function SettingsPage() {
           catalog={catalog}
           connections={connections}
           selectedProjectName={selectedProject?.name ?? null}
-          onCreate={openCreate}
           onEdit={openEdit}
           onDelete={(connection) => {
             if (window.confirm(`Remove “${connection.name}”? This removes only the QTXpert connection metadata.`)) deleteMutation.mutate(connection.id);
@@ -382,11 +376,11 @@ function MetricCard({ icon, label, value, detail }: { icon: React.ReactNode; lab
   return <Card><CardContent><Stack spacing={1}><Stack direction="row" justifyContent="space-between" alignItems="center"><Typography variant="caption" color="text.secondary">{label}</Typography><Box sx={{ color: "primary.main", display: "flex" }}>{icon}</Box></Stack><Typography variant="h6" sx={{ textTransform: "capitalize", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{value}</Typography><Typography variant="caption" color="text.secondary">{detail}</Typography></Stack></CardContent></Card>;
 }
 
-// The others keep their details only. They do nothing in the other system yet.
-const WORKING_INTEGRATIONS = new Set<IntegrationProvider>([]);
+// Nothing can be connected to the others yet.
+const WORKING_INTEGRATIONS = new Set<IntegrationProvider>(["jira"]);
 
-function IntegrationsPanel({ canManage, catalogGroups, catalog, connections, selectedProjectName, onCreate, onEdit, onDelete, onTest, testingId, testResult }: { canManage: boolean; catalogGroups: Record<string, IntegrationCatalogItem[]>; catalog: IntegrationCatalogItem[]; connections: IntegrationConnection[]; selectedProjectName: string | null; onCreate: (provider: IntegrationProvider) => void; onEdit: (connection: IntegrationConnection) => void; onDelete: (connection: IntegrationConnection) => void; onTest: (connection: IntegrationConnection) => void; testingId: string | null | undefined; testResult: IntegrationConnectionTestResult | null }) {
-  return <Stack spacing={3}>{!canManage && <Alert severity="info"><AlertTitle>Personal access</AlertTitle>Only workspace administrators and QA leads can configure organization or project connections. You can still set personal defaults and notifications.</Alert>}<Box><Typography variant="h6">Connections to other tools</Typography><Typography color="text.secondary">Tools marked “Coming soon” cannot be connected yet.</Typography></Box>{Object.entries(catalogGroups).map(([category, items]) => <Box key={category}><Typography variant="overline" color="primary.main" sx={{ fontWeight: 700, letterSpacing: ".12em" }}>{category}</Typography><Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", md: "repeat(2, 1fr)" }, gap: 2, mt: 1 }}>{items.map((item) => <Card key={item.key} variant="outlined"><CardContent><Stack spacing={1.5}><Stack direction="row" justifyContent="space-between" spacing={1} alignItems="flex-start"><Stack direction="row" spacing={1.25} alignItems="center"><HubOutlinedIcon color="primary" /><Typography variant="h6">{item.label}</Typography></Stack>{!WORKING_INTEGRATIONS.has(item.key) && <Chip size="small" label="Coming soon" />}</Stack><Typography variant="body2" color="text.secondary">{item.description}</Typography><Stack direction="row" flexWrap="wrap" useFlexGap gap={0.75}>{item.capabilities.map((capability) => <Chip key={capability} size="small" label={capability} />)}</Stack>{WORKING_INTEGRATIONS.has(item.key) && <Stack direction="row" spacing={1}><Button size="small" variant="contained" startIcon={<AddLinkOutlinedIcon />} disabled={!canManage} onClick={() => onCreate(item.key)}>Connect</Button>{item.docs_url && <Button size="small" component={Link} href={item.docs_url} target="_blank" rel="noreferrer" endIcon={<OpenInNewOutlinedIcon />}>Docs</Button>}</Stack>}</Stack></CardContent></Card>)}</Box></Box>)}{canManage && connections.length > 0 && <><Divider /><Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" spacing={1}><Box><Typography variant="h6">Saved connections</Typography><Typography color="text.secondary">{selectedProjectName ? `Current project: ${selectedProjectName}` : "Select a project in the top bar to prepare a project-scoped connection."}</Typography></Box><Chip icon={<KeyOutlinedIcon />} label="Secrets are never shown" variant="outlined" /></Stack>{testResult && <Alert severity="info"><AlertTitle>Local validation result</AlertTitle>{testResult.message}</Alert>}<Stack spacing={1.5}>{connections.map((connection) => <ConnectionCard key={connection.id} connection={connection} catalog={catalog} onEdit={onEdit} onDelete={onDelete} onTest={onTest} testing={testingId === connection.id} />)}</Stack></>}</Stack>;
+function IntegrationsPanel({ canManage, catalogGroups, catalog, connections, selectedProjectName, onEdit, onDelete, onTest, testingId, testResult }: { canManage: boolean; catalogGroups: Record<string, IntegrationCatalogItem[]>; catalog: IntegrationCatalogItem[]; connections: IntegrationConnection[]; selectedProjectName: string | null; onEdit: (connection: IntegrationConnection) => void; onDelete: (connection: IntegrationConnection) => void; onTest: (connection: IntegrationConnection) => void; testingId: string | null | undefined; testResult: IntegrationConnectionTestResult | null }) {
+  return <Stack spacing={3}>{!canManage && <Alert severity="info"><AlertTitle>Personal access</AlertTitle>Only workspace administrators and QA leads can configure organization or project connections. You can still set personal defaults and notifications.</Alert>}<Box><Typography variant="h6">Connections to other tools</Typography><Typography color="text.secondary">Tools marked “Coming soon” cannot be connected yet.</Typography></Box>{Object.entries(catalogGroups).map(([category, items]) => <Box key={category}><Typography variant="overline" color="primary.main" sx={{ fontWeight: 700, letterSpacing: ".12em" }}>{category}</Typography><Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", md: "repeat(2, 1fr)" }, gap: 2, mt: 1 }}>{items.map((item) => <Card key={item.key} variant="outlined"><CardContent><Stack spacing={1.5}><Stack direction="row" justifyContent="space-between" spacing={1} alignItems="flex-start"><Stack direction="row" spacing={1.25} alignItems="center"><HubOutlinedIcon color="primary" /><Typography variant="h6">{item.label}</Typography></Stack>{!WORKING_INTEGRATIONS.has(item.key) && <Chip size="small" label="Coming soon" />}</Stack><Typography variant="body2" color="text.secondary">{item.description}</Typography><Stack direction="row" flexWrap="wrap" useFlexGap gap={0.75}>{item.capabilities.map((capability) => <Chip key={capability} size="small" label={capability} />)}</Stack>{item.key === "jira" && <JiraConnectionForm canManage={canManage} />}</Stack></CardContent></Card>)}</Box></Box>)}{canManage && connections.length > 0 && <><Divider /><Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" spacing={1}><Box><Typography variant="h6">Saved connections</Typography><Typography color="text.secondary">{selectedProjectName ? `Current project: ${selectedProjectName}` : "Select a project in the top bar to prepare a project-scoped connection."}</Typography></Box><Chip icon={<KeyOutlinedIcon />} label="Secrets are never shown" variant="outlined" /></Stack>{testResult && <Alert severity="info"><AlertTitle>Local validation result</AlertTitle>{testResult.message}</Alert>}<Stack spacing={1.5}>{connections.map((connection) => <ConnectionCard key={connection.id} connection={connection} catalog={catalog} onEdit={onEdit} onDelete={onDelete} onTest={onTest} testing={testingId === connection.id} />)}</Stack></>}</Stack>;
 }
 
 function ConnectionCard({ connection, catalog, onEdit, onDelete, onTest, testing }: { connection: IntegrationConnection; catalog: IntegrationCatalogItem[]; onEdit: (connection: IntegrationConnection) => void; onDelete: (connection: IntegrationConnection) => void; onTest: (connection: IntegrationConnection) => void; testing: boolean }) {

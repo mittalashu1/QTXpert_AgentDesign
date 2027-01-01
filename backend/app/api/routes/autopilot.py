@@ -91,7 +91,7 @@ from app.schemas.autopilot import (
     AutopilotSuiteRunStatus,
     AutopilotSuiteTestResult,
 )
-from app.schemas.execution import AutopilotDefectCreate, DefectJiraDraftOut, DefectOut
+from app.schemas.execution import AutopilotDefectCreate, DefectOut
 from app.schemas.upload_repository import ReuseUploadedAssetRequest
 from app.services.autopilot import (
     AutopilotPrototypeService,
@@ -8312,26 +8312,6 @@ def _autopilot_execution_snapshot(
     return snapshot
 
 
-def _jira_configuration_status(settings: Settings) -> tuple[bool, str, str]:
-    configured = bool(
-        settings.JIRA_URL
-        and settings.JIRA_CLIENT_ID
-        and settings.JIRA_CLIENT_SECRET
-        and settings.JIRA_REDIRECT_URI
-    )
-    if configured:
-        return (
-            True,
-            "ready_for_auth",
-            "Jira connection settings are present. Complete the Atlassian OAuth consent flow before creating a remote issue.",
-        )
-    return (
-        False,
-        "not_configured",
-        "Jira is not configured. This local defect is ready for a future Jira connector; no remote issue was created.",
-    )
-
-
 @router.get("/{job_id}/defects", response_model=list[DefectOut])
 async def list_autopilot_defects(
     job_id: str,
@@ -8463,56 +8443,6 @@ async def create_autopilot_defect(
         payload.integration_provider,
     )
     return defect
-
-
-@router.get("/{job_id}/defects/{defect_id}/jira-draft", response_model=DefectJiraDraftOut)
-async def get_autopilot_jira_draft(
-    job_id: str,
-    defect_id: UUID,
-    user: Annotated[User, Depends(get_current_user)],
-    settings: Annotated[Settings, Depends(get_settings)],
-    db: Annotated[AsyncSession, Depends(get_db_session)],
-):
-    """Return a Jira issue payload preview without making a remote mutation."""
-    service = _service(settings)
-    await _require_owned_job(service, job_id, user)
-    record = await _safe_job_record(db, job_id, user.id)
-    if record is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Autopilot report not found")
-    defect = await db.scalar(
-        select(Defect).where(
-            Defect.id == defect_id,
-            Defect.autopilot_job_id == record.id,
-            Defect.logged_by_id == user.id,
-        )
-    )
-    if defect is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Defect not found")
-    configured, integration_status, message = _jira_configuration_status(settings)
-    issue_payload = {
-        "summary": defect.title,
-        "description": defect.description,
-        "issuetype": {"name": "Bug"},
-        "labels": ["qtxpert", "autopilot", defect.severity],
-        "custom_fields": {
-            "qtxpert_defect_key": defect.defect_key,
-            "source": defect.source,
-            "test_id": defect.autopilot_test_id,
-            "evidence_assets": defect.evidence_assets or [],
-        },
-        "evidence_asset_ids": [
-            item.get("asset_id")
-            for item in (defect.evidence_assets or [])
-            if isinstance(item, dict) and item.get("asset_id")
-        ],
-    }
-    return DefectJiraDraftOut(
-        defect_id=defect.id,
-        configured=configured,
-        status=integration_status,
-        message=message,
-        issue_payload=issue_payload,
-    )
 
 
 async def _execution_records_for_job(

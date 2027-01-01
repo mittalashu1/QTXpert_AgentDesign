@@ -404,13 +404,16 @@ export interface Defect {
   created_at?: string | null;
 }
 
-export interface DefectJiraDraft {
-  defect_id: string;
-  provider: "jira";
-  configured: boolean;
-  status: "not_configured" | "ready_for_auth" | "ready";
-  message: string;
-  issue_payload: Record<string, unknown>;
+export interface JiraConnection {
+  /** The last check with Jira succeeded. */
+  connected: boolean;
+  saved: boolean;
+  site?: string | null;
+  email?: string | null;
+  project_key?: string | null;
+  project_name?: string | null;
+  problem?: string | null;
+  checked_at?: string | null;
 }
 
 export interface ExecutionResult {

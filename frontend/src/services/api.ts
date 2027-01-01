@@ -31,7 +31,7 @@ import {
   ManualCaseResult,
   ExecutionTargetKind,
   Defect,
-  DefectJiraDraft,
+  JiraConnection,
   IntegrationCatalogItem,
   IntegrationConnection,
   IntegrationConnectionTestResult,
@@ -103,8 +103,10 @@ export const autopilotDefectsApi = {
   list: (jobId: string) => apiClient.get<Defect[]>(`/autopilot/${jobId}/defects`),
   create: (jobId: string, payload: { test_id: string; title?: string; description?: string; severity: string; integration_provider?: "local" | "jira" }) =>
     apiClient.post<Defect>(`/autopilot/${jobId}/defects`, payload),
-  jiraDraft: (jobId: string, defectId: string) =>
-    apiClient.get<DefectJiraDraft>(`/autopilot/${jobId}/defects/${defectId}/jira-draft`),
+};
+
+export const defectsApi = {
+  sendToJira: (defectId: string) => apiClient.post<Defect>(`/defects/${defectId}/jira`, undefined, { timeout: 120_000 }),
 };
 
 export const executionPlansApi = {
@@ -347,6 +349,11 @@ export const testCasesApi = {
 };
 
 export const settingsApi = {
+  jira: () => apiClient.get<JiraConnection>("/settings/jira"),
+  connectJira: (payload: { site: string; email: string; api_token: string; project_key: string }) =>
+    apiClient.put<JiraConnection>("/settings/jira", payload, { timeout: 120_000 }),
+  testJira: () => apiClient.post<JiraConnection>("/settings/jira/test", undefined, { timeout: 120_000 }),
+  disconnectJira: () => apiClient.delete("/settings/jira"),
   activeProvider: () =>
     apiClient.get<{ provider: string; routes: Record<string, string[]> }>("/settings/ai-provider"),
   testProvider: (provider: string) =>

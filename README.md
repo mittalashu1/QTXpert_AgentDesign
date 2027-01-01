@@ -112,16 +112,14 @@ Reports (relational execution results) or the Autopilot safe-suite result
 table. The record keeps failed-case metadata, a bounded execution history, and
 opaque Upload Repository asset IDs for screenshots, UI hierarchies and
 functional videos. Worker-local paths, raw evidence bytes, credentials and
-tokens are not copied into the defect record. The UI also offers a Jira draft
-destination; it saves a local issue payload first and never creates a remote
-Jira issue until an authenticated connector/write scope is added.
+tokens are not copied into the defect record. An administrator or QA lead can
+connect one Jira Cloud project in Settings, Integrations, with an API token that
+is stored encrypted. `POST /api/v1/defects/{defect_id}/jira` then creates one
+issue for a defect, when a person asks for it.
 
-The Autopilot endpoints are `GET/POST /api/v1/autopilot/{job_id}/defects` and
-`GET /api/v1/autopilot/{job_id}/defects/{defect_id}/jira-draft`. Legacy
+The Autopilot endpoint is `GET/POST /api/v1/autopilot/{job_id}/defects`. Legacy
 execution results continue to use
-`POST /api/v1/execution-results/{result_id}/defects`. This is the integration
-boundary for a future Jira/ADO/Linear adapter and keeps evidence storage in
-the existing project repository.
+`POST /api/v1/execution-results/{result_id}/defects`.
 
 ### Organization integration settings
 

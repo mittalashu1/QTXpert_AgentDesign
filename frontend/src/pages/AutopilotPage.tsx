@@ -22,7 +22,7 @@ import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
 import { apiClient } from "@/services/apiClient";
-import { autopilotActivityApi, autopilotDefectsApi, documentIntelligenceApi, uploadsApi } from "@/services/api";
+import { autopilotActivityApi, autopilotDefectsApi, defectsApi, documentIntelligenceApi, uploadsApi } from "@/services/api";
 import { startAutopilotAnalysis } from "@/services/autopilotStart";
 import {
   AutopilotRequestUnconfirmed, isTemporaryAutopilotError, readAutopilotWithRetry, START_READ_DELAYS, startAutopilotOperation,
@@ -37,6 +37,7 @@ import RepositoryAssetPicker from "@/components/RepositoryAssetPicker";
 import LaptopConnection from "@/components/LaptopConnection";
 import { useLaptops } from "@/hooks/useLaptops";
 import { repositoryAssetExtension, useRepositoryAssets } from "@/components/repositoryAssets";
+import DefectIssue from "@/components/DefectIssue";
 import DefectLogDialog, { type DefectSubmission } from "@/components/DefectLogDialog";
 import AutopilotFixtureDialog from "@/components/AutopilotFixtureDialog";
 import { FieldHint } from "@/components/FieldHint";
@@ -939,7 +940,7 @@ function suiteVideoNote(value: unknown) {
 }
 
 function SuiteExecutionResults({
-  jobId, initialRunId, initialOutcome, suite, progress, visible, defects, onEvidence, onLogDefect, onRetry, retryDisabled,
+  jobId, initialRunId, initialOutcome, suite, progress, visible, defects, onEvidence, onLogDefect, onDefectSent, onRetry, retryDisabled,
 }: {
   jobId: string;
   initialRunId: string;
@@ -950,6 +951,7 @@ function SuiteExecutionResults({
   defects: Defect[];
   onEvidence: (asset: SuiteEvidenceAsset) => void;
   onLogDefect: (test: SuiteTestResult) => void;
+  onDefectSent: () => void;
   onRetry: (tests: SuiteTestResult[], selection?: SuiteSelection | null) => void;
   retryDisabled: boolean;
 }) {
@@ -1100,7 +1102,7 @@ function SuiteExecutionResults({
             const assets = suiteEvidenceAssets(test);
             const videoNote = suiteVideoNote(test.evidence?.video_status);
             const issue = test.status === "passed" ? "" : test.error || test.dependency;
-            const logged = defects.some((defect) => defect.autopilot_test_id === test.test_id);
+            const logged = defects.find((defect) => defect.autopilot_test_id === test.test_id);
             return <TableRow key={test.test_id}>
               <TableCell>
                 <Typography variant="body2" fontWeight={700}>{test.title}</Typography>
@@ -1142,9 +1144,10 @@ function SuiteExecutionResults({
                   setCaseOffset(0);
                   setHistoryCase(test);
                 }} aria-label={`History for ${test.title}`}>History</Button>}
-                {isCurrent && test.status === "failed" && <Button size="small"
-                  color="error" variant="outlined" startIcon={<BugReportOutlinedIcon />} disabled={logged}
-                  onClick={() => onLogDefect(test)}>{logged ? "Logged" : "Log defect"}</Button>}
+                {isCurrent && logged && <DefectIssue defect={logged} onSent={onDefectSent} />}
+                {isCurrent && !logged && test.status === "failed" && <Button size="small"
+                  color="error" variant="outlined" startIcon={<BugReportOutlinedIcon />}
+                  onClick={() => onLogDefect(test)}>Log defect</Button>}
               </TableCell>
             </TableRow>;
           })}
@@ -2995,13 +2998,15 @@ export default function AutopilotPage() {
     if (!analysis || !defectTarget) return;
     setDefectBusy(true); setDefectError("");
     try {
-      await autopilotDefectsApi.create(analysis.job_id, {
+      const { data: defect } = await autopilotDefectsApi.create(analysis.job_id, {
         test_id: defectTarget.test_id,
         title: payload.title,
         description: payload.description,
         severity: payload.severity,
         integration_provider: payload.integration_provider,
       });
+      await refreshSuiteDefects(analysis.job_id);
+      if (payload.integration_provider === "jira") await defectsApi.sendToJira(defect.id);
       setDefectTarget(null);
       setDefectError("");
       await refreshSuiteDefects(analysis.job_id);
@@ -3809,6 +3814,7 @@ export default function AutopilotPage() {
             visible={casesExpanded && visibleCaseView === "results"} defects={suiteDefects}
             onEvidence={openSuiteEvidence}
             onLogDefect={(test) => { setDefectError(""); setDefectTarget(test); }}
+            onDefectSent={() => { void refreshSuiteDefects(analysis.job_id); }}
             retryDisabled={executionUnavailable || activeSafeSmoke}
             onRetry={(tests, retrySelection) => {
               const currentIds = new Set(analysis.tests.map((test) => test.id));
