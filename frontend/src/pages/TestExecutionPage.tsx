@@ -1,4 +1,4 @@
-import { ChangeEvent, useEffect, useMemo, useState } from "react";
+import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -9,6 +9,7 @@ import {
   CardContent,
   Checkbox,
   Chip,
+  Collapse,
   Divider,
   Dialog,
   DialogActions,
@@ -49,9 +50,10 @@ import NewFixtureValue from "@/components/NewFixtureValue";
 import LaptopConnection from "@/components/LaptopConnection";
 import { useLaptops, usePhoneName } from "@/hooks/useLaptops";
 import { executionOutcome } from "@/utils/runs";
+import { testSetVersion } from "@/utils/testSets";
 import { repositoryAssetExtension, useRepositoryAssets } from "@/components/repositoryAssets";
 import type {
-  AuthoredAutomation, ExecutionFixtureBinding, ExecutionPlan, ExecutionPlanCase, ExecutionProvider, ExecutionRun,
+  AuthoredAutomation, ExecutionAttention, ExecutionFixtureBinding, ExecutionPlan, ExecutionPlanCase, ExecutionProvider, ExecutionRun,
   ExecutionTargetKind, UploadedAsset,
 } from "@/types/domain";
 
@@ -65,7 +67,32 @@ type CaseExecutionUpdate = {
   automation?: AuthoredAutomation | null;
 };
 
-const STEPS = ["Import from Test Design", "Select cases", "Preflight and run", "Review evidence"];
+const STEPS = ["Choose a test set", "Check what is ready", "Run", "See the results"];
+
+const ATTENTION_BUTTONS: Partial<Record<ExecutionAttention["action"], string>> = {
+  prepare_steps: "Prepare the steps",
+  test_data: "Add the value",
+  sign_in: "Add the account",
+  approval: "Add the detail",
+  choose_target: "Change the target",
+  import_again: "Choose a test set",
+};
+
+const READINESS_LABELS: Record<string, string> = {
+  ready: "Ready",
+  pending: "Not checked yet",
+  blocked: "Needs you",
+  approval_required: "Needs approval",
+  manual_review: "Run by a person",
+  not_selected: "Not checked yet",
+};
+
+const PLAN_STATUS_LABELS: Record<string, string> = {
+  draft: "not run yet", ready: "ready", blocked: "needs you", queued: "waiting", running: "running",
+  completed: "finished", failed: "ended early", cancelled: "cancelled",
+};
+
+const scrollTo = (id: string) => document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "center" });
 
 type ApiErrorDetail = {
   loc?: unknown;
@@ -150,12 +177,15 @@ export default function TestExecutionPage() {
   const phoneName = usePhoneName();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const [searchParams] = useSearchParams();
-  const [sourceRunId, setSourceRunId] = useState(searchParams.get("design") || "");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedDesign = searchParams.get("design") || "";
+  const [sourceRunId, setSourceRunId] = useState(requestedDesign);
   const [planId, setPlanId] = useState("");
   const [recordingManual, setRecordingManual] = useState(false);
   const [manualRun, setManualRun] = useState<ExecutionRun | null>(null);
+  const [startedRun, setStartedRun] = useState<ExecutionRun | null>(null);
   const [planName, setPlanName] = useState("");
+  const [casesOpen, setCasesOpen] = useState(false);
   const [suiteType, setSuiteType] = useState<"smoke" | "feature" | "regression" | "deep_regression">("regression");
   const [targetKind, setTargetKind] = useState<ExecutionTargetKind>("web");
   const [provider, setProvider] = useState<ExecutionProvider>("playwright");
@@ -168,6 +198,7 @@ export default function TestExecutionPage() {
   const [autoGrantPermissions, setAutoGrantPermissions] = useState(true);
   const [runName, setRunName] = useState("");
   const [preflightSignature, setPreflightSignature] = useState("");
+  const [failedCheck, setFailedCheck] = useState("");
   const [caseFilter, setCaseFilter] = useState("all");
   const [caseSearch, setCaseSearch] = useState("");
   const [runSearch, setRunSearch] = useState("");
@@ -233,14 +264,15 @@ export default function TestExecutionPage() {
 
   // Reopen the plan that was open last time in this project, if it still exists.
   useEffect(() => {
-    if (!selectedProjectId || !plans.data) return;
+    if (!selectedProjectId || !plans.data || requestedDesign) return;
     const remembered = localStorage.getItem(planStorageKey(selectedProjectId));
     if (remembered && plans.data.some((item) => item.id === remembered)) setPlanId((current) => current || remembered);
-  }, [plans.data, selectedProjectId]);
+  }, [plans.data, requestedDesign, selectedProjectId]);
 
   const openPlan = (id: string) => {
     setPlanId(id);
     setManualRun(null);
+    setStartedRun(null);
     if (id) localStorage.setItem(planStorageKey(selectedProjectId!), id);
     else localStorage.removeItem(planStorageKey(selectedProjectId!));
   };
@@ -265,6 +297,13 @@ export default function TestExecutionPage() {
     enabled: Boolean(planId && selectedFixtureKeys.length && (targetKind === "web" ? baseUrl.trim() : appAssetId)),
   });
   const { query: runners, devices: pairedDevices } = useLaptops(`${localRunnerId}/${deviceName}`);
+  const suggestion = useQuery({
+    queryKey: ["execution-suggested-target", planId],
+    queryFn: () => executionPlansApi.suggestedTarget(planId).then((response) => response.data),
+    enabled: Boolean(planId),
+    retry: false,
+    staleTime: Infinity,
+  });
   const sourceRun = useMemo(
     () => currentPlan?.source_generation_run_id
       ? (history.data ?? []).find((item) => item.id === currentPlan.source_generation_run_id)
@@ -328,17 +367,49 @@ export default function TestExecutionPage() {
 
   const chooseTargetKind = (next: ExecutionTargetKind) => {
     setTargetKind(next);
-    setProvider(next === "web" ? "playwright" : "browserstack");
+    const onLaptop = next === "android" && pairedDevices.length > 0;
+    setProvider(next === "web" ? "playwright" : onLaptop ? "local_runner" : "browserstack");
     setLocalRunnerId("");
-    setDeviceName(next === "ios" ? "iPhone 15" : "Google Pixel 8");
+    setDeviceName(onLaptop ? "" : next === "ios" ? "iPhone 15" : "Google Pixel 8");
     setPlatformVersion(next === "ios" ? "17" : "14.0");
     setPreflightSignature("");
   };
 
+  // Fill in what this plan ran on last, or what Autopilot explored. A person can change it.
+  const filledPlan = useRef("");
+  useEffect(() => {
+    const suggested = suggestion.data;
+    if (!planId || !suggested || filledPlan.current === planId) return;
+    filledPlan.current = planId;
+    if (!suggested.target_kind) return;
+    setTargetKind(suggested.target_kind);
+    setBaseUrl(suggested.base_url ?? "");
+    setAppAssetId(suggested.app_asset_id ?? "");
+    setPreflightSignature("");
+    if (suggested.target_kind === "web") {
+      setProvider("playwright");
+      return;
+    }
+    const hosted = suggested.target_kind === "ios" || suggested.provider === "browserstack";
+    setProvider(hosted ? "browserstack" : "local_runner");
+    setLocalRunnerId(hosted ? "" : suggested.local_runner_id ?? "");
+    setDeviceName(suggested.device_name ?? (!hosted ? "" : suggested.target_kind === "ios" ? "iPhone 15" : "Google Pixel 8"));
+    setPlatformVersion(suggested.platform_version ?? (suggested.target_kind === "ios" ? "17" : "14.0"));
+  }, [planId, suggestion.data]);
+
+  // Use the connected phone, unless the chosen one is still there.
+  useEffect(() => {
+    if (targetKind !== "android" || provider !== "local_runner" || !pairedDevices.length) return;
+    if (pairedDevices.some((device) => device.value === `${localRunnerId}/${deviceName}`)) return;
+    const phone = pairedDevices.find((device) => device.serial === deviceName) ?? pairedDevices[0];
+    setLocalRunnerId(phone.runnerId);
+    setDeviceName(phone.serial);
+  }, [deviceName, localRunnerId, pairedDevices, provider, targetKind]);
+
   const importPlan = useMutation({
-    mutationFn: () => executionPlansApi.import({
+    mutationFn: (generationRunId: string) => executionPlansApi.import({
       project_id: selectedProjectId!,
-      generation_run_id: sourceRunId,
+      generation_run_id: generationRunId,
       name: planName.trim() || undefined,
       suite_type: suiteType,
     }).then((response) => response.data),
@@ -350,6 +421,19 @@ export default function TestExecutionPage() {
       queryClient.invalidateQueries({ queryKey: ["execution-plans", selectedProjectId] });
       queryClient.invalidateQueries({ queryKey: ["execution-plan", created.id] });
     },
+  });
+
+  // A link from another page opens its test set, without importing it twice.
+  const openedDesign = useRef("");
+  useEffect(() => {
+    if (!requestedDesign || !plans.data || openedDesign.current === requestedDesign) return;
+    openedDesign.current = requestedDesign;
+    const existing = plans.data.find((item) => (
+      item.source_generation_run_id === requestedDesign && ["draft", "ready", "blocked"].includes(item.status)
+    ));
+    if (existing) openPlan(existing.id);
+    else importPlan.mutate(requestedDesign);
+    setSearchParams({}, { replace: true });
   });
 
   const saveSelection = useMutation({
@@ -422,11 +506,13 @@ export default function TestExecutionPage() {
       queryClient.invalidateQueries({ queryKey: ["execution-plans", selectedProjectId] });
       setPreflightSignature(targetSignature);
     },
+    onError: () => setFailedCheck(targetSignature),
   });
 
   const execute = useMutation({
-    mutationFn: () => executionPlansApi.execute(planId, { ...targetPayload, name: runName.trim() || undefined }).then((response) => response.data),
-    onSuccess: () => {
+    mutationFn: () => executionPlansApi.execute(planId, { ...targetPayload, ready_only: true, name: runName.trim() || undefined }).then((response) => response.data),
+    onSuccess: (started) => {
+      setStartedRun(started);
       queryClient.invalidateQueries({ queryKey: ["executions", selectedProjectId] });
       queryClient.invalidateQueries({ queryKey: ["execution-plan", planId] });
       queryClient.invalidateQueries({ queryKey: ["execution-plans", selectedProjectId] });
@@ -536,44 +622,54 @@ export default function TestExecutionPage() {
 
   const selectedAutomated = currentCases.filter((item) => selection[item.id] && (modes[item.id] ?? item.execution_mode) === "automated");
   const selectedManual = currentCases.filter((item) => item.selected && item.execution_mode === "manual");
-  const unprepared = selectedAutomated.filter((item) => !item.automation);
   const planEditable = Boolean(currentPlan && ["draft", "ready", "blocked"].includes(currentPlan.status));
-  const readyCount = currentPlan?.ready_cases ?? 0;
-  const needsAttentionCount = currentPlan ? Math.max(0, currentPlan.total_cases - currentPlan.ready_cases) : 0;
-  const inputRequirements = currentPlan?.input_requirements ?? [];
-  const globalInputRequirements = inputRequirements.filter((item) => !item.key.startsWith("case:"));
-  const caseInputRequirements = inputRequirements.filter((item) => item.key.startsWith("case:"));
-  const unresolvedRequirements = inputRequirements.filter((item) => !item.provided);
-  const selectedAttention = currentCases.filter((item) => (
-    selection[item.id]
-    && (modes[item.id] ?? item.execution_mode) === "automated"
-    && item.readiness !== "ready"
-  ));
-  const canExecute = Boolean(
-    currentPlan
-    && targetConfigured
-    && selectedAutomated.length > 0
-    && readyCount > 0
-    && selectedAttention.length === 0
-    && unresolvedRequirements.length === 0
-    && preflightSignature === targetSignature
-    && !selectionDirty
-    && !inputDirty
-    && !saveFixtures.isPending
-    && !execute.isPending,
-  );
+  const globalInputRequirements = (currentPlan?.input_requirements ?? []).filter((item) => !item.key.startsWith("case:"));
+  const readyCases = selectedAutomated.filter((item) => item.readiness === "ready");
+  const attention = currentPlan?.attention ?? [];
+  const attentionCount = attention.reduce((total, group) => total + group.case_ids.length, 0);
+  const checked = preflightSignature === targetSignature;
+  const settled = !selectionDirty && !inputDirty && !saveFixtures.isPending && !saveInputs.isPending && !saveSelection.isPending
+    && !saveNewFixture.isPending && !prepareAutomation.isPending;
+  const canPrepare = planEditable && !selectionDirty && !inputDirty && (targetKind === "web" ? Boolean(baseUrl.trim()) : Boolean(appAssetId));
+  const canExecute = Boolean(currentPlan && targetConfigured && checked && settled && readyCases.length > 0 && !execute.isPending);
+  const nextStep = !planEditable ? "This plan has already run. Open its results below, or choose the test set again to run it once more."
+    : targetKind === "web" && !baseUrl.trim() ? "Enter the address of the website to test."
+      : targetKind !== "web" && !appAssetId ? "Choose the app file to test."
+        : !targetConfigured ? "Connect your phone to the laptop, or choose a hosted phone."
+          : !selectedAutomated.length ? "Choose at least one case to run." : "";
+
+  // Check the cases as soon as the target is filled in, and again after each change.
+  const checkNow = Boolean(currentPlan && planEditable && targetConfigured && settled && selectedAutomated.length && !checked
+    && !preflight.isPending && !(preflight.isError && failedCheck === targetSignature));
+  useEffect(() => {
+    if (!checkNow) return;
+    const timer = window.setTimeout(() => preflight.mutate(), 700);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [checkNow, targetSignature, planId]);
+
+  const attend = (group: ExecutionAttention) => {
+    if (group.action === "prepare_steps") return prepareAutomation.mutate();
+    if (group.action === "choose_target") return scrollTo("execution-target");
+    if (group.action === "import_again") return scrollTo("execution-source");
+    if (group.action === "test_data" && selectedFixtureKeys.length) return scrollTo("execution-test-data");
+    if (group.action === "sign_in" && selectedFixtureKeys.length && !globalInputRequirements.length) return scrollTo("execution-test-data");
+    if (group.action !== "edit_case" && globalInputRequirements.length) return scrollTo("execution-details");
+    const first = currentCases.find((item) => item.id === group.case_ids[0]);
+    if (first) openCaseEditor(first);
+  };
   const planRuns = (runs.data ?? []).filter((run) => !planId || run.execution_plan_id === planId);
-  const activeStep = !currentPlan ? 0 : planRuns.length ? 3 : currentPlan.ready_cases > 0 ? 2 : 1;
+  const activeStep = !currentPlan ? 0 : planRuns.length ? 3 : checked && readyCases.length > 0 ? 2 : 1;
 
   if (!selectedProjectId) {
-    return <Alert severity="info">Create or select a project before importing test cases for execution.</Alert>;
+    return <Alert severity="info">Create or select a project to run its test cases.</Alert>;
   }
 
   return (
     <Box>
       <PageHeader
         title="Test execution"
-        description="Run selected Test Design cases on a paired Android device, BrowserStack, or Playwright and review their evidence."
+        description="Choose a test set, check what QTXpert filled in, and run it on a website or a phone."
       />
 
       <Box sx={{ mb: 2 }}><LaptopConnection /></Box>
@@ -582,22 +678,22 @@ export default function TestExecutionPage() {
         {STEPS.map((label) => <Step key={label}><StepLabel>{label}</StepLabel></Step>)}
       </Stepper>
 
-      <Card variant="outlined" sx={{ mb: 2 }}>
+      <Card id="execution-source" variant="outlined" sx={{ mb: 2 }}>
         <CardContent>
           <Stack direction={{ xs: "column", md: "row" }} spacing={2} alignItems={{ md: "flex-end" }}>
             <FormControl fullWidth>
-              <InputLabel id="source-run-label">Completed Test Design set</InputLabel>
+              <InputLabel id="source-run-label">Test set from Test design</InputLabel>
               <Select
                 labelId="source-run-label"
-                label="Completed Test Design set"
+                label="Test set from Test design"
                 value={sourceRunId}
                 onChange={(event) => setSourceRunId(event.target.value)}
               >
-                <MenuItem value=""><em>Select a generated test set</em></MenuItem>
+                <MenuItem value=""><em>Choose a test set</em></MenuItem>
                 {completedRuns.map((run) => (
                   <MenuItem key={run.id} value={run.id} title={run.title || run.requirement_summary || undefined}>
                     <Box sx={{ maxWidth: { xs: 260, md: 560 }, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {sourceRunTitle(run)} · {run.test_case_count} cases · {new Date(run.created_at).toLocaleString()}
+                      {sourceRunTitle(run)}{testSetVersion(run)} · {run.test_case_count} cases · {new Date(run.created_at).toLocaleDateString()}
                     </Box>
                   </MenuItem>
                 ))}
@@ -612,21 +708,21 @@ export default function TestExecutionPage() {
                 <MenuItem value="deep_regression">Deep regression</MenuItem>
               </Select>
             </FormControl>
-            <TextField label="Execution plan name (optional)" value={planName} onChange={(event) => setPlanName(event.target.value)} sx={{ minWidth: { md: 240 } }} />
+            <TextField label="Plan name (optional)" value={planName} onChange={(event) => setPlanName(event.target.value)} sx={{ minWidth: { md: 240 } }} />
             <Button
               variant="contained"
               startIcon={<AddTaskOutlinedIcon />}
               disabled={!sourceRunId || importPlan.isPending}
               sx={{ flexShrink: 0, whiteSpace: "nowrap" }}
-              onClick={() => importPlan.mutate()}
+              onClick={() => importPlan.mutate(sourceRunId)}
             >
-              {importPlan.isPending ? "Importing…" : "Import test set"}
+              {importPlan.isPending ? "Opening…" : "Use this test set"}
             </Button>
           </Stack>
           {history.isLoading && <LinearProgress sx={{ mt: 2 }} />}
           {history.isError && !history.data && <Box sx={{ mt: 2 }}><LoadFailedAlert what="Test Design sets" onRetry={history.refetch} /></Box>}
-          {history.data && completedRuns.length === 0 && <Alert severity="info" sx={{ mt: 2 }}>Complete a Test Design run before importing cases into execution.</Alert>}
-          {importPlan.isError && <Alert severity="error" sx={{ mt: 2 }}>{apiErrorMessage(importPlan.error, "The Test Design set could not be imported.")}</Alert>}
+          {history.data && completedRuns.length === 0 && <Alert severity="info" sx={{ mt: 2 }}>Create a test set in Test design first. Autopilot also sends its cases there.</Alert>}
+          {importPlan.isError && <Alert severity="error" sx={{ mt: 2 }}>{apiErrorMessage(importPlan.error, "The test set could not be opened.")}</Alert>}
         </CardContent>
       </Card>
 
@@ -636,136 +732,63 @@ export default function TestExecutionPage() {
           <CardContent>
             <Stack direction={{ xs: "column", md: "row" }} spacing={2} alignItems={{ md: "center" }}>
               <FormControl fullWidth>
-                <InputLabel id="plan-label">Execution plan</InputLabel>
-                <Select labelId="plan-label" label="Execution plan" value={planId} onChange={(event) => { openPlan(event.target.value); setPreflightSignature(""); }}>
-                  <MenuItem value=""><em>Choose an imported plan</em></MenuItem>
-                  {plans.data.map((item) => <MenuItem key={item.id} value={item.id} title={item.name || item.source_title || undefined}><Box sx={{ maxWidth: { xs: 260, md: 560 }, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{planTitle(item)} · {item.selected_automated_cases} automated · {item.status}</Box></MenuItem>)}
+                <InputLabel id="plan-label">Test plan</InputLabel>
+                <Select labelId="plan-label" label="Test plan" value={planId} onChange={(event) => { openPlan(event.target.value); setPreflightSignature(""); }}>
+                  <MenuItem value=""><em>Choose a plan</em></MenuItem>
+                  {plans.data.map((item) => <MenuItem key={item.id} value={item.id} title={item.name || item.source_title || undefined}><Box sx={{ maxWidth: { xs: 260, md: 560 }, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{planTitle(item)} · {item.selected_automated_cases} cases · {new Date(item.created_at).toLocaleDateString()} · {PLAN_STATUS_LABELS[item.status] ?? item.status}</Box></MenuItem>)}
                 </Select>
               </FormControl>
-              {currentPlan && <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
-                <Chip icon={<FactCheckOutlinedIcon />} label={`${currentPlan.total_cases} imported`} variant="outlined" />
-                <Chip label={`${currentPlan.selected_automated_cases} automated`} color="primary" variant="outlined" />
-                <Chip label={`${currentPlan.ready_cases} ready`} color="success" variant="outlined" />
-                {currentPlan.blocked_cases > 0 && <Chip label={`${currentPlan.blocked_cases} blocked`} color="warning" variant="outlined" />}
-              </Stack>}
             </Stack>
           </CardContent>
         </Card>
       )}
 
+      {startedRun && <Alert
+        severity="success"
+        sx={{ mb: 2 }}
+        onClose={() => setStartedRun(null)}
+        action={<Button color="inherit" size="small" onClick={() => navigate(`/reports?run=${startedRun.id}`)}>Watch the results</Button>}
+      >
+        Started {startedRun.total_tests} {startedRun.total_tests === 1 ? "case" : "cases"}. You can leave this page.
+      </Alert>}
       {currentPlan && (
         <>
-          <Card variant="outlined" sx={{ mb: 2 }}>
+          <Card id="execution-target" variant="outlined" sx={{ mb: 2 }}>
             <CardContent>
-              <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" spacing={2}>
-                <Box>
+              <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" spacing={2} sx={{ mb: 2 }}>
+                <Box sx={{ minWidth: 0 }}>
                   <Typography variant="h6" sx={{ fontWeight: 800 }}>{planTitle(currentPlan)}</Typography>
                   <Typography variant="body2" color="text.secondary">
-                    Imported from <strong>{currentPlan.source_title || "Test Design"}</strong>{currentPlan.source_created_at ? ` · ${new Date(currentPlan.source_created_at).toLocaleString()}` : ""}. The snapshot is independent of later Design edits.
+                    {suggestion.data?.source === "last_run" ? "Filled in from the last run of this plan."
+                      : suggestion.data?.source === "autopilot" ? "Filled in from Autopilot, which explored this app."
+                        : "Choose what to test."} Change anything that is not right.
                   </Typography>
-                  {sourceRun?.source_document_analysis_id && <Chip size="small" label="Document Intelligence baseline" variant="outlined" clickable onClick={() => navigate("/documents")} sx={{ mt: 0.75 }} />}
                 </Box>
-                <Chip label={currentPlan.status} color={currentPlan.status === "ready" ? "success" : currentPlan.status === "blocked" ? "warning" : "info"} />
-              </Stack>
-              <Divider sx={{ my: 2 }} />
-              <Stack direction={{ xs: "column", sm: "row" }} spacing={1.5} sx={{ mb: 2 }}>
-                <TextField size="small" label="Search imported cases" value={caseSearch} onChange={(event) => setCaseSearch(event.target.value)} />
-                <FormControl size="small" sx={{ minWidth: 180 }}>
-                  <InputLabel id="case-filter-label">Show</InputLabel>
-                  <Select labelId="case-filter-label" label="Show" value={caseFilter} onChange={(event) => setCaseFilter(event.target.value)}>
-                    <MenuItem value="all">All cases</MenuItem>
-                    <MenuItem value="selected">Selected cases</MenuItem>
-                    <MenuItem value="automation">Automation candidates</MenuItem>
-                    <MenuItem value="blocked">Needs attention</MenuItem>
-                  </Select>
-                </FormControl>
-                <Button size="small" onClick={() => {
-                  const next = { ...selection };
-                  currentCases.forEach((item) => { next[item.id] = item.is_automation_candidate; });
-                  setSelection(next);
-                  setSelectionDirty(true);
-                }}>Select candidates</Button>
-                <Button size="small" onClick={() => { setSelection(Object.fromEntries(currentCases.map((item) => [item.id, false]))); setSelectionDirty(true); }}>Clear selection</Button>
-                <Box sx={{ flex: 1 }} />
-                {selectedManual.length > 0 && <Button variant="outlined" startIcon={<FactCheckOutlinedIcon />} disabled={selectionDirty} onClick={() => setRecordingManual(true)}>
-                  Record manual results
-                </Button>}
-                <Button variant="outlined" startIcon={<RuleOutlinedIcon />} disabled={saveSelection.isPending} onClick={() => saveSelection.mutate(undefined)}>
-                  {saveSelection.isPending ? "Saving…" : "Save selection"}
+                <Button
+                  size="large"
+                  variant="contained"
+                  startIcon={<PlayArrowIcon />}
+                  disabled={!canExecute}
+                  onClick={() => execute.mutate()}
+                  sx={{ flexShrink: 0, alignSelf: { md: "flex-start" }, whiteSpace: "nowrap" }}
+                >
+                  {execute.isPending ? "Starting…" : preflight.isPending ? "Checking the cases…"
+                    : !checked ? "Run tests" : readyCases.length === 1 ? "Run 1 ready case" : `Run ${readyCases.length} ready cases`}
                 </Button>
               </Stack>
-              <Grid container spacing={1.25} sx={{ mb: 2 }}>
-                {[["Imported", currentPlan.total_cases, "Cases in this snapshot"], ["Selected", currentPlan.selected_cases, "Included in this plan"], ["Ready", currentPlan.ready_cases, "Eligible for automation"], ["Needs attention", needsAttentionCount, "Discovery, data or approval"]].map(([label, value, helper]) => <Grid key={String(label)} size={{ xs: 6, sm: 3 }}><Box sx={{ p: 1.2, borderRadius: 2, bgcolor: "action.hover", height: "100%" }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography variant="h6" sx={{ fontWeight: 800 }}>{value}</Typography><Typography variant="caption" color="text.secondary">{helper}</Typography></Box></Grid>)}
-              </Grid>
-              {saveSelection.isError && <Alert severity="error" sx={{ mb: 2 }}>{apiErrorMessage(saveSelection.error, "The case selection could not be saved.")}</Alert>}
-              {selectionDirty && <Alert severity="info" sx={{ mb: 2 }}>You have unsaved case changes. Save the selection before running preflight.</Alert>}
-              {manualRun && <Alert severity="success" sx={{ mb: 2 }} onClose={() => setManualRun(null)} action={<Button color="inherit" size="small" onClick={() => navigate(`/reports?run=${manualRun.id}`)}>Open report</Button>}>
-                Saved {manualRun.total_tests} manual result{manualRun.total_tests === 1 ? "" : "s"}.
-              </Alert>}
-              <Stack spacing={1.25}>
-                {caseGroups.map(([group, items]) => <Box key={group}>
-                  <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.75 }}><Typography variant="subtitle2" sx={{ fontWeight: 800, textTransform: "capitalize" }}>{group.replace(/[_-]/g, " ")}</Typography><Chip size="small" label={`${items.length} ${items.length === 1 ? "case" : "cases"}`} /></Stack>
-                  <Stack spacing={0.8}>
-                    {items.map((item: ExecutionPlanCase) => {
-                      const selected = Boolean(selection[item.id]);
-                      const mode = modes[item.id] ?? item.execution_mode;
-                      return <Box key={item.id} sx={{ border: "1px solid", borderColor: selected ? "primary.main" : "divider", borderRadius: 2, p: 1.1, bgcolor: selected ? "action.selected" : "background.paper" }}>
-                        <Stack direction={{ xs: "column", md: "row" }} spacing={1.25} alignItems={{ md: "center" }}>
-                          <Checkbox checked={selected} onChange={(event) => { setSelection((previous) => ({ ...previous, [item.id]: event.target.checked })); setSelectionDirty(true); }} inputProps={{ "aria-label": `Select ${item.test_case_key}` }} />
-                          <Box sx={{ flex: 1, minWidth: 0 }}>
-                            <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
-                              <Typography fontWeight={800}>{item.test_case_key}</Typography>
-                              <Chip size="small" label={item.test_type.replace(/_/g, " ")} />
-                              <Chip size="small" label={`Risk: ${item.risk_level}`} color={item.risk_level === "high" ? "error" : "default"} variant="outlined" />
-                              {item.is_automation_candidate && <Chip size="small" label="Design candidate" color="primary" variant="outlined" />}
-                            </Stack>
-                            <Typography variant="body2" sx={{ mt: 0.25 }}>{item.scenario}</Typography>
-                            {item.blocker_reason && <Typography variant="caption" color="error.main">{item.blocker_reason}</Typography>}
-                          </Box>
-                          {selected && <FormControl size="small" sx={{ minWidth: 145 }}>
-                            <InputLabel id={`mode-${item.id}`}>Mode</InputLabel>
-                            <Select labelId={`mode-${item.id}`} label="Mode" value={mode} onChange={(event) => { setModes((previous) => ({ ...previous, [item.id]: event.target.value as "automated" | "manual" })); setSelectionDirty(true); }}>
-                              <MenuItem value="automated">Automated</MenuItem>
-                              <MenuItem value="manual">Manual review</MenuItem>
-                            </Select>
-                          </FormControl>}
-                          <Chip size="small" label={selected ? item.readiness : "not selected"} color={selected ? readinessColor(item.readiness) : "default"} variant="outlined" />
-                          {selected && <Button
-                            size="small"
-                            variant="text"
-                            startIcon={<EditOutlinedIcon />}
-                            onClick={() => openCaseEditor(item)}
-                            sx={{ whiteSpace: "nowrap" }}
-                          >
-                            Edit steps/data
-                          </Button>}
-                        </Stack>
-                      </Box>;
-                    })}
-                  </Stack>
-                </Box>)}
-                {!caseGroups.length && <Alert severity="info">No imported cases match this filter.</Alert>}
-              </Stack>
-            </CardContent>
-          </Card>
-
-          <Card variant="outlined" sx={{ mb: 2 }}>
-            <CardContent>
-              <Typography variant="h6" sx={{ fontWeight: 800, mb: 0.5 }}>Preflight and execute</Typography>
-              <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>Choose a web URL or a mobile package. Preflight validates the target and selected snapshot before any test is run.</Typography>
-              <Grid container spacing={2} alignItems="center">
+              <Grid container spacing={2} alignItems="flex-start">
                 <Grid size={{ xs: 12, md: 3 }}>
                   <FormControl fullWidth size="small">
-                    <InputLabel id="target-kind-label">Application target</InputLabel>
-                    <Select labelId="target-kind-label" label="Application target" value={targetKind} onChange={(event) => chooseTargetKind(event.target.value as ExecutionTargetKind)}>
-                      <MenuItem value="web">Web application</MenuItem>
-                      <MenuItem value="android">Android APK</MenuItem>
-                      <MenuItem value="ios">iOS IPA</MenuItem>
+                    <InputLabel id="target-kind-label">What to test</InputLabel>
+                    <Select labelId="target-kind-label" label="What to test" value={targetKind} onChange={(event) => chooseTargetKind(event.target.value as ExecutionTargetKind)}>
+                      <MenuItem value="web">Website</MenuItem>
+                      <MenuItem value="android">Android app</MenuItem>
+                      <MenuItem value="ios">iPhone app</MenuItem>
                     </Select>
                   </FormControl>
                 </Grid>
                 {targetKind === "web" ? (
-                  <Grid size={{ xs: 12, md: 5 }}><TextField fullWidth size="small" label="Application target URL" placeholder="https://staging.example.com" value={baseUrl} onChange={(event) => { setBaseUrl(event.target.value); setPreflightSignature(""); }} helperText="Use a publicly reachable HTTPS staging URL." /></Grid>
+                  <Grid size={{ xs: 12, md: 5 }}><TextField fullWidth size="small" label="Website address" placeholder="https://staging.example.com" value={baseUrl} onChange={(event) => { setBaseUrl(event.target.value); setPreflightSignature(""); }} helperText="A public https address, such as your staging site." /></Grid>
                 ) : (
                   <>
                     <Grid size={{ xs: 12, md: 4 }}>
@@ -777,17 +800,18 @@ export default function TestExecutionPage() {
                         assetsError={mobileAssets.isError}
                         extensions={[targetKind === "ios" ? "ipa" : "apk"]}
                         cacheKey="execution-mobile-assets"
-                        label={`Existing ${targetKind === "ios" ? "IPA" : "APK"} from repository`}
+                        label="App file"
                         emptyLabel={`Upload a new ${targetKind === "ios" ? "IPA" : "APK"}`}
-                        helperText="Select a reusable build from this project, or upload a new package beside it."
+                        helperText=""
+                        showSelectedDetails={false}
                         selectedAsset={selectedMobileAsset}
                         onChange={(value) => { setAppAssetId(value); setPreflightSignature(""); }}
-                        onOpenRepository={() => navigate("/test-data/documents")}
+                        onOpenRepository={() => navigate("/files")}
                       />
                     </Grid>
                     <Grid size={{ xs: 12, md: 2 }}>
                       <Button component="label" fullWidth size="small" variant="outlined" startIcon={<CloudUploadOutlinedIcon />} disabled={appUpload.isPending}>
-                        {appUpload.isPending ? "Uploading…" : "Upload package"}
+                        {appUpload.isPending ? "Uploading…" : "Upload app"}
                         <input hidden type="file" accept={targetKind === "ios" ? ".ipa,application/octet-stream" : ".apk,application/vnd.android.package-archive"} onChange={onMobileFile} />
                       </Button>
                     </Grid>
@@ -796,29 +820,29 @@ export default function TestExecutionPage() {
                 <Grid size={{ xs: 12, md: targetKind === "web" ? 4 : 3 }}><TextField fullWidth size="small" label="Run name (optional)" value={runName} onChange={(event) => setRunName(event.target.value)} /></Grid>
                 {targetKind !== "web" && <>
                   <Grid size={{ xs: 12, md: 3 }}>
-                    <TextField fullWidth select size="small" label="Execution provider" value={provider} onChange={(event) => {
+                    <TextField fullWidth select size="small" label="Where to run" value={provider} onChange={(event) => {
                       setProvider(event.target.value as ExecutionProvider);
                       setLocalRunnerId("");
                       setDeviceName(event.target.value === "local_runner" ? "" : "Google Pixel 8");
                       setPreflightSignature("");
                     }}>
-                      <MenuItem value="browserstack">BrowserStack real device</MenuItem>
-                      {targetKind === "android" && <MenuItem value="local_runner">Paired Android device</MenuItem>}
+                      <MenuItem value="browserstack">Hosted phone (BrowserStack)</MenuItem>
+                      {targetKind === "android" && <MenuItem value="local_runner">Phone on your laptop</MenuItem>}
                     </TextField>
                   </Grid>
                   {provider === "local_runner" ? (
                     <Grid size={{ xs: 12, md: 5 }}>
                       <Stack direction="row" spacing={1} alignItems="flex-start">
-                        <TextField fullWidth select size="small" label="Paired Android device"
+                        <TextField fullWidth select size="small" label="Phone"
                           value={pairedDevices.some((device) => device.value === `${localRunnerId}/${deviceName}`) ? `${localRunnerId}/${deviceName}` : ""}
-                          helperText={runners.isError ? "Could not load paired devices." : undefined}
+                          helperText={runners.isError ? "The phones could not be loaded." : undefined}
                           onChange={(event) => {
                             const selected = pairedDevices.find((device) => device.value === event.target.value);
                             setLocalRunnerId(selected?.runnerId || "");
                             setDeviceName(selected?.serial || "");
                             setPreflightSignature("");
                           }}>
-                          <MenuItem value="" disabled>{pairedDevices.length ? "Select a device" : "No paired devices online"}</MenuItem>
+                          <MenuItem value="" disabled>{pairedDevices.length ? "Choose a phone" : "No phone is connected"}</MenuItem>
                           {pairedDevices.map((device) => <MenuItem value={device.value} key={device.value}>{device.label}</MenuItem>)}
                         </TextField>
                         <Button size="small" onClick={() => void runners.refetch()}>Refresh</Button>
@@ -830,39 +854,46 @@ export default function TestExecutionPage() {
                   </>}
                   <Grid size={{ xs: 12 }}>
                     <Stack direction={{ xs: "column", sm: "row" }} spacing={2}>
-                      <FormControlLabel control={<Switch size="small" checked={noReset} onChange={(event) => { setNoReset(event.target.checked); setPreflightSignature(""); }} />} label="Keep app state (no reset)" />
-                      <FormControlLabel control={<Switch size="small" checked={autoGrantPermissions} onChange={(event) => { setAutoGrantPermissions(event.target.checked); setPreflightSignature(""); }} />} label="Auto-grant Android permissions" />
+                      <FormControlLabel control={<Switch size="small" checked={noReset} onChange={(event) => { setNoReset(event.target.checked); setPreflightSignature(""); }} />} label="Keep the app's data between cases" />
+                      <FormControlLabel control={<Switch size="small" checked={autoGrantPermissions} onChange={(event) => { setAutoGrantPermissions(event.target.checked); setPreflightSignature(""); }} />} label="Allow the app's permission requests" />
                     </Stack>
                   </Grid>
                 </>}
-                <Grid size={{ xs: 12 }}>
-                  <Stack direction={{ xs: "column", sm: "row" }} spacing={1} justifyContent="flex-end">
-                    <Button variant="outlined" startIcon={<RuleOutlinedIcon />} disabled={!targetConfigured || selectionDirty || preflight.isPending} onClick={() => preflight.mutate()}>{preflight.isPending ? "Checking…" : "Run preflight"}</Button>
-                    <Button variant="contained" startIcon={<PlayArrowIcon />} disabled={!canExecute} onClick={() => execute.mutate()}>{execute.isPending ? "Queuing…" : "Run selected"}</Button>
-                  </Stack>
-                </Grid>
               </Grid>
-              <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ mt: 2 }}>
-                <Chip label={`${selectedAutomated.length} selected for automation`} color="primary" variant="outlined" />
-                <Chip label={`${currentPlan.ready_cases} ready`} color="success" variant="outlined" />
-                <Chip label={`${currentPlan.blocked_cases} blocked/approval`} color={currentPlan.blocked_cases ? "warning" : "default"} variant="outlined" />
-                {preflightSignature && <Chip label="Preflight matches target" color="success" variant="outlined" />}
-              </Stack>
-              {planEditable && unprepared.length > 0 && <Alert
-                severity="info"
-                sx={{ mt: 2 }}
-                action={<Button
-                  size="small"
-                  color="inherit"
-                  disabled={prepareAutomation.isPending || selectionDirty || inputDirty || (targetKind === "web" ? !baseUrl.trim() : !appAssetId)}
-                  onClick={() => prepareAutomation.mutate()}
-                >
-                  {prepareAutomation.isPending ? "Preparing…" : "Prepare steps"}
-                </Button>}
-              >
-                {unprepared.length} selected test{unprepared.length === 1 ? " is" : "s are"} written for people and cannot run yet.
-                Explore the app in Autopilot, choose the same target above, then prepare the steps.
+              {preflight.isPending && <LinearProgress sx={{ mt: 2 }} />}
+              {nextStep && <Alert severity="info" sx={{ mt: 2 }}>{nextStep}</Alert>}
+              {checked && readyCases.length > 0 && <Alert severity="success" sx={{ mt: 2 }}>
+                {readyCases.length} of {selectedAutomated.length} selected cases can run now.
+                {attentionCount > 0 && ` The other ${selectedAutomated.length - readyCases.length} stay out of the run until you deal with them below.`}
               </Alert>}
+              {attention.length > 0 && <Box sx={{ mt: 2 }}>
+                <Typography variant="subtitle1" fontWeight={800}>{attentionCount} {attentionCount === 1 ? "case needs" : "cases need"} you</Typography>
+                <Stack spacing={1} sx={{ mt: 1 }}>
+                  {attention.map((group) => <Box key={`${group.title}:${group.detail}`} sx={{ p: 1.5, border: "1px solid", borderColor: "divider", borderRadius: 2 }}>
+                    <Stack direction={{ xs: "column", sm: "row" }} spacing={1.5} alignItems={{ sm: "center" }}>
+                      <Box sx={{ flex: 1, minWidth: 0 }}>
+                        <Typography variant="body2" fontWeight={800}>{group.title} · {group.case_ids.length} {group.case_ids.length === 1 ? "case" : "cases"}</Typography>
+                        <Typography variant="body2" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>{group.detail}</Typography>
+                      </Box>
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        disabled={group.action === "prepare_steps" && (!canPrepare || prepareAutomation.isPending)}
+                        onClick={() => attend(group)}
+                        sx={{ flexShrink: 0 }}
+                      >
+                        {group.action === "prepare_steps" && prepareAutomation.isPending ? "Preparing…" : ATTENTION_BUTTONS[group.action] ?? "Open the case"}
+                      </Button>
+                    </Stack>
+                    <Box component="details" sx={{ mt: 0.75, "& summary": { cursor: "pointer", typography: "caption", color: "text.secondary" } }}>
+                      <summary>Show {group.cases.length === 1 ? "the case" : "the cases"}</summary>
+                      <Box component="ul" sx={{ my: 0.5, pl: 2.5, maxHeight: 180, overflowY: "auto" }}>
+                        {group.cases.map((title, index) => <Typography key={group.case_ids[index]} component="li" variant="caption">{title}</Typography>)}
+                      </Box>
+                    </Box>
+                  </Box>)}
+                </Stack>
+              </Box>}
               {prepareAutomation.isPending && <LinearProgress sx={{ mt: 1 }} />}
               {prepareAutomation.isError && <Alert
                 severity="error"
@@ -872,8 +903,8 @@ export default function TestExecutionPage() {
               >
                 {apiErrorMessage(prepareAutomation.error, "The steps could not be prepared.")}
               </Alert>}
-              {selectedFixtureKeys.length > 0 && <Stack spacing={1.25} sx={{ mt: 2 }}>
-                <Typography variant="subtitle1" fontWeight={800}>Saved Test Data</Typography>
+              {selectedFixtureKeys.length > 0 && <Stack id="execution-test-data" spacing={1.25} sx={{ mt: 2 }}>
+                <Typography variant="subtitle1" fontWeight={800}>Values to type during the test</Typography>
                 {fixtures.isError && <Alert severity="error">Saved Test Data could not be loaded for this target.</Alert>}
                 {fixtures.isSuccess && !fixtures.data.length && <Alert severity="info">No saved Test Data for this target yet. Enter a value below, or save inputs in Autopilot.</Alert>}
                 {selectedFixtureKeys.map((key) => {
@@ -907,20 +938,12 @@ export default function TestExecutionPage() {
                 {saveNewFixture.isError && <Alert severity="error">{apiErrorMessage(saveNewFixture.error, "The Test Data value could not be saved.")}</Alert>}
                 {saveFixtures.isError && <Alert severity="error">{apiErrorMessage(saveFixtures.error, "The Test Data binding could not be saved.")}</Alert>}
               </Stack>}
-              {inputRequirements.length > 0 && <Box sx={{ mt: 2, p: 1.75, border: "1px solid", borderColor: "warning.light", borderRadius: 2, bgcolor: "warning.light" }}>
-                <Stack direction={{ xs: "column", sm: "row" }} justifyContent="space-between" spacing={1} sx={{ mb: 1 }}>
-                  <Box>
-                    <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>Guided setup before execution</Typography>
-                    <Typography variant="body2" color="text.secondary">
-                      Preflight has walked the selected cases and found {inputRequirements.length} setup item{inputRequirements.length === 1 ? "" : "s"}. Provide safe references or edit the case; it will re-check every dependency before a run is enabled.
-                    </Typography>
-                  </Box>
-                  <Chip size="small" label={`${unresolvedRequirements.length} unresolved`} color={unresolvedRequirements.length ? "warning" : "success"} variant="outlined" />
-                </Stack>
-                <Alert severity="info" sx={{ mb: 1.5 }}>
-                  Use non-production references such as <strong>vault://qa/investor</strong> or <strong>dataset://seeded-customer-01</strong>. QTXpert never stores raw passwords, tokens, or OTPs.
-                </Alert>
-                {globalInputRequirements.length > 0 && <Stack spacing={1.25}>
+              {globalInputRequirements.length > 0 && <Box id="execution-details" sx={{ mt: 2 }}>
+                <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>Details to add</Typography>
+                <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+                  Write the name of the account, data set or approval, such as <strong>qa-customer-01</strong>. Never write a password or a one-time code here.
+                </Typography>
+                <Stack spacing={1.25}>
                   {globalInputRequirements.map((requirement) => <TextField
                     key={requirement.key}
                     fullWidth
@@ -932,7 +955,7 @@ export default function TestExecutionPage() {
                       setInputDirty(true);
                       setPreflightSignature("");
                     }}
-                    placeholder={requirement.category === "authentication" ? "vault://qa/role-or-credential" : requirement.category === "test_data" ? "dataset://seeded/non-production" : "reference://..."}
+                    placeholder={requirement.category === "authentication" ? "For example: qa-customer-01" : requirement.category === "test_data" ? "For example: seeded-customer-01" : undefined}
                     helperText={`${requirement.description}${requirement.case_keys.length ? ` Affects ${requirement.case_keys.join(", ")}.` : ""}`}
                   />)}
                   <Box>
@@ -943,39 +966,109 @@ export default function TestExecutionPage() {
                       disabled={!inputDirty || saveInputs.isPending}
                       onClick={() => saveInputs.mutate()}
                     >
-                      {saveInputs.isPending ? "Saving…" : "Save inputs"}
+                      {saveInputs.isPending ? "Saving…" : "Save details"}
                     </Button>
                   </Box>
-                </Stack>}
-                {caseInputRequirements.length > 0 && <Stack spacing={0.8} sx={{ mt: globalInputRequirements.length ? 1.5 : 0 }}>
-                  <Typography variant="caption" sx={{ fontWeight: 800, textTransform: "uppercase", letterSpacing: ".04em" }}>Case actions</Typography>
-                  {caseInputRequirements.map((requirement) => {
-                    const caseToEdit = currentCases.find((item) => requirement.case_ids.includes(item.id));
-                    return <Stack key={requirement.key} direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }} sx={{ p: 1, borderRadius: 1.5, bgcolor: "background.paper" }}>
-                      <Box sx={{ flex: 1, minWidth: 0 }}>
-                        <Typography variant="body2" fontWeight={800}>{requirement.label} · {requirement.case_keys.join(", ") || "selected case"}</Typography>
-                        <Typography variant="caption" color="text.secondary">{requirement.description}</Typography>
-                      </Box>
-                      {caseToEdit && <Button size="small" variant="outlined" startIcon={<EditOutlinedIcon />} onClick={() => openCaseEditor(caseToEdit)}>Edit case</Button>}
-                    </Stack>;
-                  })}
-                </Stack>}
+                </Stack>
               </Box>}
               {saveInputs.isError && <Alert severity="error" sx={{ mt: 2 }}>{apiErrorMessage(saveInputs.error, "The setup references could not be saved.")}</Alert>}
-              {preflight.isSuccess && preflight.data && preflightSignature === targetSignature && <Alert severity="success" sx={{ mt: 2 }}>
-                Preflight completed: {preflight.data.ready_cases} case{preflight.data.ready_cases === 1 ? " is" : "s are"} ready. {(preflight.data.input_requirements ?? []).filter((item) => !item.provided).length} setup item{(preflight.data.input_requirements ?? []).filter((item) => !item.provided).length === 1 ? " remains" : "s remain"} unresolved.
-              </Alert>}
-              {targetKind !== "web" && <Alert severity="info" sx={{ mt: 2 }}>Mobile results, device metadata and captured evidence are saved with the run in Test reports. The selected APK/IPA remains reusable in the project repository.</Alert>}
               {uploadError && <Alert severity="error" sx={{ mt: 2 }}>{uploadError}</Alert>}
               {mobileAssets.isError && <Alert severity="warning" sx={{ mt: 2 }}>Stored mobile packages could not be loaded. You can retry the page or upload a new package.</Alert>}
-              {preflight.isError && <Alert severity="error" sx={{ mt: 2 }}>{apiErrorMessage(preflight.error, "The execution preflight failed.")}</Alert>}
-              {execute.isError && <Alert severity="error" sx={{ mt: 2 }}>{apiErrorMessage(execute.error, "The execution could not be queued.")}</Alert>}
-              {unprepared.length === 0 && currentPlan.blocked_cases === 0 && selectedAttention.length > 0 && <Alert severity="info" sx={{ mt: 2 }}>
-                The steps are prepared. Run preflight to check them and the Test Data against this target.
+              {preflight.isError && <Alert severity="error" sx={{ mt: 2 }} action={<Button size="small" color="inherit" onClick={() => preflight.mutate()}>Check again</Button>}>{apiErrorMessage(preflight.error, "The cases could not be checked.")}</Alert>}
+              {execute.isError && <Alert severity="error" sx={{ mt: 2 }}>{apiErrorMessage(execute.error, "The run could not start.")}</Alert>}
+            </CardContent>
+          </Card>
+
+          <Card variant="outlined" sx={{ mb: 2 }}>
+            <CardContent>
+              <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" spacing={2}>
+                <Box>
+                  <Typography variant="h6" sx={{ fontWeight: 800 }}>Cases in this plan</Typography>
+                  <Typography variant="body2" color="text.secondary">
+                    {currentPlan.selected_cases} of {currentPlan.total_cases} selected, from <strong>{currentPlan.source_title || "Test Design"}</strong>{currentPlan.source_created_at ? ` · ${new Date(currentPlan.source_created_at).toLocaleString()}` : ""}. Later changes in Test design do not change this plan.
+                  </Typography>
+                  {sourceRun?.source_document_analysis_id && <Chip size="small" label="Document Intelligence baseline" variant="outlined" clickable onClick={() => navigate("/documents")} sx={{ mt: 0.75 }} />}
+                </Box>
+                <Button onClick={() => setCasesOpen((open) => !open)} aria-expanded={casesOpen} sx={{ flexShrink: 0, alignSelf: { md: "flex-start" } }}>{casesOpen ? "Hide cases" : "See or change cases"}</Button>
+              </Stack>
+              <Collapse in={casesOpen} unmountOnExit>
+              <Divider sx={{ my: 2 }} />
+              <Stack direction={{ xs: "column", sm: "row" }} spacing={1.5} sx={{ mb: 2 }}>
+                <TextField size="small" label="Search cases" value={caseSearch} onChange={(event) => setCaseSearch(event.target.value)} />
+                <FormControl size="small" sx={{ minWidth: 180 }}>
+                  <InputLabel id="case-filter-label">Show</InputLabel>
+                  <Select labelId="case-filter-label" label="Show" value={caseFilter} onChange={(event) => setCaseFilter(event.target.value)}>
+                    <MenuItem value="all">All cases</MenuItem>
+                    <MenuItem value="selected">Selected cases</MenuItem>
+                    <MenuItem value="automation">Cases that can be automated</MenuItem>
+                    <MenuItem value="blocked">Needs attention</MenuItem>
+                  </Select>
+                </FormControl>
+                <Button size="small" onClick={() => {
+                  const next = { ...selection };
+                  currentCases.forEach((item) => { next[item.id] = item.is_automation_candidate; });
+                  setSelection(next);
+                  setSelectionDirty(true);
+                }}>Select all that can be automated</Button>
+                <Button size="small" onClick={() => { setSelection(Object.fromEntries(currentCases.map((item) => [item.id, false]))); setSelectionDirty(true); }}>Clear selection</Button>
+                <Box sx={{ flex: 1 }} />
+                {selectedManual.length > 0 && <Button variant="outlined" startIcon={<FactCheckOutlinedIcon />} disabled={selectionDirty} onClick={() => setRecordingManual(true)}>
+                  Record manual results
+                </Button>}
+                <Button variant="outlined" startIcon={<RuleOutlinedIcon />} disabled={saveSelection.isPending} onClick={() => saveSelection.mutate(undefined)}>
+                  {saveSelection.isPending ? "Saving…" : "Save selection"}
+                </Button>
+              </Stack>
+              {saveSelection.isError && <Alert severity="error" sx={{ mb: 2 }}>{apiErrorMessage(saveSelection.error, "The case selection could not be saved.")}</Alert>}
+              {selectionDirty && <Alert severity="info" sx={{ mb: 2 }}>You have unsaved case changes. Save the selection before you run.</Alert>}
+              {manualRun && <Alert severity="success" sx={{ mb: 2 }} onClose={() => setManualRun(null)} action={<Button color="inherit" size="small" onClick={() => navigate(`/reports?run=${manualRun.id}`)}>Open report</Button>}>
+                Saved {manualRun.total_tests} manual result{manualRun.total_tests === 1 ? "" : "s"}.
               </Alert>}
-              {(currentPlan.blocked_cases > 0 || (unprepared.length > 0 && selectedAttention.length > 0)) && <Alert severity="warning" sx={{ mt: 2 }}>
-                Resolve {selectedAttention.length || currentPlan.blocked_cases} selected case{(selectedAttention.length || currentPlan.blocked_cases) === 1 ? "" : "s"} above. Preflight will re-check conversions, runtime discovery, approval, and data before execution is enabled.
-              </Alert>}
+              <Stack spacing={1.25}>
+                {caseGroups.map(([group, items]) => <Box key={group}>
+                  <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.75 }}><Typography variant="subtitle2" sx={{ fontWeight: 800, textTransform: "capitalize" }}>{group.replace(/[_-]/g, " ")}</Typography><Chip size="small" label={`${items.length} ${items.length === 1 ? "case" : "cases"}`} /></Stack>
+                  <Stack spacing={0.8}>
+                    {items.map((item: ExecutionPlanCase) => {
+                      const selected = Boolean(selection[item.id]);
+                      const mode = modes[item.id] ?? item.execution_mode;
+                      return <Box key={item.id} sx={{ border: "1px solid", borderColor: selected ? "primary.main" : "divider", borderRadius: 2, p: 1.1, bgcolor: selected ? "action.selected" : "background.paper" }}>
+                        <Stack direction={{ xs: "column", md: "row" }} spacing={1.25} alignItems={{ md: "center" }}>
+                          <Checkbox checked={selected} onChange={(event) => { setSelection((previous) => ({ ...previous, [item.id]: event.target.checked })); setSelectionDirty(true); }} inputProps={{ "aria-label": `Select ${item.test_case_key}` }} />
+                          <Box sx={{ flex: 1, minWidth: 0 }}>
+                            <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+                              <Typography fontWeight={800}>{item.test_case_key}</Typography>
+                              <Chip size="small" label={item.test_type.replace(/_/g, " ")} />
+                              <Chip size="small" label={`Risk: ${item.risk_level}`} color={item.risk_level === "high" ? "error" : "default"} variant="outlined" />
+                              {item.is_automation_candidate && <Chip size="small" label="Can be automated" color="primary" variant="outlined" />}
+                            </Stack>
+                            <Typography variant="body2" sx={{ mt: 0.25 }}>{item.scenario}</Typography>
+                            {selected && item.blocker_reason && <Typography variant="caption" color="warning.main">{attention.find((group) => group.case_ids.includes(item.id))?.title ?? item.blocker_reason}</Typography>}
+                          </Box>
+                          {selected && <FormControl size="small" sx={{ minWidth: 145 }}>
+                            <InputLabel id={`mode-${item.id}`}>Mode</InputLabel>
+                            <Select labelId={`mode-${item.id}`} label="Mode" value={mode} onChange={(event) => { setModes((previous) => ({ ...previous, [item.id]: event.target.value as "automated" | "manual" })); setSelectionDirty(true); }}>
+                              <MenuItem value="automated">Automated</MenuItem>
+                              <MenuItem value="manual">Manual review</MenuItem>
+                            </Select>
+                          </FormControl>}
+                          <Chip size="small" label={selected ? READINESS_LABELS[item.readiness] ?? item.readiness : "Not selected"} color={selected ? readinessColor(item.readiness) : "default"} variant="outlined" />
+                          {selected && <Button
+                            size="small"
+                            variant="text"
+                            startIcon={<EditOutlinedIcon />}
+                            onClick={() => openCaseEditor(item)}
+                            sx={{ whiteSpace: "nowrap" }}
+                          >
+                            Edit
+                          </Button>}
+                        </Stack>
+                      </Box>;
+                    })}
+                  </Stack>
+                </Box>)}
+                {!caseGroups.length && <Alert severity="info">No imported cases match this filter.</Alert>}
+              </Stack>
+              </Collapse>
             </CardContent>
           </Card>
         </>
@@ -1019,7 +1112,7 @@ export default function TestExecutionPage() {
             </Box>)}
           </Stack>
           {runs.isLoading && <LinearProgress sx={{ mt: 1.5 }} />}
-          {!runs.isLoading && !filteredExecutionRuns.length && planRuns.length === 0 && <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1 }}>Runs will appear here after a successful preflight and execution.</Typography>}
+          {!runs.isLoading && !filteredExecutionRuns.length && planRuns.length === 0 && <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1 }}>Runs appear here after you start one.</Typography>}
         </CardContent>
       </Card>
       {recordingManual && currentPlan && <ManualResultsDialog
@@ -1030,10 +1123,10 @@ export default function TestExecutionPage() {
         onSaved={(run) => { setRecordingManual(false); setManualRun(run); }}
       />}
       <Dialog open={Boolean(caseEditor)} onClose={() => { if (!saveSelection.isPending) setCaseEditor(null); }} fullWidth maxWidth="md">
-        <DialogTitle>Edit case for execution</DialogTitle>
+        <DialogTitle>Edit case</DialogTitle>
         <DialogContent dividers>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-            Convert the generated journey into explicit safe commands. One command per line; unsupported prose is blocked instead of guessed.
+            Write one step on each line. To let QTXpert write the steps from what Autopilot saw in the app, close this and choose Prepare the steps.
           </Typography>
           <Stack spacing={2}>
             <TextField
@@ -1041,10 +1134,10 @@ export default function TestExecutionPage() {
               fullWidth
               multiline
               minRows={5}
-              label={caseEditor?.automation.trim() ? "Human-readable steps" : "Automation steps"}
+              label="Steps"
               value={caseEditor?.steps ?? ""}
               onChange={(event) => setCaseEditor((previous) => previous ? { ...previous, steps: event.target.value } : previous)}
-              helperText={caseEditor?.automation.trim() ? "Execution uses the authored automation below." : "Web supports navigate, click, fill, and assert-text. Mobile also supports launch, tap, back, and assert-visible."}
+              helperText={caseEditor?.automation.trim() ? "This case runs its prepared steps. Changes here are for people who read it." : undefined}
             />
             <TextField
               fullWidth
@@ -1054,11 +1147,17 @@ export default function TestExecutionPage() {
               value={caseEditor?.expectedResult ?? ""}
               onChange={(event) => setCaseEditor((previous) => previous ? { ...previous, expectedResult: event.target.value } : previous)}
             />
+            <Box component="details" sx={{ "& summary": { cursor: "pointer", typography: "body2", color: "text.secondary" } }}>
+            <summary>Advanced: test data and prepared steps</summary>
+            <Stack spacing={2} sx={{ mt: 2 }}>
+            <Typography variant="caption" color="text.secondary">
+              Steps that run without preparing: navigate, click, fill and assert-text on a website; also launch, tap, back and assert-visible on a phone.
+            </Typography>
             <TextField
               fullWidth
               multiline
               minRows={3}
-              label="Synthetic test data JSON (optional)"
+              label="Test data (JSON, optional)"
               value={caseEditor?.testData ?? ""}
               onChange={(event) => setCaseEditor((previous) => previous ? { ...previous, testData: event.target.value } : previous)}
               placeholder={'{\n  "account_reference": "qa-customer-01"\n}'}
@@ -1066,18 +1165,20 @@ export default function TestExecutionPage() {
             />
             <TextField
               fullWidth multiline minRows={3}
-              label="Authored automation JSON"
+              label="Prepared steps (JSON)"
               value={caseEditor?.automation ?? ""}
               onChange={(event) => setCaseEditor((previous) => previous ? { ...previous, automation: event.target.value } : previous)}
               helperText="Use target_kind and structured steps. Fill steps reference saved Test Data by input_key."
             />
+            </Stack>
+            </Box>
             {caseEditorError && <Alert severity="error">{caseEditorError}</Alert>}
           </Stack>
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setCaseEditor(null)} disabled={saveSelection.isPending}>Cancel</Button>
           <Button variant="contained" startIcon={<SaveOutlinedIcon />} onClick={saveCaseEditor} disabled={saveSelection.isPending}>
-            {saveSelection.isPending ? "Saving…" : "Save and recheck"}
+            {saveSelection.isPending ? "Saving…" : "Save"}
           </Button>
         </DialogActions>
       </Dialog>

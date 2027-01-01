@@ -199,7 +199,7 @@ export default function RepositoryDocumentsPicker({
           </Box>
           <Stack direction="row" spacing={1} alignItems="center">
             {selectedIds.length > 0 && <Chip size="small" color="primary" variant="outlined" label={`${selectedIds.length} selected`} />}
-            {onOpenRepository && <Button size="small" startIcon={<FolderOutlinedIcon />} onClick={onOpenRepository}>Open repository</Button>}
+            {onOpenRepository && <Button size="small" startIcon={<FolderOutlinedIcon />} onClick={onOpenRepository}>Open Files</Button>}
             {allowUpload && <Button component="label" size="small" variant="outlined" startIcon={uploadMutation.isPending ? <CircularProgress size={14} /> : <CloudUploadOutlinedIcon />} disabled={uploadMutation.isPending}>
               Add document
               <input hidden multiple type="file" accept={DOCUMENT_ACCEPT} onChange={handleInput} />

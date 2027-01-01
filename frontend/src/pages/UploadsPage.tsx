@@ -32,11 +32,7 @@ import { repositoryAssetExtension } from "@/components/repositoryAssets";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
 import PageHeader from "@/components/PageHeader";
 
-export type RepositoryMode = "test_data" | "documents";
-
-interface UploadsPageProps {
-  mode?: RepositoryMode;
-}
+type UploadKind = "test_data" | "document";
 
 type SavedAutopilotInput = {
   id: string;
@@ -87,6 +83,19 @@ function isDocumentRepositoryAsset(asset: UploadedAsset) {
   return isReusableProjectDocument(asset) || isMobileBuild(asset);
 }
 
+function isTestData(asset: UploadedAsset) {
+  const category = String(asset.category || "").trim().toLowerCase();
+  const source = String(asset.source_module || "").trim().toLowerCase();
+  return category === "test_data" || source === "test_data";
+}
+
+const TYPE_FILTERS: Record<string, { label: string; matches: (asset: UploadedAsset) => boolean }> = {
+  all: { label: "All files", matches: () => true },
+  document: { label: "Documents", matches: (asset) => !isTestData(asset) && isReusableProjectDocument(asset) },
+  app: { label: "App files", matches: isMobileBuild },
+  test_data: { label: "Test data", matches: isTestData },
+};
+
 function errorMessage(reason: unknown, fallback: string) {
   const candidate = reason as { response?: { data?: { detail?: unknown } }; message?: unknown };
   if (typeof candidate?.response?.data?.detail === "string") return candidate.response.data.detail;
@@ -99,40 +108,36 @@ function formatDate(value: string) {
   return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString();
 }
 
-export default function UploadsPage({ mode = "test_data" }: UploadsPageProps) {
-  const isDocumentRepository = mode === "documents";
+/** Every file of the project in one list: documents, app files and test data. */
+export default function UploadsPage() {
   const queryClient = useQueryClient();
   const { selectedProjectId, selectedProject } = useSelectedProject();
   const [category, setCategory] = useState("all");
   const [error, setError] = useState("");
 
   const uploadsQuery = useQuery({
-    queryKey: ["uploads", selectedProjectId, isDocumentRepository ? "repository-documents" : "test-data"],
+    queryKey: ["uploads", selectedProjectId, "repository"],
     queryFn: () => uploadsApi.list({
       project_id: selectedProjectId,
-      include_autopilot_usage: !isDocumentRepository,
-      // Fetch metadata for the active project; each view applies its own
-      // category/source boundary so legacy test-data uploads remain visible
-      // after the repository split.
+      include_autopilot_usage: true,
     }).then((response) => response.data),
     enabled: Boolean(selectedProjectId),
   });
   const savedInputs = useQuery({
     queryKey: ["autopilot-test-data", selectedProjectId],
     queryFn: () => apiClient.get<SavedAutopilotInput[]>("/autopilot/test-data").then((response) => response.data),
-    enabled: !isDocumentRepository && Boolean(selectedProjectId),
+    enabled: Boolean(selectedProjectId),
   });
 
   const uploadMutation = useMutation({
-    mutationFn: (file: File) => {
+    mutationFn: ({ file, kind }: { file: File; kind: UploadKind }) => {
       const extension = file.name.split(".").pop()?.toLowerCase() || "";
       return uploadsApi.upload(file, {
         projectId: selectedProjectId,
-        sourceModule: isDocumentRepository ? "repository_documents" : "test_data",
-        // Documents are explicitly classified so spreadsheets and markup do
-        // not silently land in the separate test-data repository. App builds
-        // keep their APK/IPA category for Autopilot and Test Execution.
-        category: isDocumentRepository ? (MOBILE_EXTENSIONS.has(extension) ? undefined : "document") : "test_data",
+        sourceModule: kind === "document" ? "repository_documents" : "test_data",
+        // A spreadsheet can be a document or test data, so the person says which.
+        // App files keep their own category for Autopilot and Test execution.
+        category: kind === "document" ? (MOBILE_EXTENSIONS.has(extension) ? undefined : "document") : "test_data",
       });
     },
     onSuccess: async () => {
@@ -154,48 +159,29 @@ export default function UploadsPage({ mode = "test_data" }: UploadsPageProps) {
     onError: (reason) => setError(errorMessage(reason, "Delete failed")),
   });
 
-  const rows = useMemo(() => {
-    const assets = (uploadsQuery.data ?? []).filter((asset) => {
-      if (isDocumentRepository) return isDocumentRepositoryAsset(asset);
-      const source = String(asset.source_module || "").trim().toLowerCase();
-      const assetCategory = String(asset.category || "").trim().toLowerCase();
-      return !isExecutionEvidence(asset) && (
-        assetCategory === "test_data" || source === "test_data" || asset.used_by_autopilot
-      );
-    });
-    if (category === "all") return assets;
-    if (isDocumentRepository && category === "document") return assets.filter(isReusableProjectDocument);
-    return assets.filter((asset) => {
-      const normalizedCategory = String(asset.category || "").trim().toLowerCase();
-      return normalizedCategory === category || (category === "apk" || category === "ipa") && repositoryAssetExtension(asset) === category;
-    });
-  }, [category, isDocumentRepository, uploadsQuery.data]);
-
-  const summary = useMemo(() => ({
-    files: rows.length,
-    documents: rows.filter(isReusableProjectDocument).length,
-    mobile: rows.filter(isMobileBuild).length,
-    bytes: rows.reduce((total, item) => total + item.size_bytes, 0),
-  }), [rows]);
+  const files = useMemo(() => (uploadsQuery.data ?? []).filter((asset) => (
+    !isExecutionEvidence(asset) && (isDocumentRepositoryAsset(asset) || isTestData(asset) || asset.used_by_autopilot)
+  )), [uploadsQuery.data]);
+  const rows = files.filter(TYPE_FILTERS[category].matches);
 
   if (!selectedProjectId) return <Alert severity="info">Create or select a project from the top bar.</Alert>;
 
-  const uploadFiles = (event: ChangeEvent<HTMLInputElement>) => {
+  const uploadFiles = (event: ChangeEvent<HTMLInputElement>, kind: UploadKind) => {
     const incoming = Array.from(event.target.files ?? []);
-    const acceptedExtensions = isDocumentRepository ? new Set([...DOCUMENT_EXTENSIONS, ...MOBILE_EXTENSIONS]) : TEST_DATA_EXTENSIONS;
+    const acceptedExtensions = kind === "document" ? new Set([...DOCUMENT_EXTENSIONS, ...MOBILE_EXTENSIONS]) : TEST_DATA_EXTENSIONS;
     const valid = incoming.filter((file) => acceptedExtensions.has(file.name.split(".").pop()?.toLowerCase() || ""));
     const invalid = incoming.filter((file) => !valid.includes(file));
     const oversized = valid.filter((file) => {
       const extension = file.name.split(".").pop()?.toLowerCase() || "";
-      const maxMb = isDocumentRepository && MOBILE_EXTENSIONS.has(extension) ? MOBILE_PACKAGE_MAX_UPLOAD_MB : DOCUMENT_MAX_UPLOAD_MB;
+      const maxMb = MOBILE_EXTENSIONS.has(extension) ? MOBILE_PACKAGE_MAX_UPLOAD_MB : DOCUMENT_MAX_UPLOAD_MB;
       return file.size > maxMb * 1024 * 1024;
     });
     const allowed = valid.filter((file) => !oversized.includes(file));
     const messages: string[] = [];
-    if (invalid.length) messages.push(`Skipped ${invalid.map((file) => file.name).join(", ")}. Unsupported file type for this repository.`);
-    if (oversized.length) messages.push(`Skipped ${oversized.map((file) => file.name).join(", ")}. Documents allow ${DOCUMENT_MAX_UPLOAD_MB} MB; APK/IPA packages allow ${MOBILE_PACKAGE_MAX_UPLOAD_MB} MB.`);
+    if (invalid.length) messages.push(`Skipped ${invalid.map((file) => file.name).join(", ")}. This type of file cannot be added here.`);
+    if (oversized.length) messages.push(`Skipped ${oversized.map((file) => file.name).join(", ")}. Documents allow ${DOCUMENT_MAX_UPLOAD_MB} MB; app files allow ${MOBILE_PACKAGE_MAX_UPLOAD_MB} MB.`);
     setError(messages.join(" "));
-    allowed.forEach((file) => uploadMutation.mutate(file));
+    allowed.forEach((file) => uploadMutation.mutate({ file, kind }));
     event.target.value = "";
   };
 
@@ -215,116 +201,62 @@ export default function UploadsPage({ mode = "test_data" }: UploadsPageProps) {
     }
   };
 
-  const title = isDocumentRepository ? "Document repository" : "Test data repository";
-  const description = isDocumentRepository
-    ? "Reusable requirements, contracts, plans and mobile builds for this project. Upload once, then attach the same asset from Autopilot, Document Intelligence or Test Design."
-    : "Saved Autopilot inputs, test fixtures, and files used by Autopilot.";
-
   return (
-    <Stack spacing={1.5} className={isDocumentRepository ? "qtxpert-documents-repository" : "qtxpert-test-data"}>
+    <Stack spacing={1.5} className="qtxpert-documents-repository">
       <PageHeader
-        title={title}
-        description={`${description} Files belong to ${selectedProject?.name || "the active project"} only.`}
-        actions={<Button component="label" variant="contained" startIcon={<CloudUploadOutlinedIcon />} disabled={uploadMutation.isPending}>
-          Add {isDocumentRepository ? "documents or app builds" : "test data"}
-          <input hidden multiple type="file" accept={isDocumentRepository ? DOCUMENT_ACCEPT : TEST_DATA_ACCEPT} onChange={uploadFiles} />
-        </Button>}
+        title="Files"
+        description={`Documents, app files and test data for ${selectedProject?.name || "the active project"}. Add a file once, then use it on every page.`}
+        actions={<Stack direction={{ xs: "column", sm: "row" }} spacing={1}>
+          <Button component="label" variant="outlined" startIcon={<CloudUploadOutlinedIcon />} disabled={uploadMutation.isPending}>
+            Add test data
+            <input hidden multiple type="file" accept={TEST_DATA_ACCEPT} onChange={(event) => uploadFiles(event, "test_data")} />
+          </Button>
+          <Button component="label" variant="contained" startIcon={<CloudUploadOutlinedIcon />} disabled={uploadMutation.isPending}>
+            Add documents or apps
+            <input hidden multiple type="file" accept={DOCUMENT_ACCEPT} onChange={(event) => uploadFiles(event, "document")} />
+          </Button>
+        </Stack>}
       />
 
       {error && <Alert severity="error" onClose={() => setError("")}>{error}</Alert>}
-      <Alert severity="info">
-        {isDocumentRepository
-          ? "This is the single source of truth for reusable documents and app builds. Analysis and Test Design read the stored asset; execution evidence remains with Test reports."
-          : "Autopilot uploads can be reused from this project's repository."}
-      </Alert>
       {(uploadMutation.isPending || uploadsQuery.isLoading) && <LinearProgress />}
-
-      {!isDocumentRepository && (
-        <Card variant="outlined">
-          <CardContent>
-            <Typography variant="h6" fontWeight={800}>Saved Autopilot inputs</Typography>
-            <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-              Values are encrypted. Autopilot reuses the last sign-in for the matching app by default.
-            </Typography>
-            {savedInputs.isLoading && <LinearProgress aria-label="Loading saved inputs" />}
-            {savedInputs.isError && <Alert severity="error">Saved Autopilot inputs could not be loaded.</Alert>}
-            {savedInputs.data?.length === 0 && <Typography variant="body2">No saved Autopilot inputs in this project.</Typography>}
-            {!!savedInputs.data?.length && (
-              <TableContainer>
-                <Table size="small" aria-label="Saved Autopilot inputs">
-                  <TableHead><TableRow><TableCell>Input</TableCell><TableCell>Application</TableCell><TableCell>Saved</TableCell></TableRow></TableHead>
-                  <TableBody>
-                    {savedInputs.data.map((item) => (
-                      <TableRow key={item.id}>
-                        <TableCell><Typography variant="body2">{item.label}</Typography>
-                          <Typography variant="caption" color="text.secondary">{item.category === "credential" ? "Sign-in input" : "Test data"}</Typography>
-                        </TableCell>
-                        <TableCell>{item.application}</TableCell>
-                        <TableCell>{formatDate(item.updated_at)}</TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              </TableContainer>
-            )}
-          </CardContent>
-        </Card>
-      )}
-
-      <Stack direction={{ xs: "column", md: "row" }} spacing={2}>
-        {[
-          [isDocumentRepository ? "Repository files" : "Test data files", summary.files],
-          [isDocumentRepository ? "Documents" : "App builds", isDocumentRepository ? summary.documents : summary.mobile],
-          [isDocumentRepository ? "Mobile builds" : "Stored size", isDocumentRepository ? summary.mobile : formatBytes(summary.bytes)],
-          ...(isDocumentRepository ? [["Stored size", formatBytes(summary.bytes)] as [string, string]] : []),
-        ].map(([label, value]) => (
-          <Card key={String(label)} variant="outlined" sx={{ minWidth: 170, flex: 1 }}>
-            <CardContent><Typography variant="caption" color="text.secondary">{label}</Typography><Typography variant="h5" fontWeight={800}>{value}</Typography></CardContent>
-          </Card>
-        ))}
-      </Stack>
 
       <Card variant="outlined">
         <CardContent>
           <Stack direction={{ xs: "column", sm: "row" }} justifyContent="space-between" gap={2} alignItems={{ sm: "center" }}>
             <Box>
-              <Typography variant="h6" fontWeight={800}>Project {isDocumentRepository ? "documents and builds" : "test data"}</Typography>
-              <Typography variant="body2" color="text.secondary">Every stored asset has a stable ID, checksum, source, storage backend, size and upload history.</Typography>
+              <Typography variant="h6" fontWeight={800}>{rows.length} {rows.length === 1 ? "file" : "files"}</Typography>
+              <Typography variant="body2" color="text.secondary">{formatBytes(rows.reduce((total, item) => total + item.size_bytes, 0))} in total</Typography>
             </Box>
             <FormControl size="small" sx={{ minWidth: 190 }}>
               <InputLabel>Type</InputLabel>
               <Select value={category} label="Type" onChange={(event) => setCategory(event.target.value)}>
-                <MenuItem value="all">All {isDocumentRepository ? "repository files" : "test data"}</MenuItem>
-                {isDocumentRepository ? <>
-                  <MenuItem value="document">Documents</MenuItem>
-                  <MenuItem value="apk">Android APKs</MenuItem>
-                  <MenuItem value="ipa">iOS IPAs</MenuItem>
-                </> : <MenuItem value="test_data">Test data</MenuItem>}
+                {Object.entries(TYPE_FILTERS).map(([value, filter]) => <MenuItem key={value} value={value}>
+                  {filter.label} ({files.filter(filter.matches).length})
+                </MenuItem>)}
               </Select>
             </FormControl>
           </Stack>
 
-          {uploadsQuery.isError && <Alert severity="error" sx={{ mt: 2 }}>Unable to load this project's repository.</Alert>}
+          {uploadsQuery.isError && <Alert severity="error" sx={{ mt: 2 }}>The files of this project could not be loaded.</Alert>}
           {uploadsQuery.isError && !rows.length ? null : !uploadsQuery.isLoading && rows.length === 0 ? (
             <Box sx={{ py: 7, textAlign: "center" }}>
               <FolderOutlinedIcon sx={{ fontSize: 48, color: "text.disabled", mb: 1 }} />
-              <Typography fontWeight={700}>No {isDocumentRepository ? "documents or app builds" : "test data files"} in this project yet</Typography>
-              <Typography variant="body2" color="text.secondary">Use Add files above. Stored assets can be reused by the relevant QTXpert modules.</Typography>
+              <Typography fontWeight={700}>{category === "all" ? "No files in this project yet" : "No files of this type"}</Typography>
+              <Typography variant="body2" color="text.secondary">Add one with the buttons above.</Typography>
             </Box>
           ) : (
             <TableContainer sx={{ mt: 2 }}>
               <Table size="small" stickyHeader>
-                <TableHead><TableRow><TableCell>File</TableCell><TableCell>Type</TableCell><TableCell>Source</TableCell><TableCell>Size</TableCell><TableCell>Uploaded</TableCell><TableCell>Updated</TableCell><TableCell>Storage</TableCell><TableCell>Status</TableCell><TableCell align="right">Actions</TableCell></TableRow></TableHead>
+                <TableHead><TableRow><TableCell>File</TableCell><TableCell>Type</TableCell><TableCell>Added from</TableCell><TableCell>Size</TableCell><TableCell>Uploaded</TableCell><TableCell>Status</TableCell><TableCell align="right">Actions</TableCell></TableRow></TableHead>
                 <TableBody>
                   {rows.map((asset) => (
                     <TableRow key={asset.id} hover>
-                      <TableCell sx={{ maxWidth: 330 }}><Typography variant="body2" fontWeight={700} noWrap>{asset.filename}</Typography><Typography variant="caption" color="text.secondary" sx={{ fontFamily: "monospace" }}>{asset.extension.toUpperCase()} · SHA {asset.sha256.slice(0, 12)}…</Typography></TableCell>
-                      <TableCell><Chip size="small" variant="outlined" label={categoryLabel(asset.category)} /></TableCell>
+                      <TableCell sx={{ maxWidth: 330 }}><Typography variant="body2" fontWeight={700} noWrap>{asset.filename}</Typography></TableCell>
+                      <TableCell><Chip size="small" variant="outlined" label={isMobileBuild(asset) ? "App file" : isTestData(asset) ? "Test data" : categoryLabel(asset.category)} /></TableCell>
                       <TableCell><Chip size="small" variant="outlined" label={categoryLabel(asset.source_module)} /></TableCell>
                       <TableCell>{formatBytes(asset.size_bytes)}</TableCell>
                       <TableCell sx={{ whiteSpace: "nowrap" }}>{formatDate(asset.created_at)}</TableCell>
-                      <TableCell sx={{ whiteSpace: "nowrap" }}>{formatDate(asset.updated_at)}</TableCell>
-                      <TableCell><Chip size="small" label={categoryLabel(asset.storage_backend)} /></TableCell>
                       <TableCell><Chip size="small" color={asset.status === "ready" ? "success" : "warning"} variant="outlined" label={categoryLabel(asset.status)} /></TableCell>
                       <TableCell align="right" sx={{ whiteSpace: "nowrap" }}><Button size="small" startIcon={<DownloadOutlinedIcon />} onClick={() => download(asset)}>Download</Button><Button size="small" color="error" startIcon={<DeleteOutlineOutlinedIcon />} disabled={deleteMutation.isPending} onClick={() => { if (window.confirm(`Delete ${asset.filename} from ${selectedProject?.name || "this project"}?`)) deleteMutation.mutate(asset.id); }}>Delete</Button></TableCell>
                     </TableRow>
@@ -335,10 +267,36 @@ export default function UploadsPage({ mode = "test_data" }: UploadsPageProps) {
           )}
         </CardContent>
       </Card>
+
+      <Card variant="outlined">
+        <CardContent>
+          <Typography variant="h6" fontWeight={800}>Saved sign-ins and values</Typography>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+            Values are encrypted. Autopilot reuses the last sign-in for the matching app by default.
+          </Typography>
+          {savedInputs.isLoading && <LinearProgress aria-label="Loading saved inputs" />}
+          {savedInputs.isError && <Alert severity="error">Saved sign-ins and values could not be loaded.</Alert>}
+          {savedInputs.data?.length === 0 && <Typography variant="body2">Nothing saved yet. Values that you enter in Autopilot appear here.</Typography>}
+          {!!savedInputs.data?.length && (
+            <TableContainer>
+              <Table size="small" aria-label="Saved sign-ins and values">
+                <TableHead><TableRow><TableCell>Input</TableCell><TableCell>Application</TableCell><TableCell>Saved</TableCell></TableRow></TableHead>
+                <TableBody>
+                  {savedInputs.data.map((item) => (
+                    <TableRow key={item.id}>
+                      <TableCell><Typography variant="body2">{item.label}</Typography>
+                        <Typography variant="caption" color="text.secondary">{item.category === "credential" ? "Sign-in input" : "Test data"}</Typography>
+                      </TableCell>
+                      <TableCell>{item.application}</TableCell>
+                      <TableCell>{formatDate(item.updated_at)}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          )}
+        </CardContent>
+      </Card>
     </Stack>
   );
-}
-
-export function DocumentsRepositoryPage() {
-  return <UploadsPage mode="documents" />;
 }

@@ -46,7 +46,7 @@ import { useSelectedProject } from "@/hooks/useSelectedProject";
 import { useAuth } from "@/contexts/AuthContext";
 import { PROJECT_CREATE_EVENT } from "@/components/ProjectSelector";
 import { usePhoneName } from "@/hooks/useLaptops";
-import { passPercent, runOutcome, runPath } from "@/utils/runs";
+import { isRunActive, passPercent, runOutcome, runPath, type CaseOutcome } from "@/utils/runs";
 import type { AutopilotDashboardSummary, DashboardRun, DocumentAnalysisRun } from "@/types/domain";
 
 type MetricKey =
@@ -107,13 +107,6 @@ const metricIcons: Record<MetricKey, ReactNode> = {
   test_cases: <CheckCircleOutlineOutlinedIcon />,
   attention_areas: <WarningAmberOutlinedIcon />,
   pass_rate: <CheckCircleOutlineOutlinedIcon />,
-};
-
-const metricRoutes: Record<MetricKey, string> = {
-  active_work: "/autopilot",
-  test_cases: "/design",
-  attention_areas: "/reports",
-  pass_rate: "/reports",
 };
 
 const widgetDefinitions: Array<{ key: WidgetKey; label: string; description: string }> = [
@@ -262,20 +255,20 @@ export default function DashboardPage() {
     if (!data) return [];
     const failedTests = data.latest_run?.failed ?? 0;
     const blockedTests = data.latest_run?.blocked ?? 0;
-    const latestRunPath = data.latest_run ? runPath(data.latest_run) : "/reports";
+    const latestRunPath = (outcome: CaseOutcome) => data.latest_run ? runPath(data.latest_run, outcome) : "/reports";
     const awaitingAutomation = Math.max(data.test_cases - data.automation_candidates, 0);
     const items: ActionItem[] = [];
     if (data.open_defects > 0) {
       items.push({ key: "open-defects", count: data.open_defects, title: "Open defects", detail: "Review and triage the recorded defects.", route: "/reports" });
     }
     if (failedTests > 0) {
-      items.push({ key: "failed-tests", count: failedTests, title: "Failed in the latest run", detail: "Open the run and review its failed cases.", route: latestRunPath });
+      items.push({ key: "failed-tests", count: failedTests, title: "Failed in the latest run", detail: "Open the run and review its failed cases.", route: latestRunPath("failed") });
     }
     if (blockedTests > 0) {
-      items.push({ key: "blocked-tests", count: blockedTests, title: "Blocked in the latest run", detail: "Open the run to see what blocked these cases.", route: latestRunPath });
+      items.push({ key: "blocked-tests", count: blockedTests, title: "Blocked in the latest run", detail: "Open the run to see what blocked these cases.", route: latestRunPath("blocked") });
     }
     if (awaitingAutomation > 0) {
-      items.push({ key: "automation", count: awaitingAutomation, title: "Tests awaiting automation", detail: "Select cases and decide how they should run.", route: "/execution" });
+      items.push({ key: "automation", count: awaitingAutomation, title: "Cases to run by hand", detail: "A person runs these cases and records the results in Test execution.", route: "/execution" });
     }
     if (autopilotActivity.waiting_for_input_jobs > 0) {
       items.push({ key: "autopilot-inputs", count: autopilotActivity.waiting_for_input_jobs, title: "Autopilot inputs awaiting review", detail: "Review the checkpoint inputs before dependent checks continue.", route: "/autopilot" });
@@ -304,6 +297,15 @@ export default function DashboardPage() {
     attention_areas: "To triage",
     pass_rate: latestRun ? `${latestRun.passed} of ${latestRun.total} in latest run` : "No results yet",
   };
+  const activeRun = data?.recent_activity.find(isRunActive);
+  const metricRoutes: Record<MetricKey, string> = {
+    active_work: activeRun ? runPath(activeRun) : "/autopilot",
+    test_cases: "/design",
+    attention_areas: "/reports",
+    pass_rate: latestRun ? runPath(latestRun) : "/reports",
+  };
+  // Oldest first, so that the newest result is at the end.
+  const trend = (data?.recent_activity ?? []).filter((run) => run.total > 0 && !isRunActive(run)).slice(0, 5).reverse();
   const latestAutopilotRun = data?.recent_activity.find((run) => run.source === "autopilot" && run.total > 0);
   const autopilotCases = latestAutopilotRun?.total ?? autopilotActivity.selected_tests;
   const autopilotChecked = latestAutopilotRun
@@ -429,7 +431,6 @@ export default function DashboardPage() {
 
   const greeting = new Date().getHours() < 12 ? "morning" : new Date().getHours() < 18 ? "afternoon" : "evening";
   const firstName = user?.full_name.trim().split(/\s+/)[0] || "there";
-  const automationReady = data?.test_cases ? progressValue(data.automation_candidates, data.test_cases) : null;
 
   return (
     <Box
@@ -627,16 +628,20 @@ export default function DashboardPage() {
                     </Box>
                   </Box>
                   <Stack spacing={0.45} sx={{ minWidth: 0, flex: 1 }}>
-                    {[
-                      { label: "Passed", count: latestRun?.passed ?? "—", color: "success.main" },
-                      { label: "Failed", count: latestRun?.failed ?? "—", color: "error.main" },
-                      { label: "Blocked", count: latestRun?.blocked ?? "—", color: "warning.main" },
-                      { label: "Not run", count: latestRun?.not_run ?? "—", color: "text.secondary" },
-                    ].map((item) => (
-                      <Stack key={item.label} direction="row" justifyContent="space-between" alignItems="center" spacing={0.5}>
+                    {([
+                      { label: "Passed", count: latestRun?.passed, color: "success.main", outcome: "passed" },
+                      { label: "Failed", count: latestRun?.failed, color: "error.main", outcome: "failed" },
+                      { label: "Blocked", count: latestRun?.blocked, color: "warning.main", outcome: "blocked" },
+                      { label: "Not run", count: latestRun?.not_run, color: "text.secondary", outcome: undefined },
+                    ] as const).map((item) => (
+                      <Box
+                        key={item.label}
+                        {...(latestRun ? { component: RouterLink, to: runPath(latestRun, item.outcome), "aria-label": `${item.label}: ${item.count}. Open these cases` } : {})}
+                        sx={{ display: "flex", justifyContent: "space-between", gap: 0.5, px: 0.5, borderRadius: 1, color: "inherit", textDecoration: "none", ...(latestRun && { "&:hover": { bgcolor: "action.hover" } }) }}
+                      >
                         <Typography variant="caption" color="text.secondary" noWrap>{item.label}</Typography>
-                        <Typography variant="caption" fontWeight={800} color={item.color}>{item.count}</Typography>
-                      </Stack>
+                        <Typography variant="caption" fontWeight={800} color={item.color}>{item.count ?? "—"}</Typography>
+                      </Box>
                     ))}
                   </Stack>
                 </Stack>
@@ -650,37 +655,14 @@ export default function DashboardPage() {
               <CardContent sx={{ p: 1.25, "&:last-child": { pb: 1.25 } }}>
                 <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={0.6}>
                   <Stack direction="row" spacing={0.45} alignItems="center">
-                    <Typography variant="subtitle2" fontWeight={800}>Automation readiness</Typography>
-                    <Tooltip title="Share of designed test cases currently marked as automation candidates—not application coverage."><InfoOutlinedIcon fontSize="small" color="action" /></Tooltip>
+                    <Typography variant="subtitle2" fontWeight={800}>Progress over recent runs</Typography>
+                    <Tooltip title="How much of each run passed, failed, was blocked or did not run. The newest run is last. Open a run to see its cases."><InfoOutlinedIcon fontSize="small" color="action" /></Tooltip>
                   </Stack>
                   <AutoAwesomeOutlinedIcon color="primary" fontSize="small" />
                 </Stack>
-                <Stack direction="row" spacing={1.15} alignItems="center" sx={{ mt: 0.9 }}>
-                  <Box
-                    role="img"
-                    aria-label={automationReady === null ? "No test cases are available yet" : `${automationReady}% of designed cases are marked as automation candidates`}
-                    sx={{
-                      position: "relative",
-                      width: 58,
-                      height: 108,
-                      flexShrink: 0,
-                      overflow: "hidden",
-                      border: "1px solid var(--design-border-strong)",
-                      borderRadius: "30px 30px 22px 22px",
-                      background: "var(--design-surface-subtle)",
-                      boxShadow: "var(--design-card-shadow)",
-                    }}
-                  >
-                    <Box sx={{ position: "absolute", left: 4, right: 4, bottom: 4, height: `${automationReady ?? 0}%`, minHeight: automationReady ? 5 : 0, borderRadius: "0 0 22px 22px", background: "linear-gradient(180deg, var(--design-healthy-soft), var(--design-primary-soft-strong))", transition: "height 240ms ease" }} />
-                    <Box sx={{ position: "absolute", left: 7, right: 7, top: 3, height: 10, border: "1px solid var(--design-border)", borderRadius: "50%", boxShadow: "var(--design-card-shadow)" }} />
-                    <Box sx={{ position: "absolute", left: 8, right: 8, top: 18, bottom: 9, borderLeft: "1px solid var(--design-border)", borderRight: "1px solid var(--design-border)", borderRadius: "18px" }} />
-                  </Box>
-                  <Box sx={{ minWidth: 0 }}>
-                    <Typography variant="h4" fontWeight={800} color={automationReady === null ? "text.secondary" : "primary.main"} sx={{ lineHeight: 1 }}>{automationReady === null ? "—" : `${automationReady}%`}</Typography>
-                    <Typography variant="body2" fontWeight={800} sx={{ mt: 0.55 }}>{data?.test_cases ? `${data.automation_candidates} of ${data.test_cases} cases` : "No cases yet"}</Typography>
-                    <Typography variant="caption" color="text.secondary">marked as automation candidates</Typography>
-                  </Box>
-                </Stack>
+                {trend.length ? <Stack spacing={0.35} sx={{ mt: 0.9, minHeight: 104 }}>
+                  {trend.map((run) => <TrendRow key={run.run_id} run={run} />)}
+                </Stack> : <Typography variant="body2" color="text.secondary" sx={{ mt: 1.5, minHeight: 92 }}>No finished runs yet.</Typography>}
                 <Divider sx={{ my: 0.85 }} />
                 <Stack direction="row" justifyContent="space-between" spacing={1}>
                   <Typography variant="caption" color="text.secondary">Requirements</Typography>
@@ -880,6 +862,30 @@ export default function DashboardPage() {
         </DialogActions>
       </Dialog>
     </Box>
+  );
+}
+
+/** One run as a bar of its outcomes, in the colours of the Execution health card. */
+function TrendRow({ run }: { run: DashboardRun }) {
+  const parts = [
+    { label: "passed", count: run.passed, color: "success.main" },
+    { label: "failed", count: run.failed, color: "error.main" },
+    { label: "blocked", count: run.blocked, color: "warning.main" },
+    { label: "not run", count: run.not_run, color: "action.disabledBackground" },
+  ].filter((part) => part.count > 0);
+  const summary = parts.map((part) => `${part.count} ${part.label}`).join(", ");
+  const date = new Date(run.started_at).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+  return (
+    <Tooltip title={`${run.name}: ${summary}`}>
+      <Box component={RouterLink} to={runPath(run)} aria-label={`${run.name}, ${date}: ${summary}. Open the run`}
+        sx={{ display: "flex", alignItems: "center", gap: 0.8, px: 0.4, borderRadius: 1, color: "text.primary", textDecoration: "none", "&:hover": { bgcolor: "action.hover" } }}>
+        <Typography variant="caption" color="text.secondary" noWrap sx={{ width: 46, flexShrink: 0 }}>{date}</Typography>
+        <Box sx={{ display: "flex", gap: "2px", flex: 1, height: 10, borderRadius: 1, overflow: "hidden" }}>
+          {parts.map((part) => <Box key={part.label} sx={{ flexGrow: part.count, minWidth: 3, bgcolor: part.color }} />)}
+        </Box>
+        <Typography variant="caption" fontWeight={800} sx={{ width: 34, flexShrink: 0, textAlign: "right" }}>{passPercent(run)}%</Typography>
+      </Box>
+    </Tooltip>
   );
 }
 

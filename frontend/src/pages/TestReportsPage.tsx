@@ -7,6 +7,7 @@ import {
   Box,
   Button,
   Card,
+  CardActionArea,
   CardContent,
   Chip,
   Divider,
@@ -35,7 +36,7 @@ import LoadFailedAlert from "@/components/LoadFailedAlert";
 import PageHeader from "@/components/PageHeader";
 import DefectLogDialog, { DefectSubmission } from "@/components/DefectLogDialog";
 import { usePhoneName } from "@/hooks/useLaptops";
-import { executionOutcome, isRunActive, passPercent, runOutcome } from "@/utils/runs";
+import { caseOutcome, executionOutcome, isRunActive, passPercent, runOutcome, runPath } from "@/utils/runs";
 import type { ExecutionResult, ExecutionRun } from "@/types/domain";
 
 type PhoneName = ReturnType<typeof usePhoneName>;
@@ -242,7 +243,7 @@ export default function TestReportsPage() {
   const [runSearch, setRunSearch] = useState("");
   const [runFilter, setRunFilter] = useState<RunFilter>("all");
   const [resultSearch, setResultSearch] = useState("");
-  const [resultFilter, setResultFilter] = useState<ResultFilter>("all");
+  const [resultFilter, setResultFilter] = useState<ResultFilter>(caseOutcome(searchParams.get("outcome")));
   const [downloadError, setDownloadError] = useState("");
   const [defectTarget, setDefectTarget] = useState<{ run: ExecutionRun; result: ExecutionResult } | null>(null);
   const [defectError, setDefectError] = useState("");
@@ -395,15 +396,30 @@ export default function TestReportsPage() {
   const summaryPassed = summary.data?.passed_tests ?? 0;
   const summaryPassRate = summaryTotal > 0 ? Math.round(summaryPassed / summaryTotal * 100) : summary.data?.pass_rate ?? 0;
   const latestRun = summary.data?.latest_run;
-  const metricCards = selectedRun && selectedCounts && (runPicked || !latestRun)
-    ? [["Tests in run", selectedCounts.total, "Selected execution snapshot"], ["Pass rate", `${Math.round(selectedCounts.passed / Math.max(selectedCounts.total, 1) * 100)}%`, "Passed ÷ total tests"], ["Failed", selectedCounts.failed, "Needs triage"], ["No clear result", selectedCounts.blocked + selectedCounts.pending + selectedCounts.skipped, "Blocked, skipped or pending"]]
+  // Each total opens the cases behind it.
+  const showResults = (filter: ResultFilter) => {
+    setResultFilter(filter);
+    document.getElementById("report-results")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+  const metricCards: Array<[string, string | number, string, (() => void)?]> = selectedRun && selectedCounts && (runPicked || !latestRun)
+    ? [
+      ["Tests in run", selectedCounts.total, "In the run below", () => showResults("all")],
+      ["Pass rate", `${Math.round(selectedCounts.passed / Math.max(selectedCounts.total, 1) * 100)}%`, `${selectedCounts.passed} passed ÷ ${selectedCounts.total} tests`, () => showResults("passed")],
+      ["Failed", selectedCounts.failed, "Needs triage", () => showResults("failed")],
+      ["No clear result", selectedCounts.blocked + selectedCounts.pending + selectedCounts.skipped, "Blocked, skipped or pending", () => showResults(selectedCounts.blocked ? "blocked" : "all")],
+    ]
     : latestRun
-      ? [["Cases in latest run", latestRun.total, latestRun.source === "autopilot" ? "Autopilot" : "Test execution"], ["Pass rate", `${passPercent(latestRun)}%`, `${latestRun.passed} passed ÷ ${latestRun.total} cases in the run`], ["Failed", latestRun.failed, "Needs triage"], ["No clear result", latestRun.blocked + latestRun.not_run, `${latestRun.blocked} blocked · ${latestRun.not_run} not run`]]
+      ? [
+        ["Cases in latest run", latestRun.total, latestRun.source === "autopilot" ? "Autopilot" : "Test execution", () => navigate(runPath(latestRun))],
+        ["Pass rate", `${passPercent(latestRun)}%`, `${latestRun.passed} passed ÷ ${latestRun.total} cases in the run`, () => navigate(runPath(latestRun, "passed"))],
+        ["Failed", latestRun.failed, "Needs triage", () => navigate(runPath(latestRun, "failed"))],
+        ["No clear result", latestRun.blocked + latestRun.not_run, `${latestRun.blocked} blocked · ${latestRun.not_run} not run`, () => navigate(runPath(latestRun, latestRun.blocked ? "blocked" : undefined))],
+      ]
       : [["Tests executed", summaryTotal, "Across recorded runs"], ["Pass rate", `${summaryPassRate}%`, "Passed ÷ total tests"], ["Execution runs", summary.data?.execution_runs ?? 0, "Recorded cycles"], ["Open defects", summary.data?.open_defects ?? 0, "Requiring triage"]];
 
   return <Box>
     <PageHeader title="Test reports" description="A concise, traceable view of every execution, result and evidence trail." actions={<Tooltip title="Refresh reports"><IconButton onClick={() => { void runs.refetch(); void summary.refetch(); void latestAutopilotJob.refetch(); if (latestAutopilotJob.data?.job_id) { void autopilotExecutions.refetch(); void autopilotRuns.refetch(); } }} aria-label="Refresh reports"><RefreshOutlinedIcon /></IconButton></Tooltip>} />
-    <Grid container spacing={1.5} sx={{ mb: 2.5 }}>{metricCards.map(([label, value, helper]) => <Grid key={String(label)} size={{ xs: 6, md: 3 }}><Card variant="outlined" sx={{ height: "100%" }}><CardContent sx={{ p: 1.5, "&:last-child": { pb: 1.5 } }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography variant="h5" sx={{ mt: 0.35, fontWeight: 800 }}>{value}</Typography><Typography variant="caption" color="text.secondary">{helper}</Typography></CardContent></Card></Grid>)}</Grid>
+    <Grid container spacing={1.5} sx={{ mb: 2.5 }}>{metricCards.map(([label, value, helper, open]) => <Grid key={label} size={{ xs: 6, md: 3 }}><Card variant="outlined" sx={{ height: "100%" }}><CardActionArea disabled={!open} onClick={open} sx={{ height: "100%" }}><CardContent sx={{ p: 1.5, "&:last-child": { pb: 1.5 } }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography variant="h5" sx={{ mt: 0.35, fontWeight: 800 }}>{value}</Typography><Typography variant="caption" color="text.secondary">{helper}</Typography></CardContent></CardActionArea></Card></Grid>)}</Grid>
 
     <Card variant="outlined" sx={{ mb: 2.5 }}>
       <CardContent sx={{ p: 1.75, "&:last-child": { pb: 1.75 } }}>
@@ -504,7 +520,7 @@ export default function TestReportsPage() {
               {rerun.isError && <Alert severity="error" sx={{ mt: 2 }}>{rerun.error instanceof Error ? rerun.error.message : "The run could not be queued again."}</Alert>}
               <Divider sx={{ my: 2 }} />
               <Grid container spacing={1} sx={{ mb: 2 }}>{[["Total", selectedCounts.total], ["Passed", selectedCounts.passed], ["Failed", selectedCounts.failed], ["Blocked", selectedCounts.blocked], ["Skipped or pending", selectedCounts.skipped + selectedCounts.pending]].map(([label, value]) => <Grid key={String(label)} size={{ xs: 6, sm: 4 }}><Box sx={{ p: 1.1, borderRadius: 1.75, bgcolor: "action.hover" }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography variant="h6" fontWeight={800}>{value}</Typography></Box></Grid>)}</Grid>
-              <Stack direction={{ xs: "column", sm: "row" }} spacing={1} sx={{ mb: 1.25 }}><TextField size="small" fullWidth value={resultSearch} onChange={(event) => setResultSearch(event.target.value)} placeholder="Search cases or errors" InputProps={{ startAdornment: <SearchOutlinedIcon sx={{ mr: 0.75, color: "text.secondary" }} /> }} /><FormControl size="small" sx={{ minWidth: 170 }}><InputLabel id="report-result-filter">Result status</InputLabel><Select labelId="report-result-filter" label="Result status" value={resultFilter} onChange={(event) => setResultFilter(event.target.value as ResultFilter)}><MenuItem value="all">All results</MenuItem><MenuItem value="passed">Passed</MenuItem><MenuItem value="failed">Failed</MenuItem><MenuItem value="blocked">Blocked</MenuItem><MenuItem value="skipped">Skipped</MenuItem><MenuItem value="pending">Pending</MenuItem></Select></FormControl></Stack>
+              <Stack id="report-results" direction={{ xs: "column", sm: "row" }} spacing={1} sx={{ mb: 1.25 }}><TextField size="small" fullWidth value={resultSearch} onChange={(event) => setResultSearch(event.target.value)} placeholder="Search cases or errors" InputProps={{ startAdornment: <SearchOutlinedIcon sx={{ mr: 0.75, color: "text.secondary" }} /> }} /><FormControl size="small" sx={{ minWidth: 170 }}><InputLabel id="report-result-filter">Result status</InputLabel><Select labelId="report-result-filter" label="Result status" value={resultFilter} onChange={(event) => setResultFilter(event.target.value as ResultFilter)}><MenuItem value="all">All results</MenuItem><MenuItem value="passed">Passed</MenuItem><MenuItem value="failed">Failed</MenuItem><MenuItem value="blocked">Blocked</MenuItem><MenuItem value="skipped">Skipped</MenuItem><MenuItem value="pending">Pending</MenuItem></Select></FormControl></Stack>
               {ledgerError && <Alert severity="error" sx={{ mb: 1 }}>{ledgerError}</Alert>}
               {selectedRun.results.length === 0 ? <Alert severity="info">This run has no per-case results yet. Refresh while the worker is running.</Alert> : !selectedResults.length ? <Alert severity="info">No results match the current filter.</Alert> : <Stack spacing={0.9} sx={{ maxHeight: { lg: "calc(100vh - 520px)" }, overflowY: { lg: "auto" }, pr: { lg: 0.5 } }}>
                 {selectedResults.map((result) => <Box key={result.id} sx={{ p: 1.1, border: "1px solid", borderColor: result.status === "failed" ? "error.light" : "divider", borderRadius: 1.75 }}>

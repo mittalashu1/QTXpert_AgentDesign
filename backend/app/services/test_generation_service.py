@@ -174,6 +174,13 @@ class TestGenerationService:
             raise ValueError("No requirements found to generate test cases from.")
 
         provider = get_llm_provider(llm_provider_override)
+        title = _derive_test_set_title(requirements, test_set_title)
+        # Generating a set again under the same name makes its next version.
+        last_version = await self._db.scalar(
+            select(func.max(GenerationRun.version)).where(
+                GenerationRun.project_id == project_id, GenerationRun.title == title,
+            )
+        )
 
         run = GenerationRun(
             project_id=project_id,
@@ -182,7 +189,8 @@ class TestGenerationService:
             llm_provider=provider.provider_name,
             llm_model=provider.model_name,
             generation_profile=generation_profile,
-            title=_derive_test_set_title(requirements, test_set_title),
+            title=title,
+            version=(last_version or 0) + 1,
             source_document_analysis_id=source_document_analysis_id,
         )
         self._db.add(run)

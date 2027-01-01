@@ -31,8 +31,16 @@ export function passPercent(run: { total: number; passed: number }) {
   return run.total > 0 ? Math.round(run.passed / run.total * 100) : null;
 }
 
-export function runPath(run: DashboardRun) {
+export type CaseOutcome = "passed" | "failed" | "blocked";
+
+export function caseOutcome(value: string | null): CaseOutcome | "all" {
+  return value === "passed" || value === "failed" || value === "blocked" ? value : "all";
+}
+
+/** The page with the cases of a run, showing only one outcome when it is given. */
+export function runPath(run: DashboardRun, outcome?: CaseOutcome) {
+  const show = outcome ? { outcome } : undefined;
   return run.source === "autopilot" && run.job_id
-    ? `/autopilot?${new URLSearchParams({ job: run.job_id, run: run.run_id })}`
-    : `/reports?${new URLSearchParams({ run: run.run_id })}`;
+    ? `/autopilot?${new URLSearchParams({ job: run.job_id, run: run.run_id, ...show })}`
+    : `/reports?${new URLSearchParams({ run: run.run_id, ...show })}`;
 }

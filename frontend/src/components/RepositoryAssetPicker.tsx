@@ -56,9 +56,9 @@ export default function RepositoryAssetPicker({
   assetsLoading,
   assetsError,
   selectedAsset: providedSelectedAsset,
-  label = "Existing file in project repository",
+  label = "File from this project",
   emptyLabel = "Upload a new file",
-  noAssetsMessage = "No matching files are stored in this project yet. Upload a new file or open the repository.",
+  noAssetsMessage = "No matching files are stored in this project yet. Upload a file or open Files.",
   helperText = "Select a reusable file already stored for this project.",
   showSelectedDetails = true,
   disabled = false,
@@ -121,10 +121,10 @@ export default function RepositoryAssetPicker({
         {helperText && <FormHelperText>{helperText}</FormHelperText>}
       </FormControl>
       {(loading || onOpenRepository) && <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
-        {loading && <Stack direction="row" spacing={0.75} alignItems="center"><CircularProgress size={14} /><Typography variant="caption" color="text.secondary">Checking project repository…</Typography></Stack>}
-        {onOpenRepository && <Button size="small" startIcon={<FolderOutlinedIcon />} onClick={onOpenRepository} disabled={disabled}>Open repository</Button>}
+        {loading && <Stack direction="row" spacing={0.75} alignItems="center"><CircularProgress size={14} /><Typography variant="caption" color="text.secondary">Loading files…</Typography></Stack>}
+        {onOpenRepository && <Button size="small" startIcon={<FolderOutlinedIcon />} onClick={onOpenRepository} disabled={disabled}>Open Files</Button>}
       </Stack>}
-      {hasError && <Alert severity="warning">The project repository could not be loaded. You can retry this page or upload a new file.</Alert>}
+      {hasError && <Alert severity="warning">The files could not be loaded. Reload the page, or upload a new file.</Alert>}
       {!loading && !hasError && !options.length && <Typography variant="caption" color="text.secondary">{noAssetsMessage}</Typography>}
       {showSelectedDetails && selectedAsset && <Typography variant="caption" color="text.secondary">Using repository asset · {selectedAsset.extension.toUpperCase()} · uploaded {repositoryAssetDate(selectedAsset.created_at)}</Typography>}
     </Stack>

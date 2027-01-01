@@ -77,6 +77,7 @@ from app.schemas.autopilot import (
     AutopilotReportDeletionResult,
     AutopilotResumeRequest,
     AutopilotSurface,
+    AutopilotTest,
     AutopilotSetupProfile,
     AutopilotSetupUpdateRequest,
     AutopilotScopeSource,
@@ -4896,23 +4897,179 @@ def _autopilot_safe_case_metadata(
 
 
 async def _prepared_steps_for_cases(
-    service: AutopilotPrototypeService, db: AsyncSession, job: dict, job_id: str, user: User,
+    service: AutopilotPrototypeService, db: AsyncSession, job: dict, job_id: str, owner_id: UUID,
     analysis: AutopilotAnalysis, selected_ids: set[str],
 ) -> dict[str, dict]:
     """Prepared steps for the approved cases whose controls Autopilot saw on the device."""
     target_kind = str(job.get("target_kind") or "android")
-    if target_kind == "web":
-        return {}
-    record = await _safe_job_record(db, job_id, user.id)
+    record = await _safe_job_record(db, job_id, owner_id)
     discovery = _record_discovery(record, job)
     if discovery is None:
         return {}
     setup = await _setup_with_input_metadata(db, record, job_id, analysis, discovery)
     bundle = AutopilotIRCompiler().compile_bundle(analysis, discovery, setup)
+    page_urls = {screen.screen_id: screen.url for screen in discovery.screens if screen.url}
     prepared = {
-        test.test_id: prepared_steps(test, target_kind) for test in bundle.tests if test.test_id in selected_ids
+        test.test_id: prepared_steps(test, target_kind, page_urls)
+        for test in bundle.tests if test.test_id in selected_ids
     }
     return {test_id: automation for test_id, automation in prepared.items() if automation is not None}
+
+
+def _handed_over_case(
+    test: AutopilotTest, job_id: str, scope: dict | None, automation: dict | None, *, order: int,
+) -> TestCase:
+    """Copy one Autopilot case as a Test Design case, without credentials or raw runtime values."""
+    redact = AutopilotPrototypeService._redact_context
+    expected = "\n".join(redact(str(item)) for item in test.expected).strip()
+    return TestCase(
+        test_case_key=str(test.id)[:50],
+        requirement_traceability=", ".join(test.requirement_refs)[:255] or None,
+        test_type=_autopilot_test_case_type(test.bucket),
+        scenario=redact(test.title)[:500],
+        objective=redact(test.objective)[:10000],
+        priority=Priority(test.priority),
+        severity=Severity(test.severity),
+        preconditions="\n".join(test.preconditions)[:10000] or None,
+        test_data=_autopilot_safe_case_metadata(test, job_id, scope=scope),
+        steps=[redact(str(step))[:4000] for step in test.steps]
+        or ["Use the observed journey and controls recorded for this case."],
+        expected_result=expected or "The observed expected outcome is satisfied.",
+        post_conditions="\n".join([*test.postconditions, *test.cleanup_requirements])[:10000] or None,
+        is_automation_candidate=bool(test.autonomous_candidate or test.autonomous),
+        automation_type="qtx-ir" if test.autonomous_candidate or test.autonomous else None,
+        automation=automation,
+        risk_level=RiskLevel(test.risk_level),
+        # Test Design lists cases by creation time. Keep the order of the plan.
+        created_at=datetime.now(timezone.utc) + timedelta(microseconds=order),
+    )
+
+
+def _cases_signature(cases: list[TestCase]) -> str:
+    """Identify what the cases say, so that a repeated hand-off makes no new version."""
+    content = sorted(
+        json.dumps([case.test_case_key, case.scenario, case.steps, case.expected_result, case.automation], sort_keys=True)
+        for case in cases
+    )
+    return hashlib.sha256("\n".join(content).encode("utf-8")).hexdigest()
+
+
+def _test_set_title(job: dict, analysis: AutopilotAnalysis, version: int) -> str:
+    name = analysis.app_name or job.get("filename") or job.get("target_url") or "Autopilot"
+    release = f" {analysis.version_name}" if analysis.version_name and analysis.app_name else ""
+    return f"{str(name)[:400]}{release} · Autopilot cases · version {version}"
+
+
+async def _current_test_set(
+    db: AsyncSession, job: dict, project_id: UUID, owner_id: UUID,
+) -> GenerationRun | None:
+    """Return the newest Test Design version of this application's cases."""
+    owned = (GenerationRun.project_id == project_id, GenerationRun.requested_by_id == owner_id)
+    shared_run_id = job.get("shared_generation_run_id")
+    if shared_run_id and _is_uuid(shared_run_id):
+        current = await db.scalar(select(GenerationRun).where(GenerationRun.id == UUID(str(shared_run_id)), *owned))
+        if current is not None:
+            return current
+    surface_key = str(job.get("surface_key") or "")
+    if not surface_key:
+        return None
+    # A newer analysis of the same application continues its versions.
+    return await db.scalar(
+        select(GenerationRun)
+        .join(AutopilotJob, AutopilotJob.shared_generation_run_id == GenerationRun.id)
+        .where(AutopilotJob.owner_id == owner_id, AutopilotJob.surface_key == surface_key, *owned)
+        .order_by(GenerationRun.version.desc(), GenerationRun.created_at.desc())
+        .limit(1)
+    )
+
+
+async def _hand_cases_to_test_design(
+    service: AutopilotPrototypeService, db: AsyncSession, job: dict, job_id: str, owner_id: UUID,
+    project_id: UUID, analysis: AutopilotAnalysis, selected_ids: set[str] | None = None,
+) -> tuple[GenerationRun, list[UUID], list[str]]:
+    """Copy Autopilot's cases to Test Design and return the set, its case ids and the cases it already had.
+
+    The whole plan (``selected_ids`` is None) becomes a new version when it
+    changed since the last hand-off. A selection is added to the current version.
+    """
+    tests = [test for test in analysis.tests if selected_ids is None or test.id in selected_ids]
+    scope = {
+        "autopilot_surface_key": job.get("surface_key"),
+        "autopilot_surface_identity": job.get("surface_identity"),
+        "autopilot_profile_id": job.get("profile_id"),
+        "autopilot_target_kind": job.get("target_kind"),
+        "autopilot_repository_asset_id": job.get("repository_asset_id"),
+    }
+    automation = await _prepared_steps_for_cases(service, db, job, job_id, owner_id, analysis, {test.id for test in tests})
+    cases = [
+        _handed_over_case(test, job_id, scope, automation.get(test.id), order=index) for index, test in enumerate(tests)
+    ]
+    signature = _cases_signature(cases) if selected_ids is None else None
+    current = await _current_test_set(db, job, project_id, owner_id)
+    if current is not None:
+        # Two hand-offs of one application may not both make the next version.
+        await db.refresh(current, with_for_update=True)
+    existing = {} if current is None else {
+        row.test_case_key: row
+        for row in await db.scalars(select(TestCase).where(TestCase.generation_run_id == current.id))
+    }
+    if current is None or (selected_ids is None and existing and current.source_signature != signature):
+        version = current.version + 1 if current is not None else 1
+        analysis_run_id = job.get("document_analysis_run_id")
+        previous, current = current, GenerationRun(
+            project_id=project_id,
+            requested_by_id=owner_id,
+            source_document_analysis_id=UUID(str(analysis_run_id)) if analysis_run_id and _is_uuid(analysis_run_id) else None,
+            status=RunStatus.COMPLETED,
+            llm_provider="autopilot",
+            llm_model="evidence-first",
+            generation_profile="autopilot",
+            title=_test_set_title(job, analysis, version),
+            version=version,
+            requirement_summary=(analysis.scope.summary or analysis.app_summary or "Autopilot evidence-backed coverage")[:1000],
+        )
+        if previous is not None:
+            previous.is_superseded = True
+        db.add(current)
+        await db.flush()
+        existing = {}
+    if signature is not None:
+        current.source_signature = signature
+
+    rows: list[TestCase] = []
+    already_there: list[str] = []
+    for test, case in zip(tests, cases, strict=True):
+        row = existing.get(case.test_case_key)
+        if row is None:
+            case.generation_run_id = current.id
+            db.add(case)
+            existing[case.test_case_key] = row = case
+        else:
+            if row.automation is None:
+                row.automation = case.automation
+            already_there.append(test.id)
+        rows.append(row)
+    await db.flush()
+    set_id, case_ids = current.id, [row.id for row in rows]
+    await db.commit()
+    await service.update_job(job_id, shared_generation_run_id=str(set_id))
+    return current, case_ids, already_there
+
+
+async def _send_newest_cases_to_test_design(
+    service: AutopilotPrototypeService, db: AsyncSession, job_id: str, owner_id: UUID,
+) -> None:
+    """Keep Test Design up to date after an exploration. A failure must not lose the exploration."""
+    try:
+        job = await service.load_job(job_id)
+        if not job.get("project_id") or not _is_uuid(job["project_id"]):
+            return
+        analysis = await service.load_analysis(job_id)
+        if analysis.tests:
+            await _hand_cases_to_test_design(service, db, job, job_id, owner_id, UUID(str(job["project_id"])), analysis)
+    except Exception:
+        await db.rollback()
+        logger.warning("Autopilot cases could not be sent to Test Design job_id=%s", job_id, exc_info=True)
 
 
 @router.post("/{job_id}/cases/approve", response_model=AutopilotCaseLibraryResult)
@@ -4923,13 +5080,9 @@ async def approve_autopilot_cases(
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ):
-    """Persist reviewed Autopilot cases into the shared Test Design library.
+    """Mark cases as reviewed and make them available in Test Design.
 
-    The hand-off is deliberately idempotent: retrying this request reuses the
-    same GenerationRun and the unique ``generation_run_id + test_case_key``
-    constraint prevents duplicate TestCase rows.  Only references and bounded
-    observations are copied; credentials and raw runtime values never cross
-    this boundary.
+    Retrying the request changes nothing: the same cases stay in the same version.
     """
 
     service = _service(settings)
@@ -4950,18 +5103,11 @@ async def approve_autopilot_cases(
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Project storage is temporarily unavailable; retry after storage recovers.") from exc
 
     analysis = await service.load_analysis(job_id)
-    scope_metadata = {
-        "autopilot_surface_key": job.get("surface_key"),
-        "autopilot_surface_identity": job.get("surface_identity"),
-        "autopilot_profile_id": job.get("profile_id"),
-        "autopilot_target_kind": job.get("target_kind"),
-        "autopilot_repository_asset_id": job.get("repository_asset_id"),
-    }
-    candidates = {test.id: test for test in analysis.tests}
+    candidates = {test.id for test in analysis.tests}
     selected_ids = set(candidates) if payload.approve_all else {str(item).strip() for item in payload.case_ids if str(item).strip()}
     if not selected_ids:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Select at least one generated case or approve the complete suite.")
-    unknown_ids = sorted(selected_ids - set(candidates))
+    unknown_ids = sorted(selected_ids - candidates)
     if unknown_ids:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Autopilot case was not found: {unknown_ids[0]}")
 
@@ -4969,99 +5115,16 @@ async def approve_autopilot_cases(
     if current_phase not in {"cases_pending_review", "cases_approved", "execution_ready", "running", "completed", "partial"}:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Cases can be approved after exploration. Current phase is {current_phase}.")
 
-    shared_run: GenerationRun | None = None
-    shared_run_id = job.get("shared_generation_run_id")
-    if shared_run_id and _is_uuid(shared_run_id):
-        shared_run = await db.scalar(
-            select(GenerationRun).where(
-                GenerationRun.id == UUID(str(shared_run_id)),
-                GenerationRun.project_id == project_id,
-                GenerationRun.requested_by_id == user.id,
-            )
-        )
-    if shared_run is None:
-        source_document_analysis_id = None
-        if job.get("document_analysis_run_id") and _is_uuid(job.get("document_analysis_run_id")):
-            source_document_analysis_id = UUID(str(job["document_analysis_run_id"]))
-        shared_run = GenerationRun(
-            project_id=project_id,
-            requested_by_id=user.id,
-            source_document_analysis_id=source_document_analysis_id,
-            status=RunStatus.COMPLETED,
-            llm_provider="autopilot",
-            llm_model="evidence-first",
-            generation_profile="autopilot",
-            title=(
-                "Autopilot · "
-                f"{str(job.get('profile_id') or 'profile')} · "
-                f"{str(job.get('target_kind') or 'target')} · "
-                f"{str(job.get('filename') or job.get('target_url') or 'build')}"
-            )[:500],
-            requirement_summary=(analysis.scope.summary or analysis.app_summary or "Autopilot evidence-backed coverage")[:1000],
-        )
-        db.add(shared_run)
-        await db.flush()
-
-    existing_rows = list(
-        (
-            await db.scalars(
-                select(TestCase).where(TestCase.generation_run_id == shared_run.id)
-            )
-        ).all()
+    shared_run, persisted_ids, skipped_ids = await _hand_cases_to_test_design(
+        service, db, job, job_id, user.id, project_id, analysis, None if payload.approve_all else selected_ids,
     )
-    existing_by_key = {row.test_case_key: row for row in existing_rows}
-    persisted_ids = []
-    skipped_ids: list[str] = []
-    automation_by_id = await _prepared_steps_for_cases(service, db, job, job_id, user, analysis, selected_ids)
-    reviews = dict(job.get("case_reviews") or {})
-    for test_id in selected_ids:
-        test = candidates[test_id]
-        reviews[test_id] = "approve"
-        key = str(test.id)[:50]
-        row = existing_by_key.get(key)
-        if row is None:
-            preconditions = "\n".join(test.preconditions)[:10000] or None
-            post_conditions = "\n".join([*test.postconditions, *test.cleanup_requirements])[:10000] or None
-            steps = [AutopilotPrototypeService._redact_context(str(step))[:4000] for step in test.steps]
-            expected = "\n".join(AutopilotPrototypeService._redact_context(str(item)) for item in test.expected).strip()
-            row = TestCase(
-                generation_run_id=shared_run.id,
-                test_case_key=key,
-                requirement_traceability=", ".join(test.requirement_refs)[:255] or None,
-                test_type=_autopilot_test_case_type(test.bucket),
-                scenario=AutopilotPrototypeService._redact_context(test.title)[:500],
-                objective=AutopilotPrototypeService._redact_context(test.objective)[:10000],
-                priority=Priority(test.priority),
-                severity=Severity(test.severity),
-                preconditions=preconditions,
-                test_data=_autopilot_safe_case_metadata(test, job_id, scope=scope_metadata),
-                steps=steps or ["Use the observed journey and controls recorded for this case."],
-                expected_result=expected or "The observed expected outcome is satisfied.",
-                post_conditions=post_conditions,
-                is_automation_candidate=bool(test.autonomous_candidate or test.autonomous),
-                automation_type="qtx-ir" if test.autonomous_candidate or test.autonomous else None,
-                automation=automation_by_id.get(test_id),
-                risk_level=RiskLevel(test.risk_level),
-            )
-            db.add(row)
-            await db.flush()
-            existing_by_key[key] = row
-        else:
-            if row.automation is None:
-                row.automation = automation_by_id.get(test_id)
-            skipped_ids.append(test_id)
-        persisted_ids.append(row.id)
-
-    await db.commit()
-    analysis_with_reviews = analysis.model_copy(update={"case_reviews": reviews, "phase": "cases_approved"})
-    # Persist the Test Design hand-off independently of the workflow transition.
-    # If an already-running suite owns the phase, a rejected transition must not
-    # discard the shared run ID or make a later approval create duplicate rows.
+    reviews = {**(job.get("case_reviews") or {}), **dict.fromkeys(selected_ids, "approve")}
+    # Persist the reviews independently of the workflow transition, which an
+    # already-running suite may refuse.
     await service.update_job(
         job_id,
-        shared_generation_run_id=str(shared_run.id),
         case_reviews=reviews,
-        analysis=analysis_with_reviews.model_dump(mode="json"),
+        analysis=analysis.model_copy(update={"case_reviews": reviews, "phase": "cases_approved"}).model_dump(mode="json"),
         checkpoint_message="Approved cases are now available in the shared Test Design library.",
     )
     try:
@@ -5075,11 +5138,7 @@ async def approve_autopilot_cases(
         persisted_case_ids=persisted_ids,
         persisted_count=len(persisted_ids),
         skipped_case_ids=skipped_ids,
-        message=(
-            f"{len(persisted_ids)} approved case(s) are available in the shared Test Design library."
-            if persisted_ids
-            else "No new rows were required; the approved cases were already in the shared Test Design library."
-        ),
+        message=f"{len(persisted_ids)} cases are in Test design as “{shared_run.title}”.",
     )
 
 
@@ -6384,9 +6443,11 @@ async def run_autopilot_discovery(
         or payload.test_data_selection is not None
     )
     service = _service(settings)
+    # The exploration can roll back this session, which expires the user.
+    owner_id = user.id
     job = await _require_owned_job(service, job_id, user)
     record = await db.scalar(select(AutopilotJob).where(
-        AutopilotJob.job_id == job_id, AutopilotJob.owner_id == user.id,
+        AutopilotJob.job_id == job_id, AutopilotJob.owner_id == owner_id,
     ).with_for_update())
     _ensure_runtime_operation_available(job, record, "start Runtime Discovery")
     lost_phase = phase_for_job(job) in {"running", "exploring"} and _device_worker_was_lost(job, record)
@@ -6404,10 +6465,14 @@ async def run_autopilot_discovery(
     if payload.full_uat_exploration:
         settings = await _settings_for_job(db, settings, record)
     async with watch_stop_request(job_id, enabled=record is not None):
-        return await _discover_autopilot_target(
+        result = await _discover_autopilot_target(
             job_id, payload, user, settings, db,
             request_id=str(x_qtxpert_run_request_id) if x_qtxpert_run_request_id else None,
         )
+    # The page asks for the next pass while there is more to explore.
+    if record is not None and not result.can_continue and _discovery_is_ready_for_cases(result):
+        await _send_newest_cases_to_test_design(service, db, job_id, owner_id)
+    return result
 
 
 _DISCOVERY_STOPPED = "Discovery stopped. Observed screens and evidence were saved."
@@ -7712,6 +7777,8 @@ async def _discover_for_queued_suite(
         await approve_autopilot_cases(
             job_id, AutopilotCaseApprovalRequest(approve_all=True), actor, settings, db,
         )
+    elif discovery_for_replay is None:
+        await _send_newest_cases_to_test_design(_service(settings), db, job_id, owner_id)
     return request, discovery_for_replay
 
 
