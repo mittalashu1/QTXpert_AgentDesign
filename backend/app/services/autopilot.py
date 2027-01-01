@@ -3673,6 +3673,26 @@ class AutopilotPrototypeService:
                     )
                 )
 
+            if anchor_label and discovery.target_kind == "web" and screen is not screens[0]:
+                # The accessibility baseline checks the first page.
+                queues["accessibility"].append(
+                    AutopilotTest(
+                        id=cls._runtime_case_id("A11Y", screen.screen_id),
+                        suite="Accessibility",
+                        bucket="accessibility",
+                        title=f"Everything on {screen_label} has a name for screen readers",
+                        priority="medium",
+                        objective="Verify that every link, button and field on the page has a name that a screen reader can say.",
+                        steps=[*navigation, f"Verify {anchor_label}"],
+                        expected=[f"Each link, button and field on {screen_label} has an accessible name"],
+                        evidence_required=["UI hierarchy", "locator evidence"],
+                        journey=journey_label,
+                        page_label=screen_label,
+                        page_url=screen.url,
+                        runtime_screen_id=screen.screen_id,
+                    )
+                )
+
             if auth_observed:
                 # UAT and SIT are intentionally represented per observed
                 # screen only after a concrete sign-in control was found.
@@ -3912,8 +3932,8 @@ class AutopilotPrototypeService:
                         runtime_screen_id=screen.screen_id,
                     )
                 )
-                if discovery.target_kind == "web" and not found_once(control):
-                    # Several controls share the name, so it has one. The page check reports those without a name.
+                if discovery.target_kind == "web":
+                    # One case checks every control of the page.
                     continue
                 queues["accessibility"].append(
                     AutopilotTest(

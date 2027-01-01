@@ -767,6 +767,9 @@ async def test_the_generated_cases_of_a_shop_with_pop_ups_can_run(crawl, shop, m
     assert titles.count(pressed.format("Previous", "STORE")) == 2
     # Controls behind the video are tested on the page itself.
     assert not [title for title in titles if "on About us" in title and "Phones" in title]
+    # The label of this field points at another field, so a screen reader cannot name it.
+    unnamed = [failed.pop(key) for key in list(failed) if key.startswith("QT-RUNTIME-A11Y-")]
+    assert len(unnamed) == 1 and '<input id="mail"' in unnamed[0], unnamed
     assert set(failed) == {"QT-WEB-UI-001", "QT-WEB-FUNC-POS-001"}, failed
     assert "phone width (390 px)" in failed["QT-WEB-UI-001"] and "desktop" not in failed["QT-WEB-UI-001"]
     assert f"{shop}/gone (HTTP 404)" in failed["QT-WEB-FUNC-POS-001"]
