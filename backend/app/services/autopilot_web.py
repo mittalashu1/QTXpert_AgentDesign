@@ -2078,20 +2078,25 @@ class AutopilotWebService:
                         page_source_path.write_text(_redact_html(await page.content()), encoding="utf-8")
                         evidence["page_source_path"] = str(page_source_path)
                     if test.bucket == "accessibility":
+                        # An earlier plan has a case for each control. Its last step names that control.
                         target_selector = next((
                             step.locator_value for step in reversed(test.steps)
                             if step.action == "assert_visible" and step.locator_strategy == "css" and step.locator_value
-                        ), None)
+                        ), None) if not test.title.startswith("Everything on ") else None
                         elements = await page.locator(f"{target_selector} >> visible=true" if target_selector else
                             "a:visible,button:visible,input:visible,select:visible,textarea:visible,[role=button]:visible,[role=tab]:visible"
                         ).all()
-                        unnamed = sum(
-                            not _NAMED_ROLE.match(snapshot)
-                            for snapshot in [await element.aria_snapshot(timeout=3000) for element in elements]
-                        )
-                        evidence["unnamed_controls"] = int(unnamed)
+                        unnamed = [
+                            element for element in elements if not _NAMED_ROLE.match(await element.aria_snapshot(timeout=3000))
+                        ]
+                        evidence["unnamed_controls"] = len(unnamed)
                         if unnamed:
-                            raise AssertionError(f"{unnamed} interactive control(s) have no accessible name")
+                            examples = [
+                                _redact_html(await element.evaluate("el => el.cloneNode(false).outerHTML"))[:120] for element in unnamed[:3]
+                            ]
+                            raise AssertionError(
+                                f"{len(unnamed)} interactive control(s) have no accessible name: {', '.join(examples)}"
+                            )
                     if test.bucket == "security":
                         if response is None:
                             raise ProviderLifecycleUnavailable(

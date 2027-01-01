@@ -68,6 +68,9 @@ def test_a_website_menu_is_tested_once_and_each_page_by_what_only_it_shows():
     for name in names:
         assert sum(title.startswith(f"“{name}” on ") and " opens " in title for title in titles) == 1
         assert f"{name} opens and shows “All about {name}”" in titles
+    assert [title for title in titles if "screen readers" in title] == [
+        f"Everything on {name} has a name for screen readers" for name in names[1:]
+    ]
     assert [title for title in titles if "Newsletter email" in title and "valid value" in title] == [
         "“Newsletter email” on Shop accepts a valid value",
     ]
