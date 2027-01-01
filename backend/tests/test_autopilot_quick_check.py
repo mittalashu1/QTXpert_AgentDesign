@@ -6,6 +6,7 @@ import pytest
 from app.api.routes import autopilot as routes
 from app.config import Settings
 from app.schemas.autopilot import AutopilotDiscoveryResult, AutopilotSuiteRequest, AutopilotSuiteResult, AutopilotSuiteTestResult, QTXIRStep, QTXTestIR
+from app.services.autopilot_labels import page_family
 from app.services.autopilot_quick_check import quick_check_order
 from app.services.autopilot_suite import AutopilotSuiteService
 
@@ -91,3 +92,15 @@ def _map(screens, **values):
 @pytest.mark.parametrize(("latest", "kept"), [(5, 13), (12, 13), (14, 14)])
 def test_a_short_exploration_does_not_replace_a_fuller_map(latest, kept):
     assert routes._merge_discovery_snapshot(_map(13), _map(latest, can_continue=True)).screen_count == kept
+
+
+@pytest.mark.parametrize(("address", "family"), [
+    ("https://shop.test/catalogue/olio_984/index.html", "shop.test/catalogue/#"),
+    ("https://shop.test/product/17/", "shop.test/product/#"),
+    ("https://shop.test/catalogue/page-3.html", "shop.test/catalogue/#"),
+    ("https://shop.test/prod.html?idp_=4", "shop.test/prod.html?idp_"),
+    ("https://shop.test/about", None), ("https://shop.test/", None), ("https://shop.test/h1", None),
+    ("https://shop.test/search?q=lamp", None),
+])
+def test_pages_from_one_template_share_a_family(address, family):
+    assert page_family(address) == family

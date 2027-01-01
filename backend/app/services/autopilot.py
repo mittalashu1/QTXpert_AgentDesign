@@ -75,6 +75,8 @@ from app.services.appium_compat import (
 )
 from app.services.autopilot_context import default_context, get_profile, sanitize_target_url
 from app.services.autopilot_labels import (
+    SAME_LINK,
+    SIMILAR_PAGE,
     input_probe_guidance, is_personal_label, is_technical_label, observed_journey_label, observed_page_label, observed_personal_labels,
 )
 from app.services.autopilot_ir import OPEN_OBSERVED_WEB_PAGE, is_blocking_input_request
@@ -3056,6 +3058,7 @@ class AutopilotPrototypeService:
         # A view repeats the controls of its page, which need no second case.
         tested_on_page: set[tuple[str, str]] = set()
         not_opened: set[str] = set()
+        tested_fields: dict[tuple[str, str], str] = {}
 
         # Pages behind Send money and the like. Without transactions a case can look, not go on.
         transaction_screens: set[str] = set()
@@ -3317,12 +3320,50 @@ class AutopilotPrototypeService:
             for label in {AutopilotDiscoveryService._normalize(control.semantic_label) for control in screen.controls}
         )
 
+        def field_key(control: DiscoveredControl) -> tuple[str, str]:
+            return AutopilotDiscoveryService._normalize(control.semantic_label), control.locators[0].value
+
+        field_screens = Counter(
+            key for screen in screens
+            for key in {field_key(control) for control in screen.controls if control.input_capable and control.locators}
+        )
+
         def distinctiveness(control: DiscoveredControl) -> tuple[bool, int]:
             """Prefer what is fixed on a page and not repeated on every other page."""
             return (
                 bool(re.search(r"\d", control.semantic_label)) or len(control.semantic_label) > 60,
                 label_screens[AutopilotDiscoveryService._normalize(control.semantic_label)],
             )
+
+        def found_once(control: DiscoveredControl) -> bool:
+            return any(locator.confidence >= 0.90 for locator in control.locators)
+
+        def best_shown(page_controls: list[DiscoveredControl]) -> list[DiscoveredControl]:
+            """A website repeats its name and menu on every page, so they do not show which page opened."""
+            names = Counter(AutopilotDiscoveryService._normalize(item.semantic_label) for item in page_controls)
+
+            def order(control: DiscoveredControl) -> tuple[bool, bool, bool]:
+                name = AutopilotDiscoveryService._normalize(control.semantic_label)
+                return (
+                    not found_once(control) or names[name] > 1,
+                    len(screens) > 2 and label_screens[name] * 2 > len(screens),
+                    control.class_name not in {"h1", "h2"},
+                )
+
+            return sorted(page_controls, key=order)
+
+        # A menu is on every page of a website. One page tests each entry, where it opens another page.
+        menu_pages: dict[tuple[str, str], str] = {}
+        if discovery.target_kind == "web":
+            for moves in (True, False):
+                for edge in discovery.transitions:
+                    if (
+                        edge.action == "tap" and (edge.from_screen_id != edge.to_screen_id) is moves
+                        and edge.from_screen_id in screen_map and edge.from_screen_id not in expired_session_screens
+                    ):
+                        menu_pages.setdefault(
+                            (AutopilotDiscoveryService._normalize(edge.control_label), edge.to_screen_id), edge.from_screen_id,
+                        )
 
         # The same tabs are on every page. One page tests each of them, where it opened another page.
         tab_pages: dict[str, str] = {}
@@ -3395,12 +3436,10 @@ class AutopilotPrototypeService:
                 if cls._is_runtime_assertion_anchor(control)
                 and label_counts[AutopilotDiscoveryService._normalize(control.semantic_label)] == 1
             ]
-            anchor = next(
-                (control for control in named_controls if control.class_name != "h1"),
-                named_controls[0] if named_controls else None,
+            anchor = (
+                next(iter(best_shown(named_controls)), None) if discovery.target_kind == "web"
+                else min(named_controls, key=distinctiveness, default=None)
             )
-            if discovery.target_kind != "web":
-                anchor = min(named_controls, key=distinctiveness, default=None)
             if discovery.target_kind == "android":
                 anchor = next(
                     (control for control in named_controls
@@ -3588,6 +3627,15 @@ class AutopilotPrototypeService:
                                 )
                             )
 
+            own_fields = [control for control in controls if control.input_capable]
+            if discovery.target_kind == "web":
+                # A search or newsletter field at the edge of every page needs one test, not one on each page.
+                own_fields = [
+                    control for control in own_fields
+                    if field_screens[field := field_key(control)] * 2 <= len(screens) or len(screens) < 3
+                    or tested_fields.setdefault(field, screen.screen_id) == screen.screen_id
+                ]
+
             if anchor_label:
                 queues["page"].append(
                     AutopilotTest(
@@ -3628,7 +3676,8 @@ class AutopilotPrototypeService:
             if auth_observed:
                 # UAT and SIT are intentionally represented per observed
                 # screen only after a concrete sign-in control was found.
-                queues["uat_positive"].append(
+                # A website opens each page by its address, which the page case already checks.
+                (left_out if anchor_label and discovery.target_kind == "web" else queues["uat_positive"]).append(
                     AutopilotTest(
                         id=cls._runtime_case_id("UAT-POS", screen.screen_id),
                         suite="UAT · Positive",
@@ -3648,7 +3697,7 @@ class AutopilotPrototypeService:
                         runtime_screen_id=screen.screen_id,
                     )
                 )
-                (queues["uat_negative"] if asked_for("uat", "acceptance") else left_out).append(
+                (queues["uat_negative"] if own_fields and asked_for("uat", "acceptance") else left_out).append(
                     AutopilotTest(
                         id=cls._runtime_case_id("UAT-NEG", screen.screen_id),
                         suite="UAT · Negative",
@@ -3743,6 +3792,9 @@ class AutopilotPrototypeService:
                         continue
                     if screen.screen_id not in web_views:
                         tested_on_page.add(on_page)
+                if control.risk_reason in {SIMILAR_PAGE, SAME_LINK}:
+                    # Three products were opened. The others need no case of their own.
+                    continue
                 label = re.sub(r"\s+", " ", control.semantic_label).strip()[:120] or "safe control"
                 transition = next(
                     (
@@ -3759,6 +3811,10 @@ class AutopilotPrototypeService:
                 if transition is None and discovery.target_kind == "web" and control.control_id in web_taps:
                     # The same control, such as a menu entry, is tested on the page
                     # where its result was observed.
+                    continue
+                if transition is not None and discovery.target_kind == "web" and menu_pages.get(
+                    (AutopilotDiscoveryService._normalize(transition.control_label), transition.to_screen_id), screen.screen_id,
+                ) != screen.screen_id and screen.screen_id not in web_views:
                     continue
                 target_screen = screen_map.get(transition.to_screen_id) if transition else None
                 is_tab_control = discovery.target_kind in {"android", "ios"} and (
@@ -3782,6 +3838,8 @@ class AutopilotPrototypeService:
                         item for item in target_controls
                         if item.input_capable or not is_personal_label(item.semantic_label, personal_labels)
                     ), key=distinctiveness)
+                else:
+                    target_controls = best_shown(target_controls)
                 target_anchor = next(
                     (
                         item for item in target_controls
@@ -3854,6 +3912,9 @@ class AutopilotPrototypeService:
                         runtime_screen_id=screen.screen_id,
                     )
                 )
+                if discovery.target_kind == "web" and not found_once(control):
+                    # Several controls share the name, so it has one. The page check reports those without a name.
+                    continue
                 queues["accessibility"].append(
                     AutopilotTest(
                         id=cls._runtime_case_id("A11Y", screen.screen_id, control.control_id),
@@ -3876,8 +3937,7 @@ class AutopilotPrototypeService:
             # Input coverage is evidence-scoped too; do not discard fields on
             # forms with more than four controls.  Sensitive values remain
             # checkpoint-gated and are never inferred from the UI.
-            input_controls = [control for control in controls if control.input_capable]
-            for control in input_controls:
+            for control in own_fields:
                 label = re.sub(r"\s+", " ", control.semantic_label).strip()[:120] or "input field"
                 input_is_sensitive = control.input_kind == "credential"
                 # Credentials are exercised by the authenticated journey using

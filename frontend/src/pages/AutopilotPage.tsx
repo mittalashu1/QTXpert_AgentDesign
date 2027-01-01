@@ -784,9 +784,21 @@ function SavedAnalyses({ reportTabs, profiles, activeReportTabKey, loading, onSe
 
 function RuntimeScreenPreview({ screen }: { screen: DiscoveredScreen }) {
   const [imageUrl, setImageUrl] = useState("");
+  const [seen, setSeen] = useState(false);
+  const frame = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    // A map can hold a hundred pictures. Load each one when it comes into view.
+    if (seen || !frame.current) return undefined;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting && entry.boundingClientRect.height > 0)) setSeen(true);
+    }, { rootMargin: "200px" });
+    observer.observe(frame.current);
+    return () => observer.disconnect();
+  }, [seen]);
   useEffect(() => {
     let active = true;
     let objectUrl = "";
+    if (!seen) return undefined;
     if (!screen.screenshot_asset_id) { setImageUrl(""); return () => { active = false; }; }
     uploadsApi.download(screen.screenshot_asset_id).then((response) => {
       if (!active) return;
@@ -797,9 +809,9 @@ function RuntimeScreenPreview({ screen }: { screen: DiscoveredScreen }) {
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [screen.screenshot_asset_id]);
+  }, [screen.screenshot_asset_id, seen]);
   return <Card variant="outlined" sx={{ height: "100%" }}><CardContent>
-    <Box sx={{ height: 220, display: "flex", alignItems: "center", justifyContent: "center", bgcolor: "action.hover", borderRadius: 2, overflow: "hidden" }}>
+    <Box ref={frame} sx={{ height: 220, display: "flex", alignItems: "center", justifyContent: "center", bgcolor: "action.hover", borderRadius: 2, overflow: "hidden" }}>
       {imageUrl ? <Box component="img" src={imageUrl} alt={screen.screen_id} sx={{ width: "100%", height: "100%", objectFit: "contain" }} /> : <Typography variant="caption" color="text.secondary">Screenshot evidence pending</Typography>}
     </Box>
     <Stack direction="row" spacing={.75} alignItems="center" sx={{ mt: 1 }}>
