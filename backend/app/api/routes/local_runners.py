@@ -24,7 +24,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -58,6 +58,17 @@ PAGE_SOURCE_LIMIT = 2 * 1024 * 1024
 
 class RunnerEnrollmentRequest(BaseModel):
     name: str = Field(default="Windows Android runner", min_length=1, max_length=120)
+
+
+class RunnerRenameRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+    @field_validator("name")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Enter a name for the laptop.")
+        return value.strip()
 
 
 class RunnerIdentity(BaseModel):
@@ -276,6 +287,23 @@ async def list_runners(
         }
         for row in rows
     ]
+
+
+@router.patch("/{runner_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def rename_runner(
+    runner_id: UUID,
+    payload: RunnerRenameRequest,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    user: Annotated[User, Depends(get_current_user)],
+):
+    runner = await db.scalar(select(LocalDeviceRunner).where(
+        LocalDeviceRunner.id == runner_id, LocalDeviceRunner.owner_id == user.id, LocalDeviceRunner.status == "active",
+    ))
+    if runner is None:
+        raise HTTPException(status_code=404, detail="Laptop not found")
+    runner.name = payload.name
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.delete("/{runner_id}", status_code=status.HTTP_204_NO_CONTENT)

@@ -182,6 +182,7 @@ export const localRunnersApi = {
   list: () => apiClient.get<LocalDeviceRunner[]>("/local-runners"),
   createEnrollment: () =>
     apiClient.post<{ runner_id: string; enrollment_token: string; expires_in_seconds: number }>("/local-runners/enrollment", {}),
+  rename: (runnerId: string, name: string) => apiClient.patch(`/local-runners/${runnerId}`, { name }),
   revoke: (runnerId: string) => apiClient.delete(`/local-runners/${runnerId}`),
 };
 

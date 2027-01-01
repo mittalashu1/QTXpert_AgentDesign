@@ -82,6 +82,18 @@ async def test_connecting_again_retires_the_pairings_saved_on_that_laptop(world)
     assert set(await _listed(world)) == {runner_id, str(kept_id)}
 
 
+async def test_only_the_owner_can_rename_a_laptop(world, stranger):
+    runner_id, _ = await _connect(world)
+
+    async def rename(name, **options):
+        return (await world.client.patch(f"{API}/{runner_id}", json={"name": name}, **options)).status_code
+
+    assert await rename("Theirs", headers=stranger[1]) == 404
+    assert await rename("   ") == 422
+    assert await rename(" Office laptop ") == 204
+    assert [item["name"] for item in (await world.client.get(API)).json()] == ["Office laptop"]
+
+
 async def test_an_expired_code_is_refused_and_cleared(world):
     code = (await world.client.post(f"{API}/enrollment", json={})).json()
     async with world.sessions() as db:
