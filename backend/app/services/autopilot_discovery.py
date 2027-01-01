@@ -71,6 +71,7 @@ _BLOCKED_TERMS = {
     "close account", "terminate", "withdraw", "deposit", "invest", "trade", "sell",
     "redeem", "approve", "authorize", "otp", "one time password", "verify otp",
     "send otp", "notify customer", "submit", "confirm", "book now", "reserve now",
+    "donate", "donation", "donations", "contribute", "sponsor", "tip jar", "leave a tip",
 }
 _SAFE_NAVIGATION_TERMS = {
     "menu", "more", "more options", "settings", "help", "about", "search", "skip", "back", "home",

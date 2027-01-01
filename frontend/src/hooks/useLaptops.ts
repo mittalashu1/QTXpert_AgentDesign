@@ -1,3 +1,4 @@
+import { useCallback } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { localRunnersApi } from "@/services/api";
 import type { LocalDeviceRunner } from "@/types/domain";
@@ -28,4 +29,19 @@ export function useLaptops(selectedValue = "") {
     devices.push(device);
   }
   return { query, laptops, online, ready, devices };
+}
+
+/** Names a phone by its laptop, because the laptop reports only the phone's serial number. */
+export function usePhoneName() {
+  const { data } = useQuery({
+    queryKey: ["laptops"],
+    queryFn: () => localRunnersApi.list().then((response) => response.data),
+    staleTime: 60_000,
+  });
+  return useCallback((provider: string | null | undefined, device: string | null | undefined) => {
+    if (provider !== "local_runner") return device || provider || "";
+    const laptop = data?.find((item) => device && item.devices.includes(device));
+    if (laptop) return `Phone on ${laptop.name}`;
+    return device ? `Phone ending ${device.slice(-4)}` : "Phone on your laptop";
+  }, [data]);
 }

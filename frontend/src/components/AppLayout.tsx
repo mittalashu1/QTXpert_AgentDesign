@@ -111,14 +111,14 @@ function buildWorkspaceNotices(data?: DashboardSummary): WorkspaceNotice[] {
       icon: <BugReportOutlinedIcon fontSize="small" />,
     });
   }
-  const failedRuns = data.recent_runs.filter((run) => run.failed_tests > 0).length;
+  const failedRuns = data.recent_activity.filter((run) => run.failed > 0).length;
   if (failedRuns > 0) {
     notices.push({
       key: "failed-runs",
       title: "Recent runs with failures",
-      detail: "Open execution results to review the latest failures.",
+      detail: "Open the reports to review the latest failures.",
       count: failedRuns,
-      route: "/execution",
+      route: "/reports",
       icon: <WarningAmberOutlinedIcon fontSize="small" />,
     });
   }

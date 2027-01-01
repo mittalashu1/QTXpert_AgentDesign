@@ -322,6 +322,29 @@ class AutopilotDashboardSummary(BaseModel):
     last_run_at: datetime | None = None
 
 
+class DashboardRun(BaseModel):
+    """One Test Execution or Autopilot run, counted the same way.
+
+    ``total`` is always the sum of the four counts, so each page can show the
+    same numbers for a run.
+    """
+
+    source: Literal["execution", "autopilot"]
+    run_id: str
+    job_id: str | None = None
+    name: str
+    status: str
+    started_at: datetime
+    finished_at: datetime | None = None
+    provider: str | None = None
+    device_name: str | None = None
+    total: int = 0
+    passed: int = 0
+    failed: int = 0
+    blocked: int = 0
+    not_run: int = 0
+
+
 class DashboardSummary(BaseModel):
     requirements: int
     test_cases: int
@@ -340,6 +363,11 @@ class DashboardSummary(BaseModel):
     blocked_tests: int = 0
     skipped_tests: int = 0
     pending_tests: int = 0
+    # Cases in Test Design plus Autopilot cases that were not copied there.
+    designed_cases: int = 0
+    # The newest run that has cases, from Test Execution or Autopilot.
+    latest_run: DashboardRun | None = None
+    recent_activity: list[DashboardRun] = Field(default_factory=list)
     autopilot: AutopilotDashboardSummary = Field(default_factory=AutopilotDashboardSummary)
 
 

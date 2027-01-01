@@ -32,6 +32,18 @@ def test_workspace_activity_reads_the_same_saved_run():
     assert autopilot._workspace_activity(job, now).state == "discovering"
 
 
+def test_workspace_activity_counts_every_case_in_the_run(monkeypatch):
+    now = datetime.now(timezone.utc)
+    run = AutopilotSuiteRunStatus(
+        run_id="phone-run", status="running", activity="execution", updated_at=now.isoformat(),
+        completed_cases=57, remaining_cases=12,
+    )
+    job = SimpleNamespace(job_id="job", status="analyzed", phase="running", updated_at=now, suite_run=run.model_dump())
+    monkeypatch.setitem(autopilot._SUITE_CASES_WAITING, "phone-run", 24)
+    activity = autopilot._workspace_activity(job, now)
+    assert (activity.cases_checked, activity.total_cases) == (81, 93)
+
+
 def test_workspace_activity_distinguishes_fresh_analysis_from_an_abandoned_job():
     now = datetime.now(timezone.utc)
     job = SimpleNamespace(
