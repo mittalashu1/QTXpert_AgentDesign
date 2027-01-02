@@ -722,6 +722,8 @@ class AutopilotSurface(BaseModel):
     latest_created_at: str
     latest_updated_at: str
     is_current: bool = True
+    # Together these are the Autopilot cases that the Dashboard counts.
+    case_count: Optional[int] = None
 
 
 class AutopilotJobStatus(BaseModel):
@@ -1093,6 +1095,8 @@ class AutopilotDiscoveryRequest(AutopilotExecutionRequest):
     full_uat_exploration: bool = False
     confirm_isolated_uat: bool = False
     continuation_token: Optional[str] = Field(default=None, max_length=512)
+    # The page asks for one short pass after the other. Go on without it when it is closed.
+    finish_without_page: bool = Field(default=False, exclude=True)
 
 
 class DiscoveredControl(BaseModel):

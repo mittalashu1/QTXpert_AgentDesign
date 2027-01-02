@@ -293,7 +293,7 @@ export default function DashboardPage() {
   }), [activeWorkCount, data, passRate]);
   const metricCaptions: Record<MetricKey, string> = {
     active_work: "Running now",
-    test_cases: "Designed",
+    test_cases: autopilotActivity.report_tabs > 1 && data?.designed_cases === autopilotActivity.generated_test_cases ? `In ${autopilotActivity.report_tabs} analyses` : "Designed",
     attention_areas: "To triage",
     pass_rate: latestRun ? `${latestRun.passed} of ${latestRun.total} in latest run` : "No results yet",
   };
@@ -303,7 +303,8 @@ export default function DashboardPage() {
     active_work: activeRun ? runPath(activeRun) : "/autopilot",
     // Cases that were not copied to Test design are in the Autopilot test plan.
     test_cases: data && data.designed_cases > data.test_cases
-      ? `/autopilot?${new URLSearchParams({ ...(latestAutopilotRun?.job_id ? { job: latestAutopilotRun.job_id } : undefined), view: "plan" })}`
+      ? autopilotActivity.report_tabs > 1 ? "/autopilot?view=analyses"
+        : `/autopilot?${new URLSearchParams({ ...(latestAutopilotRun?.job_id ? { job: latestAutopilotRun.job_id } : undefined), view: "plan" })}`
       : "/design",
     attention_areas: "/reports?show=defects",
     pass_rate: latestRun ? runPath(latestRun) : "/reports",
@@ -359,7 +360,7 @@ export default function DashboardPage() {
         step: "04",
         title: "Execute",
         description: "Run selected checks in the approved execution mode.",
-        to: "/execution",
+        to: latestAutopilotRun ? runPath(latestAutopilotRun) : "/autopilot",
         icon: <PlayArrowRoundedIcon />,
         state: executed > 0 ? "ready" : "pending",
         stateLabel: executed > 0 ? `${executed} checked` : selected > 0 ? `${selected} selected` : "Not run",
@@ -385,7 +386,7 @@ export default function DashboardPage() {
         stateLabel: reportCount > 0 ? `${reportCount} reports` : "Pending",
       },
     ];
-  }, [autopilotActivity, autopilotCases, autopilotChecked]);
+  }, [autopilotActivity, autopilotCases, autopilotChecked, latestAutopilotRun]);
 
   const openCustomize = () => {
     setDraftPreferences(copyPreferences(preferences));

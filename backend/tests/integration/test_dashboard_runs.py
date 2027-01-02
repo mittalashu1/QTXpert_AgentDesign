@@ -121,3 +121,13 @@ async def test_runs_copied_into_the_history_get_their_start_time(world, monkeypa
             await db.refresh(row)
     assert copied.started_at == started
     assert recorded.started_at == recorded_at
+
+
+async def test_saved_analyses_add_up_to_the_designed_cases(world):
+    await add_job(world)
+    await add_job(world, analysis={"tests": [{"id": "1"}]}, surface_key="another")
+    await add_job(world, analysis=None, surface_key="not analyzed")
+    saved = await world.client.get("/api/v1/autopilot/report-tabs", headers={"X-QTXpert-Project-Id": str(world.project.id)})
+    assert sorted(item["case_count"] or 0 for item in saved.json()) == [0, 1, 93]
+    # Test Design holds two more.
+    assert (await dashboard(world))["designed_cases"] == 94 + 2
