@@ -53,6 +53,7 @@ class UploadRepositoryService:
     MEDIA_EXTENSIONS = {"mp4", "mov", "webm", "png", "jpg", "jpeg"}
     REUSABLE_DOCUMENT_EXTENSIONS = DOCUMENT_EXTENSIONS | TEST_DATA_EXTENSIONS
     NON_DOCUMENT_CATEGORIES = MOBILE_EXTENSIONS | MEDIA_EXTENSIONS | {"autopilot_evidence", "execution_evidence"}
+    EVIDENCE = ("autopilot_evidence", "execution_evidence", "execution_report")
     NON_DOCUMENT_SOURCES = {"test_data", "autopilot_evidence", "execution_report"}
 
     @classmethod
@@ -412,8 +413,9 @@ class UploadRepositoryService:
             )
         )
 
-    @staticmethod
+    @classmethod
     async def list_owned(
+        cls,
         db: AsyncSession,
         owner_id: UUID,
         *,
@@ -428,6 +430,13 @@ class UploadRepositoryService:
         )
         if category:
             query = query.where(UploadedAsset.category == category)
+        else:
+            # A run saves hundreds of screenshots, which would push the files that
+            # people added out of the newest ones. Evidence is shown with its run.
+            query = query.where(
+                func.coalesce(UploadedAsset.category, "").not_in(cls.EVIDENCE),
+                func.coalesce(UploadedAsset.source_module, "").not_in(cls.EVIDENCE),
+            )
         if extension:
             extensions = [item.strip().lower().lstrip(".") for item in extension.split(",") if item.strip()]
             query = query.where(UploadedAsset.extension.in_(extensions))

@@ -210,6 +210,8 @@ _SUITE_DEADLINES: dict[str, float] = {}
 _SUITE_EXPLORING: dict[str, tuple[float, int, int]] = {}
 # Exploring ends here. What is left is explored by the next run.
 _EXPLORE_LIMIT_SECONDS = 60 * 60
+# An open page asks for the next pass within a few seconds, or within 30 after a lost answer.
+_PAGE_IS_GONE_SECONDS = 45
 _SUITE_RESTING: dict[str, bool] = {}
 # An estimate from fewer cases than this would jump around.
 _ESTIMATE_AFTER_CASES = 5
@@ -4429,6 +4431,7 @@ async def get_autopilot_report_tabs(
     service = _service(settings)
     project_id = await _active_project(db, user, x_qtxpert_project_id, settings)
     records: list[AutopilotJob] = []
+    case_counts: dict[str, Optional[int]] = {}
     try:
         query = select(AutopilotJob).options(*job_list_options()).where(
             AutopilotJob.owner_id == user.id,
@@ -4457,6 +4460,12 @@ async def get_autopilot_report_tabs(
             records.append(record)
         if changed:
             await db.commit()
+        # Counted by the database, because the analyses are too large to load for a list.
+        cases = AutopilotJob.analysis["tests"]
+        case_counts = dict((await db.execute(
+            select(AutopilotJob.job_id, case((func.json_typeof(cases) == "array", func.json_array_length(cases))))
+            .where(AutopilotJob.job_id.in_([record.job_id for record in records]))
+        )).all())
     except Exception as exc:  # pragma: no cover - exercised by degraded storage
         try:
             await db.rollback()
@@ -4485,6 +4494,7 @@ async def get_autopilot_report_tabs(
                 "latest_created_at": record.created_at.isoformat(),
                 "latest_updated_at": record.updated_at.isoformat(),
                 "surface_version": int(getattr(record, "surface_version", None) or 1),
+                "case_count": case_counts.get(record.job_id),
             })
     else:
         for job in await service.list_local_jobs(str(user.id), str(project_id) if project_id else None):
@@ -6442,6 +6452,7 @@ async def resume_autopilot_checkpoint(
 async def run_autopilot_discovery(
     job_id: str,
     payload: AutopilotDiscoveryRequest,
+    background_tasks: BackgroundTasks,
     user: Annotated[User, Depends(get_current_user)],
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
@@ -6451,6 +6462,8 @@ async def run_autopilot_discovery(
         payload.run_instructions is not None or payload.reuse_existing_test_data is not None
         or payload.test_data_selection is not None
     )
+    # Not a setting of the crawl, so that it is not saved with it.
+    finish_without_page = payload.finish_without_page and not payload.observe_only
     service = _service(settings)
     # The exploration can roll back this session, which expires the user.
     owner_id = user.id
@@ -6473,6 +6486,7 @@ async def run_autopilot_discovery(
     await _close_lost_phase(service, job, lost=lost_phase)
     if payload.full_uat_exploration:
         settings = await _settings_for_job(db, settings, record)
+    previous = _record_discovery(record, job) if payload.continuation_token else None
     async with watch_stop_request(job_id, enabled=record is not None):
         result = await _discover_autopilot_target(
             job_id, payload, user, settings, db,
@@ -6481,7 +6495,66 @@ async def run_autopilot_discovery(
     # The page asks for the next pass while there is more to explore.
     if record is not None and not result.can_continue and _discovery_is_ready_for_cases(result):
         await _send_newest_cases_to_test_design(service, db, job_id, owner_id)
+    if record is not None and finish_without_page and _may_explore_further(previous, result):
+        background_tasks.add_task(_finish_exploring_without_page, job_id, owner_id, payload, settings, result)
     return result
+
+
+def _may_explore_further(previous: Optional[AutopilotDiscoveryResult], result: AutopilotDiscoveryResult) -> bool:
+    """The page's own rule for asking for another pass."""
+    advanced = previous is None or (
+        result.screen_count > previous.screen_count
+        or result.control_count > previous.control_count
+        or len(result.transitions) > len(previous.transitions)
+        or result.unvisited_edge_count < previous.unvisited_edge_count
+    )
+    waits_for_input = any(map(is_blocking_input_request, result.input_requests))
+    return bool(
+        advanced and result.can_continue and result.exploration_cursor
+        and (result.target_kind == "web" or result.authenticated_surface_observed or not waits_for_input)
+    )
+
+
+async def _finish_exploring_without_page(
+    job_id: str, owner_id: UUID, payload: AutopilotDiscoveryRequest, settings: Settings,
+    result: AutopilotDiscoveryResult,
+) -> None:
+    """Explore the rest when the page that asked for it was closed or lost its connection."""
+    started = time.monotonic()
+    while time.monotonic() - started < _EXPLORE_LIMIT_SECONDS:
+        # An open page asks for the next pass at once, and that pass then has a successor of its own.
+        await asyncio.sleep(_PAGE_IS_GONE_SECONDS)
+        try:
+            async with AsyncSessionLocal() as db:
+                user = await db.get(User, owner_id)
+                record = await db.scalar(select(AutopilotJob).where(
+                    AutopilotJob.job_id == job_id, AutopilotJob.owner_id == owner_id,
+                ))
+                if user is None or record is None or record.stop_requested:
+                    return
+                service = _service(settings)
+                job = await service.load_job(job_id)
+                saved = _record_discovery(record, job)
+                if saved is None or saved.exploration_cursor != result.exploration_cursor:
+                    return
+                _ensure_runtime_operation_available(job, record, "start Runtime Discovery")
+                logger.info("autopilot_exploring_without_page job_id=%s screens=%s", job_id, saved.screen_count)
+                previous = result
+                async with watch_stop_request(job_id):
+                    result = await _discover_autopilot_target(
+                        job_id, payload.model_copy(update={"continuation_token": previous.exploration_cursor}),
+                        user, settings, db,
+                    )
+                if not result.can_continue and _discovery_is_ready_for_cases(result):
+                    await _send_newest_cases_to_test_design(service, db, job_id, owner_id)
+        except HTTPException as exc:
+            logger.info("autopilot_exploring_without_page_ended job_id=%s: %s", job_id, exc.detail)
+            return
+        except Exception:
+            logger.exception("Autopilot could not explore the rest job_id=%s", job_id)
+            return
+        if not _may_explore_further(previous, result):
+            return
 
 
 _DISCOVERY_STOPPED = "Discovery stopped. Observed screens and evidence were saved."

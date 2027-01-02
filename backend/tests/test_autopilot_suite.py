@@ -725,6 +725,64 @@ async def test_a_slow_case_ends_its_phone_session_and_not_the_run(tmp_path, monk
         assert len(sessions) == 1 and set(statuses.values()) == {"blocked"}
 
 
+@pytest.mark.asyncio
+async def test_finished_cases_are_saved_while_the_phone_session_goes_on(tmp_path, monkeypatch):
+    apk = tmp_path / "demo.apk"
+    apk.write_bytes(b"synthetic test APK")
+    first = _test_ir([QTXIRStep(action="inspect_ui", description="Inspect the first screen")])
+    cases = [first.model_copy(update={"test_id": f"case-{number}"}) for number in range(2)]
+
+    async def value(result):
+        return result
+
+    async def close():
+        return None
+
+    prototype = SimpleNamespace(
+        load_job=lambda _id: value({"apk_path": str(apk), "target_kind": "android"}),
+        load_analysis=lambda _id: value(SimpleNamespace(package_name="com.qtx.demo", main_activity=".MainActivity")),
+        _stop_device_farm_session=lambda *_args: value(None),
+    )
+    service = AutopilotSuiteService(Settings(), prototype)
+    monkeypatch.setattr("app.services.autopilot_suite._SAVE_CASES_EVERY_SECONDS", 0.01)
+    monkeypatch.setattr(
+        "app.services.autopilot_suite.AutopilotIRCompiler.compile_bundle",
+        lambda *_args, **_kwargs: SimpleNamespace(tests=cases),
+    )
+    monkeypatch.setattr(
+        "app.services.autopilot_suite.LocalAutopilotTransport.open",
+        lambda *_args: value(SimpleNamespace(close=close, interruption=None)),
+    )
+    first_is_saved = Event()
+    saves = []
+
+    async def save(result):
+        saves.append((result.executed_count, result.passed_count, result.remaining_count))
+        first_is_saved.set()
+        return result.model_copy(update={"tests": [
+            item.model_copy(update={"evidence": {"saved": True}}) for item in result.tests
+        ]})
+
+    def run(*_args, on_case_complete, **_kwargs):
+        done = []
+        for number in range(2):
+            done.append(AutopilotSuiteTestResult(test_id=f"case-{number}", title="Case", status="passed", evidence={}))
+            on_case_complete(done[-1])
+            assert first_is_saved.wait(5), "The first case was not saved before the second one ended"
+        return done
+
+    monkeypatch.setattr(service, "_run_sync", run)
+
+    result = await service.run(
+        "saved", AutopilotSuiteRequest(provider="local_runner", run_all_eligible=True), None,
+        local_target=object(), on_batch_complete=save,
+    )
+
+    assert saves[0] == (1, 1, 1)
+    assert result.passed_count == result.executed_count == 2
+    assert result.tests[0].evidence == {"saved": True}, "Evidence must not be put in storage twice"
+
+
 def test_suite_runner_supports_only_explicit_ir_allowlist():
     service = AutopilotSuiteService(Settings(), prototype=object())
     safe = _test_ir([
@@ -1573,6 +1631,24 @@ def _faq_source(*labels):
         f'enabled="true" bounds="[0,{index * 90}][700,{index * 90 + 80}]" />' for index, label in enumerate(labels)
     )
     return f"<hierarchy>{nodes}</hierarchy>"
+
+
+def test_the_open_page_wins_over_one_that_shares_a_few_words():
+    service = AutopilotSuiteService(Settings(), prototype=object())
+    toolbar = ["Search", "Create a new note", "More options", "text note view", "notes scrollview"]
+    notes = _faq_page("screen-001", *toolbar, "Insert text here", name="Notes")
+    search = _faq_page("screen-002", *toolbar, "Insert text here", "search query", "Previous", "Next", "Close", name="Search")
+    settings = _faq_page("screen-005", "Back", "Settings", "Text", "Font size", "Language", "Look", name="Settings")
+    discovery = _navigation_discovery().model_copy(update={"screens": [notes, search, settings], "transitions": []})
+    driver = _Driver()
+    for labels, expected in (
+        # A note was typed, so the page no longer shows its hint.
+        ([*toolbar, "Milk and bread"], "screen-001"),
+        ([*toolbar, "Milk and bread", "search query", "Previous", "Next", "Close"], "screen-002"),
+        (["Back", "Settings", "Text", "Font size", "Sprache"], "screen-005"),
+    ):
+        driver.page_source = _faq_source(*labels)
+        assert service._identify_discovered_screen(driver, discovery, "com.qtx.demo").screen_id == expected
 
 
 def test_a_page_that_was_saved_twice_is_still_recognised(monkeypatch):

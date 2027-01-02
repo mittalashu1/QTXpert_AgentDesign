@@ -458,7 +458,7 @@ export default function TestReportsPage() {
                     <Typography variant="body2" fontWeight={800}>Run {run.iteration}</Typography>
                     <Chip size="small" {...runOutcome(counts)} />
                     {counts.total === 0 ? <Chip size="small" variant="outlined" label="No cases run yet" /> : <>
-                      <Chip size="small" variant="outlined" label={`${counts.total} cases`} />
+                      <Chip size="small" variant="outlined" label={`${counts.total} ${counts.total === 1 ? "case" : "cases"}`} />
                       <Chip size="small" variant="outlined" color="success" label={`${counts.passed} passed`} />
                       <Chip size="small" variant="outlined" color="error" label={`${counts.failed} failed`} />
                       <Chip size="small" variant="outlined" color="warning" label={`${counts.blocked} blocked`} />

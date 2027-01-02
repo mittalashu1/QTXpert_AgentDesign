@@ -13,7 +13,7 @@ import logging
 import re
 import time
 import xml.etree.ElementTree as ET
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Lock
@@ -59,6 +59,7 @@ from app.services.autopilot_instructions import SERVER_ADDRESS_PREFIX, is_primar
 _LOGGER = logging.getLogger("qtxpert")
 # Many banks lock an account after three wrong attempts.
 _SIGN_IN_ATTEMPTS = 2
+_SAVE_CASES_EVERY_SECONDS = 20
 
 
 # The phone shows a page that the saved map cannot place, or cannot leave.
@@ -196,9 +197,14 @@ class AutopilotSuiteService:
                 if on_case_progress is not None:
                     on_case_progress(already_checked + batch_checked)
 
+            async def cases_complete(part: AutopilotSuiteResult) -> AutopilotSuiteResult | None:
+                part = part.model_copy(update={"execution_mode": request.execution_mode})
+                return await on_batch_complete(part if combined is None else self._merge_batches(combined, part))
+
             result = await self._run_batch(
                 job_id, batch_request, discovery, setup, input_values, sensitive_input_keys,
                 local_target=local_target,
+                **({"on_cases_complete": cases_complete} if on_batch_complete is not None else {}),
                 **({"on_case_progress": case_progress} if on_case_progress is not None else {}),
                 **({"run_deadline": run_deadline} if run_deadline is not None else {}),
             )
@@ -266,6 +272,7 @@ class AutopilotSuiteService:
         *,
         local_target: LocalAndroidTarget | None = None,
         on_case_progress: Callable[[int], None] | None = None,
+        on_cases_complete: Callable[[AutopilotSuiteResult], Awaitable[AutopilotSuiteResult | None]] | None = None,
         run_deadline: float | None = None,
     ) -> AutopilotSuiteResult:
         job = await self.prototype.load_job(job_id)
@@ -413,6 +420,53 @@ class AutopilotSuiteService:
                     completed_runtime[result.test_id] = result
                     if on_case_progress is not None:
                         on_case_progress(len(static_results) + len(completed_runtime))
+
+        # A phone session can take 15 minutes. Its finished cases are saved
+        # meanwhile, so that they show and survive a restart of the server.
+        saved_cases: dict[str, AutopilotSuiteTestResult] = {}
+
+        async def save_finished_cases() -> None:
+            with progress_lock:
+                finished_cases = list(completed_runtime.values())
+            if len(finished_cases) <= len(saved_cases):
+                return
+            tests = [*static_results, *(saved_cases.get(item.test_id, item) for item in finished_cases), *deferred_results]
+            counts = Counter(item.status for item in tests)
+            saved = await on_cases_complete(AutopilotSuiteResult(
+                job_id=job_id, status="partial", target_kind=target_kind, target_url=job.get("target_url"),
+                provider=request.provider, started_at=started.isoformat(), finished_at=datetime.now(timezone.utc).isoformat(),
+                duration_seconds=round(time.perf_counter() - start_perf, 2), device_name=request.device_name,
+                selected_count=len(selected), executed_count=len(static_results) + len(finished_cases),
+                deferred_count=len(deferred), passed_count=counts["passed"], failed_count=counts["failed"],
+                skipped_count=counts["blocked"] + counts["skipped"], bucket_counts=self._bucket_counts(selected),
+                remaining_count=max(0, len(runtime_candidates) - len(finished_cases)), tests=tests,
+            ))
+            if saved is not None:
+                finished_ids = {item.test_id for item in finished_cases}
+                saved_cases.update((item.test_id, item) for item in saved.tests if item.test_id in finished_ids)
+
+        async def saving_finished_cases(session: Awaitable[list[AutopilotSuiteTestResult]]) -> list[AutopilotSuiteTestResult]:
+            if on_cases_complete is None:
+                return await session
+            ended = asyncio.Event()
+
+            async def keep_saving() -> None:
+                while not ended.is_set():
+                    try:
+                        await asyncio.wait_for(ended.wait(), timeout=_SAVE_CASES_EVERY_SECONDS)
+                    except TimeoutError:
+                        try:
+                            await save_finished_cases()
+                        except Exception:
+                            _LOGGER.warning("Finished cases could not be saved yet job_id=%s", job_id, exc_info=True)
+
+            saver = asyncio.create_task(keep_saving())
+            try:
+                return await session
+            finally:
+                # A save that has started puts evidence in storage, so let it finish.
+                ended.set()
+                await saver
 
         try:
             if not apk_path.is_file() and not request.appium_app:
@@ -570,7 +624,7 @@ class AutopilotSuiteService:
                         "paused_between_cases": paused_between_cases,
                         "started_cases": started_cases,
                     }
-                results = await asyncio.wait_for(
+                results = await saving_finished_cases(asyncio.wait_for(
                     asyncio.to_thread(
                         self._run_sync,
                         job_id,
@@ -594,11 +648,12 @@ class AutopilotSuiteService:
                         **batch_options,
                     ),
                     timeout=window,
-                )
+                ))
+                results = [saved_cases.get(item.test_id, item) for item in results]
         except Exception as exc:
             stop_runtime.set()
             with progress_lock:
-                completed_on_device = completed_runtime.copy()
+                completed_on_device = {**completed_runtime, **saved_cases}
             completed_results = static_results + list(completed_on_device.values())
             finished = datetime.now(timezone.utc)
             # A session that is connected to the provider but showing system
@@ -2875,6 +2930,11 @@ class AutopilotSuiteService:
         if not ranked:
             return None
 
+        # "Text" on the settings page is also part of the note field's name. A page
+        # that is there almost completely outweighs a few words of another one.
+        fullest = max(ranked, key=lambda item: (item[1], item[2]))
+        if fullest[2] >= 3 and fullest[1] - ranked[0][1] >= 0.4:
+            ranked.sort(key=lambda item: (item[1], item[2]), reverse=True)
         unique_matches, score, matches, best = ranked[0]
         ranked = [ranked[0], *(item for item in ranked[1:] if item[3].screen_id not in copies[best.screen_id])]
         runner_up_unique_matches = ranked[1][0] if len(ranked) > 1 else 0

@@ -361,6 +361,7 @@ type ReportTab = {
   report_tab_key?: string; surface_key: string; surface_identity: string; profile_id: string; target_kind: TargetKind;
   target_url?: string | null; filename: string; latest_job_id: string; latest_status: string;
   surface_version?: number; version_count?: number; latest_created_at: string; latest_updated_at: string; is_current: boolean;
+  case_count?: number | null;
 };
 type AutopilotInputRequest = {
   key: string; label: string; category: "credential" | "environment" | "test_data" | "approval" | "acceptance" | "integration";
@@ -777,6 +778,7 @@ function SavedAnalyses({ reportTabs, profiles, activeReportTabKey, loading, onSe
         <Typography variant="body2" fontWeight={700} sx={{ overflowWrap: "anywhere" }}>{reportIdentityLabel(reportTab)}</Typography>
         <Typography variant="caption" color="text.secondary">
           {reportTargetLabel(reportTab.target_kind)} · {profile} · Analysis {reportTab.surface_version || reportTab.version_count || 1}
+          {reportTab.case_count ? ` · ${reportTab.case_count} ${reportTab.case_count === 1 ? "case" : "cases"}` : ""}
           {active ? " · Open" : ""}
         </Typography>
       </Button>;
@@ -1344,7 +1346,7 @@ export default function AutopilotPage() {
   });
   const [reportTabs, setReportTabs] = useState<ReportTab[]>([]);
   const [reportTabsLoading, setReportTabsLoading] = useState(false);
-  const [savedAnalysesOpen, setSavedAnalysesOpen] = useState(false);
+  const [savedAnalysesOpen, setSavedAnalysesOpen] = useState(searchParams.get("view") === "analyses");
   const [activeReportTabKey, setActiveReportTabKey] = useState("");
   const [duplicatePrompt, setDuplicatePrompt] = useState<{ message: string; existingJobId: string; createdAt: string } | null>(null);
   const [deleteReportOpen, setDeleteReportOpen] = useState(false);
@@ -2639,6 +2641,8 @@ export default function AutopilotPage() {
         skip_sign_in: skipSignIn,
         max_screens: 8,
         max_actions: 20,
+        // The server explores the rest when this page is closed.
+        finish_without_page: true,
       }, {
         timeout: 660000,
         onReconnect: reconnecting,
@@ -3196,7 +3200,7 @@ export default function AutopilotPage() {
   const canContinueDiscovery = Boolean(discovery?.can_continue && discovery.exploration_cursor
     && discovery.provider === currentExecutionTarget?.provider && discovery.device_name === currentExecutionTarget.device_name
     && (discovery.local_runner_id ?? null) === currentExecutionTarget.local_runner_id
-    && Boolean(discovery.transaction_journey_mapping_requested) === !runSafeSmokeOnly);
+    && (discovery.target_kind === "web" || Boolean(discovery.transaction_journey_mapping_requested) === !runSafeSmokeOnly));
   const releaseDecision = deviceWorkBusy || currentActivity?.state === "waiting_for_input" || currentActivity?.state === "stopped"
     ? "PENDING" : report?.recommendation ?? "PENDING";
   const reportPending = releaseDecision === "PENDING";
@@ -3415,7 +3419,7 @@ export default function AutopilotPage() {
     </Typography>
   </Box>;
   const continueDiscoveryButton = discovery?.exploration_cursor && canContinueDiscovery && (
-    <Button disabled={executionUnavailable || planAwaitingApproval}
+    <Button variant={planReady ? "text" : "contained"} disabled={executionUnavailable || planAwaitingApproval}
       onClick={() => void runDiscovery(discovery.job_id, discovery.exploration_cursor || undefined)}>
       Continue discovery
     </Button>
@@ -3651,7 +3655,7 @@ export default function AutopilotPage() {
               ? `${uploadProgress.percent}% uploaded`
               : uploadProgress || (busy && analysisStage === "reconnecting") ? targetName
               : suiteActive && suiteProgress?.activity === "execution" && (suiteProgress.cases_checked || suiteProgress.total_cases)
-              ? `${(suiteProgress.cases_checked ?? 0) + (suiteProgress.waiting_cases ?? 0)} ${suiteProgress.total_cases ? `of ${suiteProgress.total_cases + (suiteProgress.waiting_cases ?? 0)} ` : ""}cases checked${suiteProgress.waiting_cases ? ` · ${suiteProgress.waiting_cases} of them need setup` : ""}${suiteProgress.seconds_left ? ` · About ${Math.max(1, Math.round(suiteProgress.seconds_left / 60))} min left` : ""} · ${suiteProgress.resting ? "Waiting for the server to free memory, then the run continues by itself" : "Results are saved during the run"}`
+              ? `${(suiteProgress.cases_checked ?? 0) + (suiteProgress.waiting_cases ?? 0)} ${suiteProgress.total_cases ? `of ${suiteProgress.total_cases + (suiteProgress.waiting_cases ?? 0)} ` : ""}${!suiteProgress.total_cases && (suiteProgress.cases_checked ?? 0) + (suiteProgress.waiting_cases ?? 0) === 1 ? "case" : "cases"} checked${suiteProgress.waiting_cases ? ` · ${suiteProgress.waiting_cases} of them need setup` : ""}${suiteProgress.seconds_left ? ` · About ${Math.max(1, Math.round(suiteProgress.seconds_left / 60))} min left` : ""} · ${suiteProgress.resting ? "Waiting for the server to free memory, then the run continues by itself" : "Results are saved during the run"}`
               : liveDiscovery ? `${liveDiscovery.screen_count} ${liveDiscovery.screen_count === 1 ? "screen" : "screens"} observed${exploreTime ? ` · ${exploreTime}` : ""}`
               : suiteActive || activeActivity?.state === "discovering" || discoveryBusy
               ? [targetName, exploreTime].filter(Boolean).join(" · ")
@@ -3674,7 +3678,7 @@ export default function AutopilotPage() {
         <Stack direction={{ xs: "column", sm: "row" }} spacing={1} justifyContent="space-between">
           <Box>
             <Typography id="autopilot-review-title" variant="h6" fontWeight={800}>
-              {observedCheckpoint ? "Continue discovery" : planReady ? "Review test run" : "Discover application"}
+              {observedCheckpoint ? "Continue discovery" : planReady ? "Review test run" : canContinueDiscovery ? "Exploring is not finished" : "Discover application"}
             </Typography>
             {activeTargetKind !== "web" && (analysis.version_name || analysis.version_code) && <Typography variant="body2" color="text.secondary">
               {[analysis.version_name && `Version ${analysis.version_name}`, analysis.version_code && `build ${analysis.version_code}`].filter(Boolean).join(" · ")}
@@ -3741,7 +3745,7 @@ export default function AutopilotPage() {
                 onChange={(event) => setTransactionsSkippedJobId(event.target.checked ? null : analysis.job_id)} />}
                 label="Complete transactions, such as orders, payments and forms" />
               {!testSystem.data.set_by_server && <Button size="small" onClick={() => { setTestSystemError(""); setTestSystemDialog("withdraw"); }}>
-                Not a test system</Button>}
+                Stop allowing transactions</Button>}
             </Stack>
             : <Stack direction={{ xs: "column", sm: "row" }} spacing={1} alignItems={{ sm: "center" }}>
               <Typography variant="body2" color="text.secondary">
@@ -3790,9 +3794,10 @@ export default function AutopilotPage() {
           </Stack>
         </> : <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
           {currentExecutionTarget?.provider === "local_runner" && !scopeExpanded && <Box sx={{ width: "100%" }}>{keepAppDataChoice}</Box>}
-          <Button variant="contained" disabled={executionUnavailable} startIcon={<TravelExploreOutlinedIcon />}
-            onClick={() => planAwaitingApproval ? void approvePlanAndDiscover() : void runDiscovery()}>Run discovery</Button>
           {continueDiscoveryButton}
+          <Button variant={continueDiscoveryButton ? "text" : "contained"} disabled={executionUnavailable} startIcon={<TravelExploreOutlinedIcon />}
+            onClick={() => planAwaitingApproval ? void approvePlanAndDiscover() : void runDiscovery()}>
+            {continueDiscoveryButton ? "Start over" : "Run discovery"}</Button>
         </Stack>}
         {(!artifactAvailable || runtimeTargetIssue && (!scopeExpanded || runtimeTargetIssue !== startTargetIssue)) && <Alert severity="info"
           action={!scopeExpanded && <Button size="small" color="inherit" onClick={openScopeSetup}>Open setup</Button>}>
