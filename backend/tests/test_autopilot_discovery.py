@@ -2490,3 +2490,51 @@ def test_entry_screen_skips_sparse_startup_surface():
     assert AutopilotDiscoveryService.select_entry_screen([sparse, login_landing]) is login_landing
     assert AutopilotDiscoveryService.select_entry_screen([sparse]) is sparse
     assert AutopilotDiscoveryService.select_entry_screen([]) is None
+
+
+_SETTINGS_XML = """<hierarchy>
+<node package="a.b" class="android.widget.RelativeLayout" resource-id="a.b:id/settings_font_size_holder" clickable="true" enabled="true" bounds="[0,100][700,200]">
+  <node package="a.b" class="android.widget.TextView" resource-id="a.b:id/settings_font_size_label" text="Font size" enabled="true" bounds="[20,110][400,190]" />
+  <node package="a.b" class="android.widget.TextView" resource-id="a.b:id/settings_font_size" text="100%" enabled="true" bounds="[500,110][690,190]" />
+</node>
+<node package="a.b" class="android.widget.LinearLayout" resource-id="a.b:id/person" clickable="true" enabled="true" bounds="[0,200][700,300]">
+  <node package="a.b" class="android.widget.TextView" text="Milk and bread" enabled="true" bounds="[20,210][400,290]" />
+</node>
+<node package="a.b" class="android.widget.LinearLayout" resource-id="a.b:id/person" clickable="true" enabled="true" bounds="[0,300][700,400]">
+  <node package="a.b" class="android.widget.TextView" text="Call the bank" enabled="true" bounds="[20,310][400,390]" />
+</node>
+</hierarchy>"""
+
+
+def test_a_settings_row_has_the_words_that_people_read():
+    rows = [item for item in AutopilotDiscoveryService.parse_controls(_SETTINGS_XML) if item.clickable]
+    # The rows of a list hold the person's own data, so they keep their technical name.
+    assert [item.semantic_label for item in rows] == ["Font size", "person", "person"]
+    assert rows[0].locators[0].value == "a.b:id/settings_font_size_holder"
+
+
+def test_a_window_is_named_after_the_control_that_opened_it():
+    page = DiscoveredScreen(
+        screen_id="screen-001", fingerprint="1", controls=AutopilotDiscoveryService.parse_controls(_SETTINGS_XML),
+    )
+    sizes = [DiscoveredControl(control_id=size, semantic_label=size) for size in ("Small", "Medium", "Large")]
+    assert AutopilotDiscoveryService._dialog_name(page.controls[0], page, sizes) == "Font size"
+    # The same page after a tap is not a window, and a technical name helps nobody.
+    assert AutopilotDiscoveryService._dialog_name(page.controls[0], page, page.controls) is None
+    unnamed = page.controls[0].model_copy(update={"semantic_label": "settings font size holder"})
+    assert AutopilotDiscoveryService._dialog_name(unnamed, page, sizes) is None
+
+
+def test_one_page_that_android_reports_under_two_names_is_saved_once():
+    controls = [
+        DiscoveredControl(control_id=name, semantic_label=name, clickable=True)
+        for name in ("Search", "Create a new note", "More options", "Note", "Counter")
+    ]
+    screen = DiscoveredScreen(
+        screen_id="screen-001", fingerprint="1", package_name="a.b", activity_name=".MainActivity", controls=controls,
+    )
+    similar = AutopilotDiscoveryService._screen_similarity
+    assert similar(screen, "a.b", ".SplashActivity.Grey_black", controls) == 1
+    assert similar(screen, "a.b", ".SplashActivity.Grey_black", [
+        *controls[:4], DiscoveredControl(control_id="next", semantic_label="Next", clickable=True),
+    ]) == 0

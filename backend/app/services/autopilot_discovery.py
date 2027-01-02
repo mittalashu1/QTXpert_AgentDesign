@@ -1321,6 +1321,7 @@ class AutopilotDiscoveryService:
             for node in root.iter() if node.get("clickable") == "true" and node.get("package") and node.get("text")
         )
         tiles = cls._tile_captions(root)
+        clickable_ids = Counter(node.get("resource-id") for node in root.iter() if node.get("clickable") == "true")
         inside_labels = cls._labels_inside_inputs(root)
         for index, node in enumerate(root.iter()):
             attrs = {str(k): str(v) for k, v in node.attrib.items()}
@@ -1379,6 +1380,13 @@ class AutopilotDiscoveryService:
                 label, tile_locator = caption
                 locators = [DiscoveryLocator(strategy="xpath", value=tile_locator, confidence=0.93)]
             risk, reason = cls._risk(label, attrs)
+            row_name = None if caption or not clickable or input_capable else cls._row_name(node, attrs, clickable_ids)
+            if row_name:
+                # People read the words of a row, not its technical name.
+                label = row_name
+                named_risk, named_reason = cls._risk(label, attrs)
+                if named_risk == "blocked":
+                    risk, reason = named_risk, named_reason
             package = attrs.get("package", "")
             visible_text = attrs.get("text", "")
             quote = "'" if '"' in visible_text else '"'
@@ -1508,6 +1516,53 @@ class AutopilotDiscoveryService:
             control.model_copy(update={"input_kind": "test_data"}) if control.input_kind == "credential" else control
             for control in controls
         ]
+
+    @classmethod
+    def _row_name(cls, row: ET.Element, attrs: Mapping[str, str], clickable_ids: Mapping[Any, int]) -> Optional[str]:
+        """The words in a row of a settings page that has only a technical name of its own."""
+        # Rows of a list share one id, and their words are the person's data.
+        if clickable_ids[attrs.get("resource-id")] != 1 or any(
+            attrs.get(key, "").strip() for key in ("content-desc", "text", "hint", "label", "name")
+        ):
+            return None
+        inside = [node for node in row.iter() if node is not row]
+        if any(
+            node.get("clickable") == "true" or node.get("scrollable") == "true"
+            or node.get("class", "") in _INPUT_CLASSES or node.get("class", "") in _SCROLLABLE_CLASSES for node in inside
+        ):
+            return None
+        words = next((text for node in inside if (text := (node.get("content-desc") or node.get("text") or "").strip())), "")
+        if (
+            len(words) > 80 or len(re.findall(r"[^\W\d_]", words)) < 3 or _CHANGING_VALUE.search(words)
+            or cls._is_auth_entry_control(words)
+        ):
+            return None
+        return re.sub(r"\s+", " ", words)
+
+    @classmethod
+    def _dialog_name(
+        cls, trigger: Optional[DiscoveredControl], source: DiscoveredScreen, controls: list[DiscoveredControl],
+    ) -> Optional[str]:
+        """Name a window that opened over a page after the control that opened it.
+
+        Android reports the activity of the page below, whose name can be that of
+        the launcher icon.
+        """
+        if trigger is None:
+            return None
+        shown = {cls._normalize(item.semantic_label) for item in controls}
+        below = {cls._normalize(item.semantic_label) for item in source.controls}
+        if not shown or len(shown & below) * 2 >= len(shown):
+            return None
+        label = re.sub(r"\s+", " ", trigger.semantic_label).strip()
+        technical = cls._normalize((trigger.resource_id or "").rsplit("/", 1)[-1].replace("_", " "))
+        if (
+            3 <= len(label) <= 40 and cls._normalize(label) != technical and re.search(r"[^\W\d_]{3}", label)
+            and not _CHANGING_VALUE.search(label) and not _SUBMISSION_LABEL.match(cls._normalize(label))
+            and cls._normalize(label) not in {"cancel", "close", "back", "allow", "grant permission", "view", "imageview"}
+        ):
+            return label
+        return None
 
     @classmethod
     def _tile_captions(cls, root: ET.Element) -> dict[ET.Element, tuple[str, str]]:
@@ -1857,9 +1912,10 @@ class AutopilotDiscoveryService:
         """
         if (left.package_name or "") != (right_package or ""):
             return 0.0
-        if (left.activity_name or "") != (right_activity or ""):
-            return 0.0
         right_controls = list(right_controls)
+        # Android can name one page after the launcher icon or after its own class.
+        # Then only the same page with nearly the same content counts.
+        other_activity = (left.activity_name or "") != (right_activity or "")
         left_tabs = cls._active_tab_labels(left.controls)
         right_tabs = cls._active_tab_labels(right_controls)
         if left_tabs and right_tabs and left_tabs != right_tabs:
@@ -1895,7 +1951,10 @@ class AutopilotDiscoveryService:
         # looks alike.
         if left_inputs != right_inputs:
             return 0.0
-        return len(left_items & right_items) / len(left_items | right_items)
+        similarity = len(left_items & right_items) / len(left_items | right_items)
+        if other_activity and (similarity < 0.9 or len(left_items & right_items) < 5):
+            return 0.0
+        return similarity
 
     @classmethod
     def _merge_screen_controls(
@@ -3607,6 +3666,10 @@ class AutopilotDiscoveryService:
                     f"{title} \u00b7 {opened_as}" if taken and opened_as and opened_as.casefold() != title.casefold()
                     and not opened_as.startswith(title) else title
                 )
+            dialog = self._dialog_name(trigger_control, source_screen, controls) if (
+                not opened_as and not active_tabs and not is_ios and source_screen is not None
+                and fp != source_screen.fingerprint and (activity_name or "") == (source_screen.activity_name or "")
+            ) else None
             screen_number = next_screen_number
             screen_id = duplicate_screen_id or known_screen_id(package_name, activity_name, controls) or f"screen-{screen_number:03d}"
             if duplicate:
@@ -3675,7 +3738,7 @@ class AutopilotDiscoveryService:
                 fingerprint=fp,
                 package_name=package_name,
                 activity_name=activity_name,
-                journey=heading_module or opened_as or observed_journey_label(
+                journey=heading_module or opened_as or (source_screen.journey if dialog else None) or observed_journey_label(
                     DiscoveredScreen(
                         screen_id=screen_id,
                         fingerprint=fp,
@@ -3685,7 +3748,7 @@ class AutopilotDiscoveryService:
                     ),
                     screen_number,
                 ),
-                page_label=(heading if heading_module else None) or opened_as or observed_page_label(
+                page_label=(heading if heading_module else None) or opened_as or dialog or observed_page_label(
                     DiscoveredScreen(
                         screen_id=screen_id,
                         fingerprint=fp,

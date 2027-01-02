@@ -1336,3 +1336,12 @@ def test_followup_prompt_case_replays_observed_parent_denial():
     assert generated.steps[1].expected_resulting_prompt_id == followup.prompt_id
     assert generated.steps[2].target == "location_settings"
     assert generated.steps[2].value == "no-thanks"
+
+
+def test_a_menu_row_and_its_text_with_one_name_can_be_checked():
+    row = _control("row", "Share", value='//*[@clickable="true" and .//*[@text="Share"]]', locator="xpath")
+    text = _control("text", "Share", clickable=False, value="com.qtxpert.demo:id/title")
+    menu = _discovery().screens[0].model_copy(update={"controls": [text, row]})
+    compiler = AutopilotIRCompiler()
+    # Every row of the menu has the id "title", so only the locator with the words proves it.
+    assert compiler._best_control(menu, "Share", interaction=False) is row
