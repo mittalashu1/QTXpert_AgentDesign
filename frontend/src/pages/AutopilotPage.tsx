@@ -3200,7 +3200,7 @@ export default function AutopilotPage() {
   const canContinueDiscovery = Boolean(discovery?.can_continue && discovery.exploration_cursor
     && discovery.provider === currentExecutionTarget?.provider && discovery.device_name === currentExecutionTarget.device_name
     && (discovery.local_runner_id ?? null) === currentExecutionTarget.local_runner_id
-    && Boolean(discovery.transaction_journey_mapping_requested) === !runSafeSmokeOnly);
+    && (discovery.target_kind === "web" || Boolean(discovery.transaction_journey_mapping_requested) === !runSafeSmokeOnly));
   const releaseDecision = deviceWorkBusy || currentActivity?.state === "waiting_for_input" || currentActivity?.state === "stopped"
     ? "PENDING" : report?.recommendation ?? "PENDING";
   const reportPending = releaseDecision === "PENDING";
