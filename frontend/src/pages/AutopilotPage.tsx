@@ -30,7 +30,7 @@ import {
 import type { UploadProgress } from "@/services/uploadRequest";
 import { AutopilotActivity, DocumentContext } from "@/types/domain";
 import { useSelectedProject } from "@/hooks/useSelectedProject";
-import { caseOutcome, type CaseOutcome } from "@/utils/runs";
+import { caseOutcome, runOutcome, type CaseOutcome } from "@/utils/runs";
 import RepositoryDocumentsPicker from "@/components/RepositoryDocumentsPicker";
 import AutopilotTestDataPicker, { EMPTY_TEST_DATA_SELECTION, type TestDataSelection } from "@/components/AutopilotTestDataPicker";
 import RepositoryAssetPicker from "@/components/RepositoryAssetPicker";
@@ -308,7 +308,8 @@ type SuiteSelection = {
 type SuiteIteration = {
   run_id: string; job_id: string; iteration: number; status: SuiteRunStatus["status"];
   outcome?: SuiteResult["status"] | null; started_at: string; error?: string | null;
-  executed_count: number; selection?: SuiteSelection | null; case_result?: SuiteTestResult | null;
+  selected_count: number; executed_count: number; passed_count: number; failed_count: number;
+  selection?: SuiteSelection | null; case_result?: SuiteTestResult | null;
 };
 type SuiteHistory = { iterations: SuiteIteration[]; total: number };
 
@@ -1012,9 +1013,9 @@ function SuiteExecutionResults({
     groups.set(reason, (groups.get(reason) || 0) + 1);
     return groups;
   }, new Map<string, number>());
-  // "Partial" would read as unfinished. A run that ended early has an error.
-  const runLabel = (run: SuiteIteration) => run.status !== "completed" ? run.status
-    : run.outcome === "partial" && !run.error ? "finished" : run.outcome || run.status;
+  const runLabel = (run: SuiteIteration) => runOutcome({
+    status: run.status, total: run.selected_count, passed: run.passed_count, failed: run.failed_count,
+  }).label;
   const changePage = (next: number) => {
     setSelectedId(null);
     setOffset(next);

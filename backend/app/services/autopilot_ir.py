@@ -1873,6 +1873,14 @@ class AutopilotIRCompiler:
             )
         ]
         if exact:
+            if not interaction:
+                # A row and the text in it share a name, and either shows the words.
+                # Rows also share the id of their text, so a locator with the words is better.
+                def names_it(control: DiscoveredControl) -> tuple[bool, float]:
+                    locator = self._best_locator(control, interaction=False)
+                    return (locator is not None and literal in locator.value.casefold(), locator.confidence if locator else 0)
+
+                return max(exact, key=names_it)
             # Two buttons can share a name. The case knows which one it is about.
             return exact[0] if len(exact) == 1 else next(
                 (control for control in exact if control.control_id == control_id), None,
