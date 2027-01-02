@@ -34,6 +34,7 @@ import { dashboardApi, executionPlansApi, executionsApi, defectsApi, uploadsApi 
 import { useSelectedProject } from "@/hooks/useSelectedProject";
 import LoadFailedAlert from "@/components/LoadFailedAlert";
 import PageHeader from "@/components/PageHeader";
+import ProjectDefects from "@/components/ProjectDefects";
 import DefectIssue from "@/components/DefectIssue";
 import DefectLogDialog, { DefectSubmission } from "@/components/DefectLogDialog";
 import { usePhoneName } from "@/hooks/useLaptops";
@@ -358,6 +359,7 @@ export default function TestReportsPage() {
     onSuccess: () => {
       setDefectTarget(null);
       setDefectError("");
+      void queryClient.invalidateQueries({ queryKey: ["defects", selectedProjectId] });
       void queryClient.invalidateQueries({ queryKey: ["executions", selectedProjectId] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard", selectedProjectId] });
     },
@@ -423,6 +425,8 @@ export default function TestReportsPage() {
   return <Box>
     <PageHeader title="Test reports" description="A concise, traceable view of every execution, result and evidence trail." actions={<Tooltip title="Refresh reports"><IconButton onClick={() => { void runs.refetch(); void summary.refetch(); void latestAutopilotJob.refetch(); if (latestAutopilotJob.data?.job_id) { void autopilotExecutions.refetch(); void autopilotRuns.refetch(); } }} aria-label="Refresh reports"><RefreshOutlinedIcon /></IconButton></Tooltip>} />
     <Grid container spacing={1.5} sx={{ mb: 2.5 }}>{metricCards.map(([label, value, helper, open]) => <Grid key={label} size={{ xs: 6, md: 3 }}><Card variant="outlined" sx={{ height: "100%" }}><CardActionArea disabled={!open} onClick={open} sx={{ height: "100%" }}><CardContent sx={{ p: 1.5, "&:last-child": { pb: 1.5 } }}><Typography variant="caption" color="text.secondary">{label}</Typography><Typography variant="h5" sx={{ mt: 0.35, fontWeight: 800 }}>{value}</Typography><Typography variant="caption" color="text.secondary">{helper}</Typography></CardContent></CardActionArea></Card></Grid>)}</Grid>
+
+    <ProjectDefects projectId={selectedProjectId} focus={searchParams.get("show") === "defects"} />
 
     <Card variant="outlined" sx={{ mb: 2.5 }}>
       <CardContent sx={{ p: 1.75, "&:last-child": { pb: 1.75 } }}>

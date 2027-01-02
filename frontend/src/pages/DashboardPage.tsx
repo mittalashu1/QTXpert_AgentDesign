@@ -259,7 +259,7 @@ export default function DashboardPage() {
     const awaitingAutomation = Math.max(data.test_cases - data.automation_candidates, 0);
     const items: ActionItem[] = [];
     if (data.open_defects > 0) {
-      items.push({ key: "open-defects", count: data.open_defects, title: "Open defects", detail: "Review and triage the recorded defects.", route: "/reports" });
+      items.push({ key: "open-defects", count: data.open_defects, title: "Open defects", detail: "Review and triage the recorded defects.", route: "/reports?show=defects" });
     }
     if (failedTests > 0) {
       items.push({ key: "failed-tests", count: failedTests, title: "Failed in the latest run", detail: "Open the run and review its failed cases.", route: latestRunPath("failed") });
@@ -298,15 +298,18 @@ export default function DashboardPage() {
     pass_rate: latestRun ? `${latestRun.passed} of ${latestRun.total} in latest run` : "No results yet",
   };
   const activeRun = data?.recent_activity.find(isRunActive);
+  const latestAutopilotRun = data?.recent_activity.find((run) => run.source === "autopilot" && run.total > 0);
   const metricRoutes: Record<MetricKey, string> = {
     active_work: activeRun ? runPath(activeRun) : "/autopilot",
-    test_cases: "/design",
-    attention_areas: "/reports",
+    // Cases that were not copied to Test design are in the Autopilot test plan.
+    test_cases: data && data.designed_cases > data.test_cases
+      ? `/autopilot?${new URLSearchParams({ ...(latestAutopilotRun?.job_id ? { job: latestAutopilotRun.job_id } : undefined), view: "plan" })}`
+      : "/design",
+    attention_areas: "/reports?show=defects",
     pass_rate: latestRun ? runPath(latestRun) : "/reports",
   };
   // Oldest first, so that the newest result is at the end.
   const trend = (data?.recent_activity ?? []).filter((run) => run.total > 0 && !isRunActive(run)).slice(0, 5).reverse();
-  const latestAutopilotRun = data?.recent_activity.find((run) => run.source === "autopilot" && run.total > 0);
   const autopilotCases = latestAutopilotRun?.total ?? autopilotActivity.selected_tests;
   const autopilotChecked = latestAutopilotRun
     ? latestAutopilotRun.total - latestAutopilotRun.not_run
