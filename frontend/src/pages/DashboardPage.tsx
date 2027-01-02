@@ -383,7 +383,7 @@ export default function DashboardPage() {
         to: "/reports",
         icon: <AssessmentOutlinedIcon />,
         state: reportCount > 0 ? "ready" : "pending",
-        stateLabel: reportCount > 0 ? `${reportCount} reports` : "Pending",
+        stateLabel: reportCount > 0 ? `${reportCount} ${reportCount === 1 ? "report" : "reports"}` : "Pending",
       },
     ];
   }, [autopilotActivity, autopilotCases, autopilotChecked, latestAutopilotRun]);
